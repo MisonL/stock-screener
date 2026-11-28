@@ -797,3 +797,44 @@ def test_watch_delete_twice_second_is_404(api, CFG):
     first, second = asyncio.run(run())
     assert first.status_code == 200 and first.json()["removed"] == 1
     assert second.status_code == 404
+
+
+def test_settings_survives_missing_config_files(api):
+    """配置文件**不存在** = 确实没配，返回空对象（不该 500）。"""
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/settings")
+
+    r = asyncio.run(run())
+    assert r.status_code == 200
+    assert set(r.json()) == {"strategy", "markets"}
+
+
+def test_settings_reports_corrupt_config_instead_of_empty(api, tmp_path, monkeypatch):
+    """配置文件**坏了**必须说出来，不许返回空对象（2026-11-28）。
+
+    原先 `except (OSError, Exception): return {}` 把"文件不存在"和"文件
+    解析失败"混成同一个空字典 —— 设置页显示两个 `{}`，读者会以为
+    "这个系统没有配置"。同一条主线的服务端版本：空字典有资格被当成结论，
+    读失败没有。
+    """
+    import asyncio
+    from pathlib import Path
+
+    # 造一个缩进坏掉的 YAML
+    cfgdir = tmp_path / "config"
+    cfgdir.mkdir()
+    (cfgdir / "strategy.yaml").write_text("a:\n  b: 1\n   c: 2\n", encoding="utf-8")
+    (cfgdir / "markets.yaml").write_text("cn_main: true\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/settings")
+
+    r = asyncio.run(run())
+    assert r.status_code == 500, f"坏掉的配置返回了 {r.status_code}，页面会显示成空配置"
+    assert "解析失败" in r.json()["detail"]

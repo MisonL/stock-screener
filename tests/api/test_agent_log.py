@@ -83,10 +83,17 @@ def test_date_filter_selects_other_day(env):
     assert [t["why"] for t in body["turns"]] == ["昨天的"]
 
 
-def test_bad_date_falls_back_to_today(env):
+def test_bad_date_does_not_silently_fall_back_to_today(env):
+    """非法 date 必须 422，**不许**静默回退到今天（2026-11-28 修）。
+
+    旧版这条测试叫 `test_bad_date_falls_back_to_today`，把 bug 当成正确
+    行为锁住了：拼错日期 → 页面显示今天的日志，用户以为在看那一天。
+    "你要的东西不存在"被呈现成"你要的就是这个"，比返回空更危险。
+    """
     _turn(env, why="今天的")
-    body = env.client.get("/api/agent-log?date=not-a-date").json()
-    assert [t["why"] for t in body["turns"]] == ["今天的"]
+    r = env.client.get("/api/agent-log?date=not-a-date")
+    assert r.status_code == 422
+    assert "YYYYMMDD" in r.json()["detail"]
 
 
 def test_tool_calls_decoded(env):
@@ -241,3 +248,47 @@ def test_push_log_endpoint_lists_failures_with_reasons(env):
     assert len(failed) == 1
     assert failed[0]["error"] == "通道 503", "失败原因没有返回"
     assert failed[0]["code"] == "sh600519"
+
+
+# ---- date 参数的非法值（2026-11-28）-------------------------------------
+# 原先两处都是 `int(date) if ... else clock.today()`：`?date=2026-11-28`
+# 这类拼写错误被**悄悄当成今天**，页面显示今天的日志，用户以为在看那一天。
+# "你要的东西不存在"被呈现成"你要的就是这个"——比返回空更危险，
+# 因为空至少会让人怀疑地址。
+
+def test_agent_log_rejects_malformed_date(api, tmp_db):
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return [await client.get(f"/api/agent-log?date={d}")
+                    for d in ("2026-11-28", "2026113", "202611288", "abc", "20261128.0")]
+
+    for r in asyncio.run(run()):
+        assert r.status_code == 422, f"非法 date 返回了 {r.status_code}，会被当成今天"
+        assert "YYYYMMDD" in r.json()["detail"]
+
+
+def test_push_log_rejects_malformed_date(api, tmp_db):
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/push-log?date=2026-11-28")
+
+    r = asyncio.run(run())
+    assert r.status_code == 422
+
+
+def test_agent_log_accepts_absent_or_valid_date(api, tmp_db):
+    """不带 date / 带合法 date 都要正常 —— 别把收紧写成一律拒绝。"""
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return [await client.get(p) for p in
+                    ("/api/agent-log", "/api/agent-log?date=", "/api/agent-log?date=20261128",
+                     "/api/push-log", "/api/push-log?date=20261128")]
+
+    for r in asyncio.run(run()):
+        assert r.status_code == 200, f"{r.status_code}"

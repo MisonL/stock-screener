@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import Query
+from fastapi import HTTPException, Query
 
 # **没有模块级 router**：装配走 `register(app, ...)`（`api/routes.create_app` 调用）。
 # 留一个空的 `router = APIRouter()` 只会误导后来人用 `include_router` 然后 404。
@@ -93,10 +93,35 @@ def push_counts(conn, day: int) -> dict:
     return {r[0]: r[1] for r in rows}
 
 
+def _day_param(date: str | None, clock) -> int:
+    """把查询串里的 `date` 解析成 YYYYMMDD 整数。
+
+    ⚠️ 非法值必须 **422**，不能静默回退到"今天"（2026-11-28 修）。
+
+    原先两处都是：
+
+        day = int(date) if date and str(date).isdigit() and len(str(date)) == 8 else clock.today()
+
+    于是 `?date=2026-11-28`（带横杠）、`?date=2026113`（少一位）这类拼写错误
+    会被**悄悄当成今天**，页面显示的是今天的日志，而用户以为在看那一天。
+    这是"你要的东西不存在"被呈现成"你要的就是这个"——比返回空更危险，
+    因为空至少会让人怀疑地址。
+    """
+    if date is None or date == "":
+        return clock.today()
+    raw = str(date)
+    if not (raw.isdigit() and len(raw) == 8):
+        raise HTTPException(
+            status_code=422,
+            detail=f"date 必须是 8 位 YYYYMMDD（收到 {raw!r}）",
+        )
+    return int(raw)
+
+
 def register(app, conn_factory, clock, cfg) -> None:
     @app.get("/api/agent-log")
     def agent_log(date: str | None = Query(None)):
-        day = int(date) if date and str(date).isdigit() and len(str(date)) == 8 else clock.today()
+        day = _day_param(date, clock)
         conn = conn_factory()
         return {"summary": _summary(conn, day, cfg), "turns": turns_for(conn, day)}
 
@@ -106,7 +131,7 @@ def register(app, conn_factory, clock, cfg) -> None:
 
         查询串里的 `date` 用 `YYYYMMDD`（与 `/api/agent-log` 同口径）。
         """
-        day = int(date) if date and str(date).isdigit() and len(str(date)) == 8 else clock.today()
+        day = _day_param(date, clock)
         conn = conn_factory()
         return {"date": day, "counts": push_counts(conn, day),
                 "rows": push_rows_for(conn, day)}

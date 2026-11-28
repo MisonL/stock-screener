@@ -701,12 +701,29 @@ def _disk_used_pct(path: str) -> float | None:
 
 
 def _yaml(path: Path) -> dict:
+    """读一个 YAML 配置。**"文件不存在"与"文件坏了"必须分开**（2026-11-28）。
+
+    原先 `except (OSError, Exception): return {}` 把两者混成空字典，设置页
+    于是显示两个空的 `{}` —— 读者会以为"这个系统没有配置"。而真相可能是
+    `config/strategy.yaml` 被人改坏了（缩进错、编码乱），页面却安安静静。
+
+    这与前端这一轮修的"取数失败被呈现成空"是同一件事，只是发生在服务端：
+    **空字典有资格被当成结论（确实没配），读失败没有**。
+    """
+    if not path.exists():
+        return {}                                   # 确实没有这个文件 = 确实没配
     try:
         import yaml
 
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, Exception):                    # noqa: BLE001 —— 读不到就返回空，不让设置页 500
-        return {}
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception as exc:                        # noqa: BLE001
+        # 直接 500：前端会显示"设置取数失败" + 错误原文，
+        # 比静默显示空对象诚实得多。配置文件坏了是**运维该知道的事**。
+        raise HTTPException(
+            status_code=500,
+            detail=f"配置文件 {path} 解析失败：{exc}",
+        ) from exc
+    return parsed or {}
 
 
 _AUTH_HTML = """<!doctype html><meta charset="utf-8"><title>登录</title>

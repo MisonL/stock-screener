@@ -79,7 +79,7 @@ def _deps(conn, llm, budget):
     return Deps(conn=conn, cfg=CFG, clock=FixedClock(T0), llm=llm, budget=budget,
                 tools=SimpleNamespace(schema=lambda k: [], invoke=None,
                                       returns_this_turn={}),
-                render=lambda t: "ctx", pusher=None, memory=None, westock=None)
+                render=lambda t: "ctx", pusher=None, westock=None)
 
 
 def _trigger():

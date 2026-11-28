@@ -235,9 +235,9 @@ _REQUIRED_AGENT = {
     # 让所有老站点在升级当天起不来。读取方全部用 `getattr(..., 默认值)`，
     # 缺键时行为与 `_EMPTY_AGENT` 一致。
     "fatigue": {"free": None, "step": None, "raise": None},
-    # **`memory` 三键已彻底移除**（v0.2.152）：`agent/memory.py::write()` 全仓
-    # 没有任何调用点，`agent_memory` 表生产上**一行都没有**，`recall()` 恒返回空，
-    # 上下文的【相关记忆】块永远不出现。三个键连"调参"的对象都不存在。
+    # **`memory` 三键已彻底移除**（v0.2.152），整套记忆子系统也已删除（v0.2.162）：
+    # `agent_memory` 表生产上**一行都没有**，`agent/memory.py::write()` 全仓零调用点，
+    # 上下文里的【相关记忆】块永远不出现。三个键连"调参"的对象都不存在。
     # 旧站点的 `agent.yaml` 里若还留着这三行，加载时被忽略——多余键不报错。
     "pending_action_ttl_h": None,
     "llm_down": {"consecutive": None, "minutes": None},

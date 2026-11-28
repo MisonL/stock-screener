@@ -4,7 +4,6 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from agent import memory
 from agent.attention import EventRow, WakeGroup
 from agent.context import render_event, render_heartbeat
 from core.clock import FixedClock
@@ -96,24 +95,6 @@ def test_ctx_contains_every_price_in_text(conn):
     out = render_event(group, conn, FixedClock(T0), CFG)
     assert "12.34" in out.text
     assert out.ctx["event"][0]["price"] == pytest.approx(12.34)
-
-
-def test_memory_block_absent_when_empty(conn):
-    group = WakeGroup(id="g", market="cn_main", kind="event", events=[_ev(0)],
-                      channel="A", salience=0.45)
-    out = render_event(group, conn, FixedClock(T0), CFG)
-    assert "【相关记忆】" not in out.text and out.ctx["memory"] == []
-
-
-def test_memory_at_most_three(conn):
-    for i in range(5):
-        memory.write(conn, kind="judgment", scope="stock", target="sh600500",
-                     content=f"记忆{i}", turn_id=None,
-                     created_at=(T0 - timedelta(minutes=i)).isoformat())
-    group = WakeGroup(id="g", market="cn_main", kind="event", events=[_ev(0, code="sh600500")],
-                      channel="A", salience=0.45)
-    out = render_event(group, conn, FixedClock(T0), CFG)
-    assert len(out.ctx["memory"]) <= 3
 
 
 def test_heartbeat_excludes_yesterday(conn):

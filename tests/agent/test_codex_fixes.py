@@ -783,7 +783,7 @@ async def test_budget_exhausted_does_not_rerun_alarms(tmp_path):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -916,7 +916,7 @@ async def test_stale_alarms_are_cancelled_before_the_alarm_loop(tmp_path):
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=AgentPusher(conn, FakeNtfy(), cfg, clock),
-                memory=None, westock=None)
+                westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1094,7 +1094,7 @@ async def test_event_retry_terminates_via_gave_up(tmp_path):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1170,7 +1170,7 @@ async def test_budget_exhausted_alarm_is_cancelled_not_requeued(tmp_path):
                 budget=Budget(conn, "agent", (0, 0)),      # 额度已用尽
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1238,7 +1238,7 @@ async def test_heartbeat_advances_even_when_a_post_journal_step_raises(
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1315,7 +1315,7 @@ async def test_open_turn_has_attempt_cap(tmp_path, monkeypatch):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1491,7 +1491,7 @@ async def test_housekeeping_failure_does_not_stall_the_scheduler(tmp_path, monke
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1569,7 +1569,7 @@ async def test_long_turn_does_not_cause_back_to_back_heartbeats(tmp_path, monkey
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1647,7 +1647,7 @@ async def test_heartbeat_reanchor_never_shortens_the_planned_gap(tmp_path):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1904,7 +1904,7 @@ async def test_budget_exhausted_flag_follows_the_db_flag(tmp_path):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -1976,7 +1976,7 @@ async def test_poll_failure_does_not_stall_the_scheduler(tmp_path, monkeypatch):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=None, memory=None, westock=None)
+                pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 
@@ -2637,7 +2637,7 @@ async def test_budget_cancelled_alarms_notify_the_user_once(tmp_path):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=_Pusher(), memory=None, westock=None)
+                pusher=_Pusher(), westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
 

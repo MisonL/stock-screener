@@ -99,16 +99,6 @@ class FakePusher:
         return "push-4"
 
 
-class MemoryStub:
-    def recall(self, conn, target, now):
-        return []
-
-    def write(self, *a, **k):
-        return 1
-
-    def supersede(self, *a, **k):
-        pass
-
 
 @pytest.fixture
 def conn(tmp_path):
@@ -124,7 +114,7 @@ def deps_for(conn, script=None, pusher=None, rendered=None):
                 tools=ToolRegistry(conn, CFG, clock, mcp=None),
                 render=rendered or (lambda t: Rendered("…", 1, False, {})),
                 pusher=pusher if pusher is not None else FakePusher(),
-                memory=MemoryStub(), westock=None)
+                westock=None)
 
 
 def emit(speak=True, body=None, why_silent=None, **extra):

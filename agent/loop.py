@@ -111,9 +111,7 @@ class Deps:
     budget: Any
     tools: Any
     render: Callable[[Trigger], Rendered]
-    # 字符串注解 + None 默认：`agent/memory.py` 在 Task 12 组装点之前不应被 import
     pusher: AgentPusher | None = None
-    memory: "Any | None" = None
     westock: Any = None
 
 

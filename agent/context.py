@@ -16,7 +16,6 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from agent.memory import recall
 
 DEFAULT_MAX_CHARS = 6000
 #: **兜底值**。真实来源是 `config/agent.yaml::context.*`（v0.2.105 接线）。
@@ -27,7 +26,6 @@ DEFAULT_MAX_CHARS = 6000
 #: `OWN_HISTORY_TAIL` 更是连代码里都没人用，已删除。
 SECTOR_EVENTS = 8
 OWN_HISTORY = 10
-MEMORY_LIMIT = 3
 BOX_BARS = 3
 
 
@@ -147,26 +145,6 @@ def _sector_block(conn, group, anchor: int, cfg=None) -> tuple[str, list[dict]]:
     return "\n".join(lines), rows
 
 
-def _memory_block(conn, group, now: datetime) -> tuple[str, list[dict]]:
-    out = []
-    seen = set()
-    for target, scope in ((group.events[0].target, "stock"),
-                          (next(iter([e.industry for e in group.events
-                                      if getattr(e, "industry", None)]), None), "sector")):
-        if not target or (scope, target) in seen:
-            continue
-        seen.add((scope, target))
-        for m in recall(conn, target, now, limit=MEMORY_LIMIT, scope=scope):
-            out.append({"id": m.id, "scope": m.scope, "target": m.target,
-                        "content": m.content, "created_at": m.created_at})
-    if not out:
-        return "", []
-    lines = ["【相关记忆】"]
-    for m in out[:MEMORY_LIMIT]:
-        lines.append(f"- [{m['created_at']}] {m['content']}")
-    return "\n".join(lines), out
-
-
 def _history_block(conn, now: datetime, limit: int) -> tuple[str, list[dict]]:
     since = (now - timedelta(days=1)).date().isoformat()
     rows = conn.execute(
@@ -227,21 +205,20 @@ def render_event(group, conn, clock, cfg) -> Rendered:
 
     first_two = head + "\n" + e_block + "\n\n" + bars_block
     sec_block, sec_rows = _sector_block(conn, group, anchor, cfg)
-    mem_block, mem_rows = _memory_block(conn, group, now)
     hist_block, hist_rows = _history_block(
         conn, now, _limit(cfg, "own_history", OWN_HISTORY))
 
     conf_block, conf_rows = _confirm_block(conn, now)
-    rest = "\n\n".join(b for b in (conf_block, sec_block, mem_block, hist_block) if b)
+    rest = "\n\n".join(b for b in (conf_block, sec_block, hist_block) if b)
     text = first_two + ("\n\n" + rest if rest else "")
     truncated = False
     if len(text) > _budget(cfg):
-        # 超预算：只留前两段（丢板块事件/记忆/历史），**绝不裁第一段**
+        # 超预算：只留前两段（丢板块事件/历史），**绝不裁第一段**
         text = first_two
         truncated = True
-        sec_rows, mem_rows, hist_rows, conf_rows = [], [], [], []
+        sec_rows, hist_rows, conf_rows = [], [], []
     ctx = {"event": e_rows, "stock": bars_ctx, "sector_events": sec_rows,
-           "memory": mem_rows, "own_history": hist_rows, "confirmed": conf_rows}
+           "own_history": hist_rows, "confirmed": conf_rows}
     return Rendered(text=text, chars=len(text), truncated=truncated, ctx=ctx)
 
 

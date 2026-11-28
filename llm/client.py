@@ -272,6 +272,15 @@ class LlmClient:
         self._clients: dict[str, Any] = {}    # base_url -> AsyncOpenAI（每个端点一个）
         #: 主渠道 + 备用渠道。**主渠道永远排第一**，是否临时跳过由 `_skip_until` 决定。
         self.endpoints: list[_Endpoint] = self._build_endpoints(base_url, api_key)
+        # **只有一个端点时必须说出来**（v0.2.162）：故障转移、熔断、切换告警这一整套
+        # 机制在 `len(endpoints) == 1` 时**永远不会执行**——它不是坏了，是没有对象。
+        # 2026-11-27 的代价很具体：唯一供应商 403 权限丢失，agent 从 09:15 哑到 10:53，
+        # 四小时里所有行情它都没说。当时没人知道"备用渠道根本没配"。
+        # 打一行 warning，让运维在启动日志里就能看见这个状态。
+        if len(self.endpoints) == 1:
+            log.warning(
+                "LLM 只有 1 个端点（无 `llm.fallbacks`）：故障转移不会生效，"
+                "该供应商故障时 agent 会整段静默。需要冗余请在 config/llm.yaml 配置 fallbacks。")
         #: `base_url -> 跳过到这个时刻（monotonic）`。只影响"先试谁"，不影响正确性：
         #: 到点之后主渠道会**自动**被重新尝试，不需要人工切回。
         self._skip_until: dict[str, float] = {}

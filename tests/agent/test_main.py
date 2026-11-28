@@ -106,7 +106,7 @@ def env(tmp_path):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=pusher, memory=None, westock=None)
+                pusher=pusher, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
     main = AgentMain(deps, clock)

@@ -54,6 +54,10 @@ def run(conn, clock) -> dict:
         archived = max(int(cur.rowcount or 0), 0)
         # **只清空「确实会被删掉」的回合引用**：id 冲突被保留在原表的回合还在，
         # 它的 memory 引用不该被清成 NULL（否则 memory 断了溯源，行却没走）。
+        #
+        # `agent_memory` 自 v0.2.162 起是**遗留空表**（写入路径已删除，生产上 0 行）。
+        # 这句 UPDATE 保留着：表还在 schema 里，万一有人手工写入，溯源关系仍会被
+        # 正确置空，不会因为父行被删而留下悬空引用。
         conn.execute(
             f"UPDATE agent_memory SET source_turn_id = NULL WHERE source_turn_id IN"
             f" (SELECT t.id FROM agent_turn t WHERE t.ts < ? AND EXISTS"

@@ -323,7 +323,7 @@ docker compose -f deploy/docker-compose.yml --project-directory . start jobs
 ## 7.5 从备份恢复数据库
 
 备份由 `cleanup` 之后的 `backup` 任务每天 23:30 写 `data/backups/market-YYYYMMDD.db`
-（`sqlite3.backup` 在线快照 + `integrity_check`，保留 7 份）。
+（`sqlite3.backup` 在线快照 + `integrity_check`，保留 `jobs.backup.BACKUP_KEEP = 5` 份——覆盖一周业务日；98G 盘上每份 1.3G，从 7 份降到 5 份省下 2.5G）。
 
 **恢复是唯一必须停服务的数据操作**——SQLite 文件被换成旧版时，若 jobs/api 还开着，
 它们要么继续写旧句柄（改动丢失），要么在 WAL 上读到混搭状态。
@@ -346,8 +346,14 @@ cp data/backups/market-YYYYMMDD.db data/market.db
 
 # 5) 恢复前先验一次（不验就起服务，等于把事故变成两次）
 docker run --rm -v "$PWD/data:/d" python:3.12-slim-bookworm \
-  python -c "import sqlite3; c=sqlite3.connect('/d/market.db'); print(c.execute('PRAGMA integrity_check').fetchone()[0]); print('bars', c.execute('select count(*) from daily_bars').fetchone()[0])"
+  python -c "import sqlite3; c=sqlite3.connect('/d/market.db'); print(c.execute('PRAGMA quick_check').fetchone()[0]); print('bars', c.execute('select count(*) from daily_bars').fetchone()[0])"
 # 期望：ok 且 bars > 0
+#
+# **用 quick_check，别用 integrity_check**（2026-11-28 实测）：1.3 GB 库在
+# 512 MB 内存上限的 api 容器里跑 integrity_check **跑不完**（试了 4 分钟仍无输出、
+# 进程堆叠），换宿主机后 quick_check 只需 **2.8 秒**。备份创建时已经跑过完整
+# integrity_check，恢复前要确认的是「文件能开、数据在」，quick_check 够用。
+# 也**不要 `docker exec` 进 api 容器**做这件事——那是 512m 内存的容器。
 
 # 6) 起服务
 docker compose -f deploy/docker-compose.yml --project-directory . start jobs api agent
@@ -365,6 +371,52 @@ docker logs --tail 30 stock-screener-jobs-1       # 无 traceback、心跳恢复
    的 bar/事件/信号——恢复后要跑一次 `eod` 补当天，必要时用 §7 的回填补缺口。
 3. **别用 `docker compose down -v` 图省事**：`data/` 是 bind mount，`down -v` 删的是
    命名卷，对 bind mount 无影响，但会顺带停掉 ntfy/cloudflared，恢复面变大。
+
+### 7.5.1 恢复演练（已做，结果为「可恢复」）
+
+2026-11-28 在 81.4 上按只读方式演练过一整套（拷备份到 `/tmp` 临时目录、验
+`quick_check`、查关键表，**全程不碰生产库**）：
+
+```
+[1] 拷贝 1311 MB 用时 9.6s
+[2] quick_check = ok（2.8s）
+[3] daily_bars      (8226203, 20261127)
+[3] daily_bars_adj  (8226203,)
+[3] push_log        (541,)
+[3] event_log       (5941,)
+[3] signals         (230,)
+[4] 结论：**备份可恢复**
+```
+
+结论：备份文件本身完好，恢复路径通。**建议每次改完备份逻辑后重跑一次**，
+因为「备份生成成功」和「备份能恢复」是两件事。
+
+## 7.6 LLM 冗余（当前**单端点**，故障转移不会生效）
+
+站点现在只配了 1 个端点，`llm.fallbacks` 为空。这意味着：
+
+- 供应商侧一旦出问题（密钥权限被收、限流、宕机），**agent 整段静默，没有替代路径**；
+- 代码里的故障转移、熔断、`llm_failover` 告警这套机制**不会执行**——不是坏了，是没有对象；
+- 启动日志会打一行 `LLM 只有 1 个端点（无 llm.fallbacks）…`，看到它就是当前状态。
+
+**2026-11-27 的实例**：唯一供应商 `403 权限丢失`，agent 从 09:15 静默到 10:53，
+四小时里所有行情都没说。当天 `llm_down` P0 告警正常发出，但发告警不能替代备用渠道。
+
+要开冗余，在 `config/llm.yaml` 加（**该文件是站点保留文件，部署不会覆盖**）：
+
+```yaml
+llm:
+  base_url: https://主渠道/v1
+  model: 主模型
+  api_key_env: LLM_API_KEY
+  fallbacks:
+    - base_url: https://备用渠道/v1
+      model: 备用模型
+      api_key_env: LLM_FALLBACK_KEY     # 在 ~/.config/stock-screener/llm.env 里放这个键
+```
+
+配好后：启动日志不再告警、`LlmClient.endpoints` 变 2、主渠道失败自动切换并写
+`job_state: llm_failover.last` + 推一条 P1「LLM 已切换备用端点」。
 
 ## 8. 上线（首次与日常）
 

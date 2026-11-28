@@ -1016,7 +1016,6 @@ def main(conn_factory=None, clock=None, every_s: int = 30) -> None:
     westock = WestockMcp()                       # env 缺失时降级，工具照常返回 mcp_unavailable
     ntfy = NtfyClient(cfg.notify.ntfy_url, cfg.notify.topic, _os.environ["NTFY_TOKEN"])
 
-    from agent import memory
     from agent.push import AgentPusher
 
     pusher = AgentPusher(conn, ntfy, cfg, clock)
@@ -1024,7 +1023,7 @@ def main(conn_factory=None, clock=None, every_s: int = 30) -> None:
                 budget=_B(conn, "agent", cfg.llm.budget.agent, clock=clock),
                 tools=_TR(conn, cfg, clock, mcp=westock),
                 render=lambda t: render_trigger(t, conn, clock, cfg),
-                pusher=pusher, memory=memory, westock=westock)
+                pusher=pusher, westock=westock)
     deps.conn_factory = conn_factory
     deps.dispatcher = Dispatcher(conn, ntfy, cfg, clock)
     deps.alert = deps.dispatcher.alert

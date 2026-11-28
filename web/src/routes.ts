@@ -17,7 +17,14 @@ export function currentRoute(): string {
   if (path.startsWith("/agent-log")) return "/agent-log";
   if (path.startsWith("/chat")) return "/chat";
   if (path.startsWith("/watch")) return "/watch";
-  return "/";
+  // 未知路径**原样返回**，交给上层渲染「页面不存在」。
+  //
+  // 原先这里写的是 `return "/"` —— 未知路径在**这一层**就被归一化成了首页。
+  // 后果：在渲染层加多少 `NotFound` 判断都无效，因为上层拿到的 route
+  // 永远是已知值（实测确认：`/log` 加载的是新构建产物，`isKnownRoute`
+  // 依然为真）。这类"判断写在错误的层"是本轮反复出现的同一个坑 ——
+  // 归一化点在哪一层，判据就必须放在它**之前**或把它改掉。
+  return path === "" ? "/" : path;
 }
 
 export const NAV: { path: Route; label: string }[] = [

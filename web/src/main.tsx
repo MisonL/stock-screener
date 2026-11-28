@@ -17,8 +17,23 @@ import { Chat } from "./pages/Chat";
 import { usePoll } from "./lib/api";
 import { IndexBar, type QuoteRow } from "./components/IndexBar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { NotFound } from "./components/Status";
 
 const stockCodeOf = (route: string) => route.startsWith("/stock/") ? route.slice("/stock/".length) : null;
+
+/**
+ * 已知的顶层路由。**必须与下面渲染分支保持一致** ——
+ * 加页面时忘了往这里加，那个页面会显示「不存在」（一眼能发现）；
+ * 反过来（这里列了但没渲染）则会是错误页里一片空白，同样是可见的错。
+ * 两边都不可能静默出错，这是有意选的失效方向。
+ */
+const KNOWN_ROUTES = [
+  "/", "/quotes", "/pool", "/watch", "/sector", "/signals",
+  "/agent-log", "/chat", "/settings", "/auth",
+];
+
+const isKnownRoute = (route: string) =>
+  KNOWN_ROUTES.includes(route) || route.startsWith("/stock/");
 
 export function App() {
   const [route, setRoute] = useState<string>(() => currentRoute());
@@ -92,6 +107,9 @@ export function App() {
         {route.startsWith("/stock/") && (
           <Stock code={route.slice("/stock/".length)} market={shownMarket} />
         )}
+        {/* 未知路由不能静默落到首页（2026-11-28）：那会让拼错 URL 的人
+            以为自己看到的就是那个页面。 */}
+        {!isKnownRoute(route) && <NotFound path={route} />}
         </ErrorBoundary>
       </main>
 

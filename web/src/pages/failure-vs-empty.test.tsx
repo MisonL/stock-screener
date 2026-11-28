@@ -6,6 +6,8 @@ import { AgentLog } from "./AgentLog";
 import { Sector } from "./Sector";
 import { Watch } from "./Watch";
 import { Pool } from "./Pool";
+import { Home } from "./Home";
+import { Settings } from "./Settings";
 
 /**
  * 「没取到」不许呈现成「没有」。
@@ -678,5 +680,67 @@ describe("请求乱序与形状异常", () => {
     // 就包含该代码，拿整页 textContent 断言会误伤提示文案。
     await waitFor(() => expect(screen.queryByLabelText("删除 sh600519")).toBeNull());
     expect(screen.queryAllByText("sh600519").length).toBe(0);
+  });
+
+  test("/api/status 失败时，事件/信号数显示「—」而不是 0", async () => {
+    // `status?.counts.event_log ?? 0` 在接口挂掉时显示「事件 0」——
+    // 把"没取到"说成了"今天没有"。0 是一个**具体结论**，必须有数据支撑。
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input);
+      if (path.startsWith("/api/status")) return new Response("boom", { status: 500 });
+      return new Response(JSON.stringify({ rows: [], as_of: null, trade_date: null }),
+        { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    render(<Home market="cn_main" />);
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("事件 —");
+      expect(document.body.textContent).toContain("信号 —");
+    });
+    // 关键：不许出现「事件 0」
+    expect(document.body.textContent).not.toContain("事件 0");
+  });
+
+  test("/api/settings 失败时给出失败提示，不是永远「加载中…」", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response("boom", { status: 500 }));
+    render(<Settings />);
+    await waitFor(() => {
+      expect(document.body.textContent).toMatch(/设置取数失败|取数失败/);
+    });
+    expect(document.body.textContent).not.toContain("正在读取设置");
+  });
+
+  test("个股报价取不到时显示「—」，不许显示 (0.00%)", async () => {
+    // `quote?.price?.toFixed(2)` + `chg` 兜底成 0 -> 标题显示「(0.00%)」，
+    // 一个**具体的错数字**：读者会以为这票今天平盘。
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input);
+      if (path.startsWith("/api/quote/")) return new Response("boom", { status: 500 });
+      return new Response(JSON.stringify({ rows: [], bars: [] }),
+        { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    render(<Stock code="sh600519" market="cn_sh" />);
+    await waitFor(() => expect(document.body.textContent).toContain("sh600519"));
+    expect(document.body.textContent).not.toContain("0.00%");
+    expect(document.body.textContent).not.toContain("NaN");
+  });
+
+  test("个股有价格但没有昨收：显示 (—)，不许显示 (0.00%)", async () => {
+    // 与上一条**不同的缺失形态**：quote 有 `price` 但缺 `prev_close`。
+    // 这时走的是"价格显示、涨跌幅未知"的分支 —— 单独注入验证过：
+    // 只测 `quote === null` 那条，把涨跌幅兜底成 0 也不会红。
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input);
+      if (path.startsWith("/api/quote/")) {
+        return new Response(JSON.stringify({ code: "sh600519", price: 10.5 }),
+          { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ rows: [], bars: [] }),
+        { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    render(<Stock code="sh600519" market="cn_sh" />);
+    await waitFor(() => expect(document.body.textContent).toContain("10.50"));
+    expect(document.body.textContent).toContain("(—)");
+    expect(document.body.textContent).not.toContain("0.00%");
   });
 });

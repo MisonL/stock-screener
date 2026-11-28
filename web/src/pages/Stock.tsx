@@ -131,14 +131,23 @@ export function Stock({ code, market }: { code: string; market: string }) {
   // 周/月是真聚合（ISO 周、自然月），不是「把天数改小」——同一份日线派生三个周期
   const bars = useMemo(() => aggregate(daily, period), [daily, period]);
 
-  const chg = quote && quote.prev_close ? ((quote.price / quote.prev_close - 1) * 100) : 0;
+  // ⚠️ 报价取不到时**不能**让 chg 落到 0（2026-11-28）：
+  // 原先 `: 0` 会导致标题显示「sh600519  (0.00%)」—— 一个**具体的错数字**。
+  // 「没有数据」和「今天没涨没跌」是完全不同的两件事，而 0.00% 比空白更糟：
+  // 读者会据此认为这票平盘。用 null 表示"没有"，由渲染层画「—」。
+  const priceOk = Number.isFinite(quote?.price);
+  const chg = priceOk && Number.isFinite(quote?.prev_close) && quote!.prev_close !== 0
+    ? ((quote!.price / quote!.prev_close) - 1) * 100
+    : null;
   const isCn = market.startsWith("cn_");
 
   return (
     <section>
       <h2>
-        {code} <span style={{ color: `var(${changeColor(chg)})` }}>
-          {quote?.price?.toFixed(2)} ({chg.toFixed(2)}%)
+        {code}{" "}
+        <span style={chg === null ? { color: "var(--flat)" } : { color: `var(${changeColor(chg)})` }}>
+          {!priceOk ? "—"
+            : `${quote!.price.toFixed(2)} (${chg === null ? "—" : `${chg.toFixed(2)}%`})`}
         </span>
       </h2>
 
@@ -171,7 +180,14 @@ export function Stock({ code, market }: { code: string; market: string }) {
 
       {pool && (
         <p className="muted">
-          箱体 {pool.box_days} 日 ｜ 位置 {((posInBox(pool, quote?.price ?? pool.close_raw) ?? 0) * 100).toFixed(0)}%
+          箱体 {pool.box_days} 日 ｜ 位置{" "}
+          {/* 箱体位置用 `?? 0` 兜底是**危险**的：0% 表示"正处在箱体最低点"，
+              是一个完全合法的结论。取不到时必须显示「—」，
+              否则读者会以为这票已经跌到箱体下沿。 */}
+          {(() => {
+            const pos = posInBox(pool, quote?.price ?? pool.close_raw);
+            return pos === null || !Number.isFinite(pos) ? "—" : `${(pos * 100).toFixed(0)}%`;
+          })()}
           {/* 折半标记在 pool.factors 里，不是顶层字段——读顶层永远是 undefined，
               角标永远不显示（API 返回 factors 已是对象，见 /api/pool） */}
           　{(pool.factors?.a_group_discounted ?? false) ? "A 组已折半" : ""}

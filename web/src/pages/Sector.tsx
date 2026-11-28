@@ -79,7 +79,12 @@ export function Sector() {
               <span style={chg === null ? undefined : { color: colorVar(chg) }}>
                 {chg === null ? "—" : `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`}
               </span>
-              <span className="muted">{s.members ?? 0} 只</span>
+              {/* 成员数取不到时显示「—」，不显示「0 只」：
+                  「0 只」是一个具体结论（这个板块没有成分股），而缺字段
+                  只说明接口没给。与同文件里 chg 用 Number.isFinite 同一条判据。 */}
+              <span className="muted">
+                {Number.isFinite(s.members) ? `${s.members} 只` : "—"}
+              </span>
             </li>
           );
         })}

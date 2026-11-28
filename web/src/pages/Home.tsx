@@ -34,6 +34,16 @@ type AgentLogBody = { summary?: { budget_exhausted?: boolean }; turns?: unknown[
 
 const STALE_LIMIT_MIN = 15;   // §7.6.3 / §8.1：超过 15 分钟标红
 
+/**
+ * 计数展示：**只有真拿到数字才写数字**。
+ *
+ * `Number.isFinite` 而不是 `?? 0`：后者把 `undefined`（接口没给这个字段）
+ * 和"取数失败"一起变成 0，读者会以为今天真的一条都没有。
+ */
+function countText(v: unknown): string {
+  return Number.isFinite(v) ? String(v) : "—";
+}
+
 export function StaleBadge({ name, staleS }: { name: string; staleS: number | null }) {
   // > 15 分钟标红（§8.1 状态栏）
   const stale = staleS === null || staleS > 900;
@@ -147,8 +157,12 @@ export function Home({ market }: { market: Market }) {
         />
         {status && !status.notify_ok && <span className="badge bad">推送通道异常</span>}
         {status?.maintenance && <span className="badge">维护模式</span>}
-        <span className="badge">事件 {status?.counts.event_log ?? 0}</span>
-        <span className="badge">信号 {status?.counts.signals ?? 0}</span>
+        {/* ⚠️ 取数失败时**不许**落到 0（2026-11-28）：
+            `status?.counts.event_log ?? 0` 在 `/api/status` 挂掉时显示
+            「事件 0」「信号 0」——把"没取到"说成了"今天没有"。这与
+            AgentLog 里「事件 0」假空是同一个病，只是发生在这个页面。 */}
+        <span className="badge">事件 {countText(status?.counts?.event_log)}</span>
+        <span className="badge">信号 {countText(status?.counts?.signals)}</span>
       </div>
 
       <h2>池子 Top 10</h2>

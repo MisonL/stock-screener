@@ -132,7 +132,9 @@ export function Watch() {
           return (
             <li key={w.code}>
               <Link to={`/stock/${w.code}`}>{w.code}</Link>
-              <span style={chg === null ? undefined : { color: colorVar(chg) }}>
+              {/* 没有行情时用弱化色：原先 `style={undefined}` 会继承正文的
+                  深色，读者分不清"这行是 0%"还是"这行没数据"。 */}
+              <span style={chg === null ? { color: "var(--flat)" } : { color: colorVar(chg) }}>
                 {chg === null ? "—" : `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`}
               </span>
               <span className="muted">

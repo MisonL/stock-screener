@@ -1,5 +1,11 @@
 :root {
   --up: #d93025;       /* 红涨绿跌：所有市场统一（§8.1） */
+  /* 小字号文本专用的加深红（2026-11-28）：
+     `--up` 在 --bg(#f6f7f9) 上的对比度实测 4.48，**差 0.02 不到 WCAG AA
+     的 4.5**。它作为涨跌语义色、用于大字号/图形时没问题，但导航当前项是
+     13px 正文尺寸，必须过 4.5。这里单独给一个加深版本，不动 `--up`
+     （改它会把全站涨跌色一起改掉，语义色不该为一条文本让步）。 */
+  --up-text: #c5221f;
   --down: #188038;
   --flat: #5f6368;
   --bg: #f6f7f9;
@@ -111,7 +117,7 @@ nav button {
 }
 nav button:hover { color: var(--ink); background: #f6f8fa; }
 nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-nav button.active { color: var(--up); border-top-color: var(--up); font-weight: 600; }
+nav button.active { color: var(--up-text); border-top-color: var(--up); font-weight: 600; }
 
 @media (min-width: 900px) {
   nav {
@@ -126,7 +132,8 @@ nav button.active { color: var(--up); border-top-color: var(--up); font-weight: 
     border-left: 3px solid transparent;
   }
   nav button.active {
-    border-left-color: var(--up); background: #f6f8fa; border-radius: 0 8px 8px 0;
+    border-left-color: var(--up); color: var(--up-text);
+    background: #f6f8fa; border-radius: 0 8px 8px 0;
   }
   /* 桌面：给侧栏让位，并去掉底部原本留给固定导航的 80px */
   body { padding-left: 168px; }

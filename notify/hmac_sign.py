@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
-from datetime import datetime, time
+from datetime import datetime
 from typing import Literal
 
 from core.clock import SH

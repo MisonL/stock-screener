@@ -36,7 +36,6 @@ def _is_pool(focus_value) -> bool:
         return float(raw) >= 1.0
     except (TypeError, ValueError):
         return False
-from core.market import classify_market
 from notify.templates import BriefRow
 
 

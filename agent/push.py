@@ -16,7 +16,6 @@ import json
 import logging
 import os
 
-from core.clock import SH
 from notify.policy import (NON_PUSH_KINDS, agent_notes_today, channel_b_today,
                            last_agent_note_at,
                            pushed_today, recent_independent_push)

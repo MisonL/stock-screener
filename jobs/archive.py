@@ -59,9 +59,9 @@ def run(conn, clock) -> dict:
         # 这句 UPDATE 保留着：表还在 schema 里，万一有人手工写入，溯源关系仍会被
         # 正确置空，不会因为父行被删而留下悬空引用。
         conn.execute(
-            f"UPDATE agent_memory SET source_turn_id = NULL WHERE source_turn_id IN"
-            f" (SELECT t.id FROM agent_turn t WHERE t.ts < ? AND EXISTS"
-            f"  (SELECT 1 FROM agent_turn_archive a WHERE "
+            "UPDATE agent_memory SET source_turn_id = NULL WHERE source_turn_id IN"
+            " (SELECT t.id FROM agent_turn t WHERE t.ts < ? AND EXISTS"
+            "  (SELECT 1 FROM agent_turn_archive a WHERE "
             + " AND ".join(f"a.{c} IS t.{c}" for c in _ARCHIVE_COLS.split(","))
             + "))", (cutoff,))
         # 删除用**内容完全相等**做判据：只看 id IN 会把「id 被重用、内容不同的另一行」

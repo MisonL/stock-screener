@@ -16,7 +16,7 @@ import json
 
 import os
 import secrets
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 import time
 from datetime import datetime
 from pathlib import Path
@@ -24,11 +24,11 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from core.clock import SH, TradingCalendar
+from core.clock import TradingCalendar
 from core.market import classify_market
 from core.snapcache import SnapshotCache
 from core.version import VERSION
-from jobs.snapshot import SCOPES, calls_by_scope
+from jobs.snapshot import SCOPES
 from notify.hmac_sign import ensure_secret, is_expired, verify
 
 

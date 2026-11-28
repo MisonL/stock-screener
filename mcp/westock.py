@@ -225,8 +225,6 @@ class WestockMcp:
         ≥7 天的规则推到下周才重试（0.2.33 就栽在这上面）。不抛异常——周刷新失败
         不该把 jobs 主链路带崩。
         """
-        from core.datasource.westock import CorpAction
-
         out: dict[str, list] = {}
         codes = list(codes)
         done: set[str] = set()

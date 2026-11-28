@@ -47,7 +47,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="逗号分隔的代码；默认取 spec §10 的三只对拍样本")
     args = parser.parse_args(argv)
 
-    cfg = load_config(Path("config"))
+    # 只做「配置能加载」这道自检，返回值不参与计算
+    load_config(Path("config"))
     conn = connect()
     migrate(conn)
     http = Http({"tencent": RateLimiter(0.3)})

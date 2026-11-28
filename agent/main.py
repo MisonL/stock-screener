@@ -19,7 +19,7 @@ from agent.attention import AttentionLayer
 from agent.heartbeat import Heartbeat
 from agent.journal import record as journal_record
 from agent.loop import (BUDGET_EXHAUSTED_WHY, BUDGET_TOO_LARGE_WHY,
-                        MAX_TOKENS, MIN_TURN_EST_IN, ROUNDS_EXHAUSTED_WHY,
+                        MIN_TURN_EST_IN, ROUNDS_EXHAUSTED_WHY,
                      _max_out,
                         Deps, Trigger, render_trigger, run_with_deadline)
 from agent.schedule import (after_alarm, due_alarms, next_heartbeat, release_alarm, schedule_alarm,

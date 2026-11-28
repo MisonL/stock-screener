@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Callable, Literal
+from typing import Literal
 
 from core.clock import SH, TradingCalendar
 

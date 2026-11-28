@@ -57,9 +57,11 @@ class SinaSource:
         # 新浪列序是 开/高/低/收（腾讯是 开/收/高/低）——两个解析器不能共用字段顺序。
         if not isinstance(row, dict):
             raise UpstreamError(f"{code} 日线行不是对象：{type(row).__name__}")
-        for field in ("day", "open", "high", "low", "close"):
-            if row.get(field) in (None, ""):
-                raise UpstreamError(f"{code} 日线行缺 {field}")
+        # 循环变量不能叫 `field`：模块顶部 `from core.datasource.base import field`
+        # 是取值工具函数，同名会把它遮蔽掉（pyflakes 报 shadowed by loop variable）。
+        for col in ("day", "open", "high", "low", "close"):
+            if row.get(col) in (None, ""):
+                raise UpstreamError(f"{code} 日线行缺 {col}")
         return Bar(
             code=code,
             date=int(str(row["day"]).replace("-", "")),

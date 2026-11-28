@@ -198,7 +198,6 @@ def main(argv: list[str] | None = None) -> int:
     migrate(conn)
     # 300ms 串行出口：回填进程与 jobs 互斥（D18），必须与 jobs 用同一档限速
     from jobs.snapshot import make_recorder
-    from core.clock import SystemClock
 
     http = Http({"tencent": RateLimiter(0.3), "sina": RateLimiter(0.3)},
                 on_request=make_recorder(conn, SystemClock()))

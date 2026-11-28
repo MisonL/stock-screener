@@ -16,7 +16,6 @@ import json
 import sqlite3
 from datetime import datetime, timedelta
 
-from core.intraday.detector import level_for
 from notify.hmac_sign import ensure_secret
 from notify.policy import NON_PUSH_KINDS, pushed_today, recent_independent_push
 from notify.drill import drill_skip

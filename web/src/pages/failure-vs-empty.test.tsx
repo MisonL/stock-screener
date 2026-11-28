@@ -174,8 +174,12 @@ describe("迟到的旧响应不许覆盖新状态", () => {
     return { p, resolve };
   }
 
-  test("连删两只自选股：第一次刷新的旧列表不许把已删的写回去", async () => {
-    // 第二次刷新先回（只有空列表），第一次刷新后回（还带着刚删掉的那只）。
+  test("慢响应不许把已应用的更新盖回去（用未删除条目的备注判定）", async () => {
+    // ⚠️ 判据必须落在**未删除**的条目上（Codex 2026-11-28 P3）：
+    // 只断言"已删的那只不可见"是没有判别力的 —— 本地 `removed` 标记会把它
+    // 从**任何**响应里滤掉，哪怕 `alive` 检查被整个删掉也照样通过。
+    // 所以让第三只票 sz000002 的备注在新旧响应里不同，断言迟到响应到达后
+    // 显示的仍是**新**备注。
     const slow = deferred();
     let watchN = 0;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -185,43 +189,47 @@ describe("迟到的旧响应不许覆盖新状态", () => {
       }
       if (path.startsWith("/api/watch")) {
         watchN += 1;
+        const row = (note: string) =>
+          ({ code: "sz000002", added_at: "x", note, pct_threshold: null });
         if (watchN === 1) {
-          return new Response(JSON.stringify({ rows: [
-            { code: "sh600519", added_at: "x", note: null, pct_threshold: null },
-            { code: "sz000001", added_at: "x", note: null, pct_threshold: null },
-          ] }), { status: 200, headers: { "Content-Type": "application/json" } });
+          return new Response(JSON.stringify({ rows: [row("旧备注")] }),
+            { status: 200, headers: { "Content-Type": "application/json" } });
         }
-        if (watchN === 2) return slow.p;     // 这次故意压着不回
-        return new Response(JSON.stringify({ rows: [] }),
+        if (watchN === 2) return slow.p;     // 这次故意压着不回（内容=旧备注）
+        return new Response(JSON.stringify({ rows: [row("新备注")] }),
           { status: 200, headers: { "Content-Type": "application/json" } });
       }
       return new Response(JSON.stringify({ rows: [] }),
         { status: 200, headers: { "Content-Type": "application/json" } });
     });
 
-    render(<Watch />);
-    expect(await screen.findByText("sh600519")).toBeTruthy();
+    // 用 fake timers 推进两轮轮询：第 2 次压着不回，第 3 次立刻回新备注。
+    // （不能靠"删除"去触发 —— 删除后本地覆盖层会把那一行隐藏，
+    //   正好把这个用例要观察的对象藏起来了。）
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<Watch />);
+      expect(await screen.findByText("旧备注")).toBeTruthy();
 
-    // 删第一只 -> 触发第 2 次读取（压着不回）
-    fireEvent.click(screen.getByLabelText("删除 sh600519"));
-    await waitFor(() => expect(watchN).toBeGreaterThanOrEqual(2));
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });  // 第 2 次（慢）
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });  // 第 3 次（快）
+      await waitFor(() => expect(watchN).toBeGreaterThanOrEqual(3));
+      expect(await screen.findByText("新备注")).toBeTruthy();
 
-    // 删第二只 -> 触发第 3 次读取（立刻回空列表）
-    fireEvent.click(screen.getByLabelText("删除 sz000001"));
-    await waitFor(() => expect(watchN).toBeGreaterThanOrEqual(3));
+      // 让**过期**的第 2 次响应回来（内容还是"旧备注"）
+      await act(async () => {
+        slow.resolve(new Response(JSON.stringify({ rows: [
+          { code: "sz000002", added_at: "x", note: "旧备注", pct_threshold: null },
+        ] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      });
 
-    // 现在让**过期**的第 2 次响应回来（列表里还有两只）
-    await act(async () => {
-      slow.resolve(new Response(JSON.stringify({ rows: [
-        { code: "sh600519", added_at: "x", note: null, pct_threshold: null },
-        { code: "sz000001", added_at: "x", note: null, pct_threshold: null },
-      ] }), { status: 200, headers: { "Content-Type": "application/json" } }));
-    });
-
-    // 过期响应不许复活已删掉的票
-    await waitFor(() => {
-      expect(document.body.textContent).not.toContain("sh600519");
-    });
+      // 过期响应不许把界面盖回旧内容
+      await waitFor(() => {
+        expect(document.body.textContent).not.toContain("旧备注");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("切板块后，上一个板块的慢响应不许覆盖当前板块", async () => {
@@ -423,5 +431,61 @@ describe("请求乱序与形状异常", () => {
     await waitFor(() => expect(screen.queryByLabelText("删除 sh600519")).toBeNull());
     await waitFor(() =>
       expect(document.body.textContent).toContain("列表刷新失败"));
+  });
+
+  test("接口比轮询间隔还慢时，数据仍能显示（不许永久停在加载中）", async () => {
+    // 这是 Codex 2026-11-28 P1 抓到的**我引入的回归**：
+    // 第一版判据是 `my === seq`（是不是最新发出的那次），接口一旦比轮询
+    // 间隔慢（3.2s > 3s），每次响应到达前 `seq` 都已递增 ——
+    // 于是**所有成功和失败的结果全被丢弃**，页面永远停在「加载中」。
+    // 把一个偶发问题改成了必然的挂死，比原 bug 更糟。
+    let n = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (!String(input).startsWith("/api/watch")) {
+        return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+      }
+      n += 1;
+      await new Promise((r) => setTimeout(r, 3_200));      // 比 3000ms 间隔慢
+      return new Response(JSON.stringify({ rows: [
+        { code: "sh600519", added_at: "x", note: `第${n}次`, pct_threshold: null },
+      ] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<Watch />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(12_000); });
+      // 慢归慢，必须**有结果落地**
+      await waitFor(() => expect(screen.queryByText("sh600519")).toBeTruthy());
+      expect(document.body.textContent).not.toContain("正在拉取自选");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("删除后服务端重取成功：覆盖层退场，别处加回来的能重新显示", async () => {
+    // 覆盖层若永不过期，就成了一条永久的谎 —— 另一个标签页把同一只票
+    // 加回来，本页永远看不到（Codex 2026-11-28 P2）。
+    let watchN = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "DELETE") return new Response("{}", { status: 200 });
+      if (path.startsWith("/api/watch")) {
+        watchN += 1;
+        // 第 1 次：有票；删除后重取（第 2 次起）：**服务端仍有这只票**
+        // （模拟删除实际没生效 / 另一标签页刚加回来）
+        return new Response(JSON.stringify({ rows: [
+          { code: "sh600519", added_at: "x", note: null, pct_threshold: null },
+        ] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+    });
+    render(<Watch />);
+    fireEvent.click(await screen.findByLabelText("删除 sh600519"));
+    // 删除后本地先隐藏
+    await waitFor(() => expect(screen.queryByLabelText("删除 sh600519")).toBeNull());
+    // 服务端重取成功、列表里仍有它 -> 覆盖层退场，必须重新显示
+    // （否则读者以为删了，实际服务端还在，而界面再也不提示）
+    await waitFor(() => expect(screen.queryByLabelText("删除 sh600519")).toBeTruthy());
+    expect(watchN).toBeGreaterThanOrEqual(2);
   });
 });

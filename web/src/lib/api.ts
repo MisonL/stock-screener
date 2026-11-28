@@ -68,17 +68,28 @@ export function usePoll<T>(
     // 于是界面先显示新数据、再被旧数据盖回去 —— 看起来像"数据自己变回去了"。
     // 实测形态：删除后立即重取拿到空列表但耗时超过 3s，期间用户重新加入
     // 该股，下一轮显示出来，迟到的空列表又把它藏掉。
+    // ⚠️ 判据是"**比已应用的更新**"，不是"是不是最新发出的那一次"。
+    // 用后者会有一条致命路径（Codex 2026-11-28 P1，我第一版就是这么写的）：
+    // 当接口耗时**长于轮询间隔**（比如 3.2s > 3s）时，每次响应到达前
+    // 新一轮都已经递增了 `seq` —— 于是 `my === seq` 永远为假，
+    // **成功和失败的结果全被丢弃**，页面永远停在「加载中」。
+    // 这是把一个偶发问题改成了一个必然的挂死。
     let seq = 0;
+    let lastApplied = 0;
     const tick = async () => {
       const my = ++seq;
       try {
         const next = await getJson<T>(path);
-        if (alive && my === seq) {
+        if (alive && my > lastApplied) {
+          lastApplied = my;
           setData(next);
           setError(null);
         }
       } catch (err) {
-        if (alive && my === seq) setError(String(err));
+        if (alive && my > lastApplied) {
+          lastApplied = my;
+          setError(String(err));
+        }
       }
     };
     void tick();

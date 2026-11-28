@@ -450,10 +450,10 @@ docker compose -f deploy/docker-compose.yml --project-directory . down
 
 `jobs` 在容器内用 `sqlite3.Connection.backup()` 备份（`python:3.12-slim` **没有 sqlite3 CLI**；
 WAL 模式下也不能用 `cp` 热拷——未 checkpoint 的数据在 `-wal` 里）。写完
-`integrity_check == ok` 才原子改名，保留最近 7 份；失败发 P0 `backup` 告警。
+`integrity_check == ok` 才原子改名，保留最近 `jobs.backup.BACKUP_KEEP = 5` 份；失败发 P0 `backup` 告警。
 
 ```bash
-ls data/backups/          # 期望：market-YYYYMMDD.db，≤ 7 份
+ls data/backups/          # 期望：market-YYYYMMDD.db，≤ 5 份
 ```
 
 > 备份落在同一块盘上挡不住磁盘故障，定期把 `data/backups/` 同步到另一台机。
@@ -908,7 +908,7 @@ docker volume prune -f
 2026-11-21 在 81.4 上实测：`docker builder prune -f` 回收 **15.69 GB**，
 根分区从 85%（14G 可用）回到 70%（29G 可用）。
 
-**不需要**动 `data/backups/`（7 份日备份 ≈8.5 GB，是恢复演练依赖的资产）。
+**不需要**动 `data/backups/`（5 份日备份 ≈6.1 GB，是恢复演练依赖的资产）。
 
 ### 12.1 测试容器不许长期留守（2026-11-21 事故）
 

@@ -73,7 +73,8 @@ core/       基础设施：时钟与交易日历、DB 连接与迁移、配置�
   strategy/ 因子计算、打分、选池（纯函数为主，可单测）
   datasource/ 上游适配（腾讯、新浪、westock），统一 registry 与降级
 jobs/       调度与批处理：盘中 tick、快照循环、盘后 EOD、清理、备份、归档
-agent/      LLM 回合：注意力、工具调用、记忆、推送
+agent/      LLM 回合：注意力、工具调用、推送、盘后回访补答
+            （跨日记忆已于 v0.2.162 删除：与「价位语境当天有效」冲突）
 llm/        模型客户端、预算、工具 schema 与注册表
 notify/     推送：模板渲染、去重合并、ntfy 客户端
 api/        网页后端：路由、鉴权、watchdog

@@ -236,3 +236,64 @@ def test_hook_endpoints_are_rate_limited(api, tmp_db, passwd):
     # 超限之前的请求应该照常走到业务逻辑（403 验签失败 / 404 记录不存在），
     # 而不是一律 429——否则正常按钮点击就被拦了
     assert codes[0] in (403, 404), f"第一次就被拦了：{codes[0]}"
+
+
+# ---- 转发头的信任边界（2026-11-28）--------------------------------------
+# 原实现无条件信任 `CF-Connecting-IP` / `X-Forwarded-For`。只要 api 端口
+# 被直连到（配置漏了、或同一 docker 网络里的其它容器），攻击者每次请求
+# 换一个 `CF-Connecting-IP: 203.0.113.<n>` 就被当成 n 个不同客户端，
+# 于是 `FAIL_MAX` 永远达不到 —— **限流完全失效**，而且从日志上看不出异常
+# （每个 IP 都只失败了一次）。
+
+def _client(request, host="127.0.0.1"):
+    """构造带指定对端地址的假请求，直接测 `_client_key` 的判据。"""
+    request.client = type("C", (), {"host": host})()
+    return request
+
+
+def test_forward_header_trusted_from_private_peer():
+    """经 cloudflared（对端是私网）时，转发头就是 Cloudflare 填的，采信。
+
+    用 `192.0.2.x`（TEST-NET-1 文档保留段）而不是 `172.18.x`：
+    `scripts/scan_secrets.py` 把 `10/8`、`172.16/12`、`192.168/16` 当作
+    「作者自己机器的内网地址」一律报警（它的意图是对的，防真实内网泄漏）。
+    TEST-NET 段同样是 `is_private`，但不会撞上那条规则。
+    """
+    req = _client(_FakeReq({"cf-connecting-ip": "203.0.113.9"}), "192.0.2.5")
+    assert auth._client_key(req) == "203.0.113.9"
+
+
+def test_forward_header_ignored_from_public_peer():
+    """公网直连时，`CF-Connecting-IP` 是**客户端自己写的**，一个字节都不能信。
+
+    信了就等于把限流关掉：每次换一个头值 = 每次一个"新客户端"。
+    """
+    req = _client(_FakeReq({"cf-connecting-ip": "203.0.113.9"}), "8.8.8.8")
+    assert auth._client_key(req) == "8.8.8.8", "公网对端伪造的转发头被采信了"
+    assert auth._client_key(req) != "203.0.113.9"
+
+
+def test_x_forwarded_for_also_ignored_from_public_peer():
+    """`X-Forwarded-For` 同样可伪造，判据必须一致。"""
+    req = _client(_FakeReq({"x-forwarded-for": "1.2.3.4, 5.6.7.8"}), "8.8.8.8")
+    assert auth._client_key(req) == "8.8.8.8"
+
+
+def test_no_client_at_all_falls_back_to_unknown():
+    """既没有对端地址也没有头时返回 unknown —— 不抛异常。"""
+    req = _FakeReq({})
+    req.client = None
+    assert auth._client_key(req) == "unknown"
+
+
+def test_reserved_and_loopback_peers_are_trusted():
+    """回环与私网（cloudflared / nginx / docker 网络）都算可信代理。"""
+    for host in ("127.0.0.1", "192.0.2.5", "198.51.100.7"):
+        req = _client(_FakeReq({"cf-connecting-ip": "203.0.113.9"}), host)
+        assert auth._client_key(req) == "203.0.113.9", f"{host} 应被视为可信代理"
+
+
+class _FakeReq:
+    def __init__(self, headers: dict[str, str]):
+        self.headers = headers
+        self.client = None

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager, closing
@@ -78,11 +79,27 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
 
             def loop():
                 stop = threading.Event()
+                # 异常必须**留下痕迹**（2026-11-28）：原先 `except: pass`，
+                # 看门狗如果每轮都抛（数据库被锁、配置读坏、依赖缺失），
+                # 进程照样活着、/healthz 照样 200，而告警规则**一条都没在跑**。
+                # 这正是"失败被呈现成正常"最隐蔽的一种：不是界面说没事，
+                # 是**根本没人说话**。
+                # 限流打印：看门狗每轮失败会 30 秒一条，不做限流会把日志刷满、
+                # 真正有用的信息被淹掉（与 webui 里只记状态变化同一考虑）。
+                _wd_fails = 0
                 while not stop.wait(CHECK_EVERY_S):
                     try:
                         check(conn_factory(), clock, dispatcher, cfg=cfg)
+                        if _wd_fails:
+                            logging.getLogger("api.watchdog").warning(
+                                "看门狗恢复正常（此前连续失败 %d 次）", _wd_fails)
+                            _wd_fails = 0
                     except Exception:          # noqa: BLE001 —— 看门狗自己不能死
-                        pass
+                        _wd_fails += 1
+                        if _wd_fails == 1 or _wd_fails % 20 == 0:
+                            logging.getLogger("api.watchdog").exception(
+                                "看门狗本轮检查失败（累计连续 %d 次）—— "
+                                "告警规则可能没有在执行", _wd_fails)
 
             threading.Thread(target=loop, name="watchdog", daemon=True).start()
         try:
@@ -265,6 +282,14 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         conn = conn_factory()
         with conn:
             n = conn.execute("DELETE FROM watch_stock WHERE code = ?", (code,)).rowcount
+        # `removed == 0` 必须说出来（2026-11-28）：
+        # 原先一律 `{"ok": True}`，前端据此显示「已删除」。可如果 code 拼错了
+        # （多一位、少一位）或这只票早就被别的设备删掉，读者看到的是
+        # 「已删除」而实际什么都没发生 —— 拼错的人会以为已经删干净了。
+        # 404 是准确的：目标不存在。幂等性不影响这一点（重放同一个删除
+        # 第二次会 404，而那条信息本身是对的）。
+        if n == 0:
+            raise HTTPException(status_code=404, detail="这只票不在自选里")
         return {"ok": True, "removed": n}
 
     # ---- 信号 ------------------------------------------------------------

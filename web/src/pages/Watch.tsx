@@ -85,6 +85,14 @@ export function Watch() {
   const remove = async (c: string) => {
     try {
       const r = await fetch(`/api/watch/${encodeURIComponent(c)}`, { method: "DELETE" });
+      if (r.status === 404) {
+        // 目标本来就不在 —— 不是"失败"，也不是"已删除"。
+        // 三种结论必须分开说，否则读者不知道要不要再操作一次。
+        setMsg(`${c} 不在自选里（可能已被删除）`);
+        setPendingDel((xs) => (xs.includes(c) ? xs : [...xs, c]));
+        setBump((n) => n + 1);
+        return;
+      }
       if (!r.ok) {
         setMsg(`删除 ${c} 失败（HTTP ${r.status}）—— 它可能还在列表里`);
         return;

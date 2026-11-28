@@ -757,3 +757,43 @@ def test_local_dev_without_password_still_starts(monkeypatch, caplog):
             public_host = "stock.example.com"      # RFC 2606 占位域
 
     api_main._warn_if_placeholder_config(_Cfg())   # 不抛
+
+
+def test_watch_delete_missing_returns_404_not_ok(api, CFG):
+    """删除一只不在自选里的票 = 404，不是 `{"ok": true}`（2026-11-28）。
+
+    原先一律返回 200 + `{"ok": True}`，前端据此显示「已删除」。
+    如果 code 拼错了（多一位、少一位），读者看到「已删除」而实际什么都没发生 ——
+    他会以为已经删干净了，下次打开还在。
+
+    三种结局必须能分开：删掉了 / 本来就没有 / 删除失败。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def run():
+        async with api() as client:
+            return await client.delete("/api/watch/sh999999", headers=hdr)
+
+    r = asyncio.run(run())
+    assert r.status_code == 404, f"删除不存在的票返回了 {r.status_code}，会让前端说「已删除」"
+    assert "不在自选里" in r.json()["detail"]
+
+
+def test_watch_delete_twice_second_is_404(api, CFG):
+    """连删两次：第一次 200，第二次 404（那条信息本身是准确的）。"""
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def run():
+        async with api() as client:
+            await client.post("/api/watch", json={"code": "sh600519"}, headers=hdr)
+            first = await client.delete("/api/watch/sh600519", headers=hdr)
+            second = await client.delete("/api/watch/sh600519", headers=hdr)
+            return first, second
+
+    first, second = asyncio.run(run())
+    assert first.status_code == 200 and first.json()["removed"] == 1
+    assert second.status_code == 404

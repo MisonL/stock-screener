@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import ipaddress
 import logging
 import os
 import time
@@ -251,18 +252,45 @@ def _challenge() -> JSONResponse:
     )
 
 
-def _client_key(request: Request) -> str:
-    """取客户端 IP。**必须优先用 Cloudflare 的头**。
+def _is_trusted_peer(host: str) -> bool:
+    """连接方是不是"跑在自己前面的那个代理"。
 
-    请求经过 cloudflared 才到 api，`request.client.host` 永远是隧道容器的地址。
-    用它当键等于全世界的失败共用一个桶——攻击者随便试 10 次就能把正常用户锁死。
+    只有**本机 / 私网**地址才可能是 cloudflared 或 nginx；
+    公网地址说明请求是直连进来的，此时 `CF-Connecting-IP`、
+    `X-Forwarded-For` 都是**客户端自己写的**，一个字节都不能信。
     """
-    for header in ("cf-connecting-ip", "x-forwarded-for"):
-        raw = request.headers.get(header)
-        if raw:
-            # X-Forwarded-For 可能是 "client, proxy1, proxy2"，第一跳才是客户端
-            return raw.split(",")[0].strip() or "unknown"
-    return request.client.host if request.client else "unknown"
+    if host == "testclient":                 # Starlette TestClient
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False                          # unix socket、主机名等一律不信
+    return ip.is_private or ip.is_loopback
+
+
+def _client_key(request: Request) -> str:
+    """取客户端 IP，用于限流分桶。
+
+    **只有在请求确实来自代理时才读转发头**（2026-11-28 修）。
+
+    原实现无条件信任 `cf-connecting-ip` / `x-forwarded-for`：只要 api 端口
+    被直连到（配置漏了、或在同一网络里的其它容器），攻击者每次请求换一个
+    `CF-Connecting-IP: 203.0.113.<n>`，就被当成 n 个不同客户端 ——
+    `FAIL_MAX` 永远达不到，**限流完全失效**。`MAX_TRACKED` 那道上限只是
+    防止字典无限增长，挡不住这个绕过。
+
+    判据改成看**连接方地址**：私网/回环才可能是 cloudflared，
+    此时它转发的 `CF-Connecting-IP` 是 Cloudflare 填的（客户端改不了同名头，
+    CF 会覆盖）。公网直连时一律用真实对端地址。
+    """
+    peer = request.client.host if request.client else "unknown"
+    if _is_trusted_peer(peer):
+        for header in ("cf-connecting-ip", "x-forwarded-for"):
+            raw = request.headers.get(header)
+            if raw:
+                # X-Forwarded-For 可能是 "client, proxy1, proxy2"，第一跳才是客户端
+                return raw.split(",")[0].strip() or "unknown"
+    return peer
 
 
 def _blocked_until(key: str, now: float, anonymous: bool = False) -> float:

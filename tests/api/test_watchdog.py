@@ -10,7 +10,6 @@ import pytest
 from api.watchdog import check, in_watch_window
 from core.clock import FixedClock, SH
 from core.db import connect, migrate
-from tests.helpers import SH as _SH
 
 
 def iso(dt):
@@ -419,7 +418,6 @@ def test_churn_fires_within_minutes_of_a_real_incident(conn):
     又不会在只有 3 分钟的量（900 个）时就误报。
     """
     from api.watchdog import AGENT_TURN_CHURN_PER_HOUR
-    from tests.helpers import SH as _SH
 
     def _burst(c, end, minutes):
         for m in range(minutes):

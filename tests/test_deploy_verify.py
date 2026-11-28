@@ -1033,7 +1033,6 @@ def test_outside_windows_deploys_are_allowed():
 
 def test_dry_run_is_never_blocked(monkeypatch, capsys):
     """`--dry-run` 不重启任何东西，不该受窗口限制。"""
-    from datetime import datetime as _dt
 
     monkeypatch.setattr(deploy, "in_blocked_window",
                         lambda now: "每日备份")

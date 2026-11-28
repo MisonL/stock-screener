@@ -140,7 +140,6 @@ def test_sector_events_config_reaches_the_rendered_output(conn):
     from core.clock import FixedClock
     from tests.helpers import SH
     from datetime import datetime
-    import agent.context as C
 
     now = datetime(2026, 11, 20, 10, 0, tzinfo=SH)
     clock = FixedClock(now)

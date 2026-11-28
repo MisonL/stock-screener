@@ -112,7 +112,6 @@ def test_close_digest_written(env):
 # ---- 去重 / 熔断 ---------------------------------------------------------
 
 def test_same_code_same_kind_deduped_once(env):
-    from notify.dispatcher import load_sig as _ls
     env.disp.handle([ev(env, "sh600519")])
     env.disp.handle([ev(env, "sh600519")])
     assert statuses(env.conn) == ["accepted", "suppressed"]
@@ -309,7 +308,6 @@ def test_batch_member_status_follows_publish_result(env):
 
 def test_sector_merge_requires_same_industry_and_kind(env):
     """同行业但 kind 不同（跌破 vs 突破）不能并进同一批。"""
-    from notify.dispatcher import load_sig as _ls
 
     for code in ("sh600519", "sh600000"):
         env.conn.execute("UPDATE stock_meta SET industry='白酒' WHERE code=?", (code,))
@@ -442,7 +440,6 @@ def test_claim_is_atomic_across_processes(tmp_path):
 
 def test_sector_buffer_flush_groups_by_industry_and_kind(env):
     """同窗口混入不同行业/方向时必须分组发，标题不能是首只行业。"""
-    from datetime import datetime as _dt
     from notify.dispatcher import load_sig as _ls
 
     env.conn.execute("UPDATE signals SET level='P0' WHERE code IN ('sh600519','sh600000','sh600036')")
@@ -468,7 +465,6 @@ def test_sector_buffer_flush_groups_by_industry_and_kind(env):
 
 def test_batch_click_points_to_signals(env):
     """合并条点进去是列表页（/signals），不是单票页。"""
-    from datetime import datetime as _dt
     from notify.dispatcher import load_sig as _ls
     for code in ("sh600519", "sh600000", "sh600036"):
         env.conn.execute("UPDATE signals SET level='P0' WHERE code=?", (code,))
@@ -481,7 +477,6 @@ def test_batch_click_points_to_signals(env):
     body = env.conn.execute("SELECT body FROM push_log WHERE seq_id LIKE 'batch-%'").fetchone()
     # click 不入库，只能信渲染函数；直接调渲染验证
     from notify.templates import render_batch
-    import json as _json
     sig = _ls(env.conn, env.ids["sh600519"])
     msg = render_batch([sig] * 3, b"x" * 32, CFG)
     # 链接现在带免密票据（`?t=..&exp=..`），所以不能直接 endswith

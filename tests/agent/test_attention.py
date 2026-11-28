@@ -130,7 +130,6 @@ def test_merge_window_reads_config(env, monkeypatch):
 
 def test_channel_a_bypasses_fatigue(env):
     """通道 B 疲劳阈值 1.0 时，index_move 0.70 被压，通道 A 的 breakdown 仍放行。"""
-    from core.intraday.salience import salience as s_fn
 
     for i in range(20):
         env.conn.execute(

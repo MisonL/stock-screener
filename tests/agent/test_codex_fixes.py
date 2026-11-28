@@ -2715,7 +2715,6 @@ def test_give_up_note_does_not_squeeze_out_market_alerts(tmp_path):
     豁免是安全的：这类便签由 `_flush_give_up()` 按原因每天最多各一条，
     且仍受 `channel_b_daily_cap`(15) 约束。
     """
-    import json as _json
 
     from agent.decision import TurnDecision
     from agent.push import AgentPusher

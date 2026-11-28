@@ -373,7 +373,6 @@ def test_eod_reuses_fresh_market_snapshot(env):
     """
     import json
 
-    from jobs import eod as eod_mod
 
     # 造一份「今天、收盘后」的 market 缓存
     rows = []

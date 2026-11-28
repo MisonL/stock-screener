@@ -48,14 +48,27 @@ export function pctOf(row: QuoteRow): number | null {
   return (p / prev - 1) * 100;
 }
 
-export function IndexBar({ rows, market }: { rows: QuoteRow[]; market: Market }) {
+export function IndexBar({ rows, market, error }: {
+  rows: QuoteRow[]; market: Market; error?: string | null;
+}) {
   const wanted = INDEX_BY_MARKET[market] ?? [];
   if (wanted.length === 0) return null;
 
   const byCode = new Map(rows.map((r) => [r.code, r]));
   const shown = wanted.map((code) => byCode.get(code)).filter((r): r is QuoteRow => !!r);
-  // 一个都没取到就不渲染空壳（首屏还没拉到数据时，别闪一排「—」）
-  if (shown.length === 0) return null;
+  // 一个都没取到就不渲染空壳（首屏还没拉到数据时，别闪一排「—」）。
+  // 但**取数失败**不能静默（2026-11-28）：读者会以为"这个市场本来就没有指数"。
+  // 失败与"确实没有"是两件事，前者必须说出来。
+  if (shown.length === 0) {
+    if (error) {
+      return (
+        <div className="indexbar" role="status">
+          <span className="muted">指数行情读取失败 —— 不代表这个市场没有指数</span>
+        </div>
+      );
+    }
+    return null;
+  }
 
   return (
     <div className="indexbar" aria-label="指数">

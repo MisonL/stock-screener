@@ -64,7 +64,9 @@ export function App() {
 
   // 指数栏按**当前市场**选指数（`IndexBar` 内部决定）；这里不请求 `?market=`
   // —— 指数在快照里的市场分类是「指数」，带上市场参数反而会被筛掉。
-  const { data: quotes } = usePoll<{ rows: QuoteRow[] }>("/api/quotes", 30_000);
+  // 指数栏也要把失败**说出来**（2026-11-28）：原先只取 `data`，
+  // `/api/quotes` 挂掉时指数栏静默变空，读者以为"这个市场没有指数"。
+  const { data: quotes, error: quotesErr } = usePoll<{ rows: QuoteRow[] }>("/api/quotes", 30_000);
 
   const choose = (m: Market) => {
     setCurrent(m);
@@ -89,7 +91,7 @@ export function App() {
         </label>
       </header>
 
-      <IndexBar rows={quotes?.rows ?? []} market={shownMarket} />
+      <IndexBar rows={quotes?.rows ?? []} market={shownMarket} error={quotesErr} />
 
       <main>
         {/* 用当前路由做 key：切页时边界自动重置，上一页的错误不会留在下一页 */}

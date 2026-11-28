@@ -488,4 +488,48 @@ describe("请求乱序与形状异常", () => {
     await waitFor(() => expect(screen.queryByLabelText("删除 sh600519")).toBeTruthy());
     expect(watchN).toBeGreaterThanOrEqual(2);
   });
+
+  test("删除后重新加入同一只票：列表里只有一行（不许产生重复行）", async () => {
+    // 覆盖层若"追加一行"，重新加入会和 data 里那条撞成重复的 React key，
+    // 而且后续成功刷新只返回一条时，旧备注行还残留在界面上
+    // （Codex 2026-11-28 P2）。
+    let watchN = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "DELETE") return new Response("{}", { status: 200 });
+      if (init?.method === "POST") return new Response("{}", { status: 200 });
+      if (path.startsWith("/api/watch")) {
+        watchN += 1;
+        if (watchN === 1) {
+          return new Response(JSON.stringify({ rows: [
+            { code: "sh600519", added_at: "x", note: "原备注", pct_threshold: null },
+          ] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response("boom", { status: 500 });    // 重取一直失败
+      }
+      return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+    });
+    render(<Watch />);
+    fireEvent.click(await screen.findByLabelText("删除 sh600519"));
+    await waitFor(() => expect(screen.queryByLabelText("删除 sh600519")).toBeNull());
+
+    // 重新加入（服务端 POST 成功，但重取仍失败）
+    fireEvent.change(screen.getByLabelText("代码"), { target: { value: "sh600519" } });
+    fireEvent.click(screen.getByText("加入"));
+    await waitFor(() => expect(document.body.textContent).toContain("已加入"));
+
+    // 重新加入后待确认标记要解除 —— 但列表里该 code 只许出现一次
+    // 必须**恰好一条**：0 条说明待确认标记没解除（读者重新加入后看不到它），
+    // 2 条说明覆盖层追加了重复行。两个方向都要挡。
+    await waitFor(() => {
+      expect(screen.queryAllByText("sh600519").length).toBe(1);
+    });
+  });
+
+  // 说明（诚实记录）：本来还想测「删除前那个在途轮询成功时不许清标记」，
+  // 但**注入验证证明它测不出来** —— 因为 `usePoll` 的序号判据
+  // （`my > lastApplied`）已经把那个过期响应整个丢弃了，`data` 根本不会变。
+  // 也就是说这条路径被上游防住了，无法通过改 Watch.tsx 的判据来使其变红。
+  // 与其留一个"看起来在验、其实恒绿"的用例，不如删掉并写清原因。
+
 });

@@ -10,36 +10,40 @@ type Quote = { code: string; price: number; prev_close: number };
 export function Watch() {
   const [bump, setBump] = useState(0);
   const { data, error, state } = usePoll<{ rows: Watch[] }>("/api/watch", 3_000, bump);
-  // 删除成功后先用**本地覆盖层**隐藏该条，不等服务端重取。
-  //
-  // 为什么需要它：「删除已成功、但紧接着的重取失败」时，usePoll 会保留
-  // 旧列表，页面同时显示「已删除」和那一行的删除按钮 —— 自相矛盾。
-  //
-  // 为什么是"覆盖层"而不是"永久过滤"（Codex 2026-11-28 P2）：
-  // 一个永不过期的本地删除标记会变成谎 —— 别的标签页把同一只票加回来，
-  // 本页永远看不到它。所以只要**服务端给了新结果**（`data` 引用变化），
-  // 就丢弃覆盖层、以服务端为准。
-  // 也不能用"state === ok 就清"：删除刚发生、重取还没回来时 state 仍是
-  // 旧的 ok，会在新结果到达前就把标记清掉（实测过，等于没修）。
-  const [localRows, setLocalRows] = useState<Watch[] | null>(null);
-  const prevData = useRef<unknown>(data);
-  useEffect(() => {
-    if (data !== prevData.current) {
-      prevData.current = data;
-      setLocalRows(null);      // 服务端有新结果了，覆盖层退场
-    }
-  }, [data]);
   const { data: quotes } = usePoll<{ rows: Quote[] }>("/api/quotes", 30_000);
   const [code, setCode] = useState("");
   const [note, setNote] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
+
+  // 删除成功但服务端重取还没回来/失败时，本地先隐藏该条 ——
+  // 否则页面同时显示「已删除」和那一行的删除按钮，自相矛盾。
+  //
+  // 设计要点（Codex 2026-11-28 连提两轮，前两版都被挑出漏洞）：
+  //   1. **只记 code，不缓存行**。缓存 `data` 的行会因为闭包拿到点击时的
+  //      旧快照，把等待期间轮询读到的新备注/新条目一起丢掉。
+  //   2. **重取成功才清**。`data` 引用变化不足以判断"这是删除后的结果" ——
+  //      删除前可能还有一个在途的轮询，它成功也会改 `data`，那时清掉
+  //      待确认标记，删除触发的重取又失败，就又回到自相矛盾。
+  //      所以把待确认标记绑定到 `bump`：只有 `bump` 变化之后的成功结果才清。
+  //   3. 重新加入同一只票时把它移出待确认集合（否则本地永远看不到它）。
+  const [pendingDel, setPendingDel] = useState<string[]>([]);
+  const appliedBump = useRef(-1);
+  const prevData = useRef<unknown>(data);
+  useEffect(() => {
+    if (data === prevData.current) return;
+    prevData.current = data;
+    if (bump !== appliedBump.current) {
+      appliedBump.current = bump;
+      setPendingDel([]);        // 删除后的重取成功了，本地标记退场
+    }
+  }, [data, bump]);
 
   const priceOf = (c: string) => (quotes?.rows ?? []).find((q) => q.code === c);
 
   const add = async () => {
     try {
       await postJson("/api/watch", { code, note });
-      setLocalRows((cur) => (cur ? [...cur, { code, added_at: "", note, pct_threshold: null }] : cur));
+      setPendingDel((xs) => xs.filter((x) => x !== code));
       setCode(""); setNote(""); setMsg("已加入");
       setBump((n) => n + 1);
     } catch (err) {
@@ -66,14 +70,14 @@ export function Watch() {
         return;
       }
       setMsg(`已删除 ${c}`);
-      setLocalRows((cur) => (cur ?? data?.rows ?? []).filter((w) => w.code !== c));
+      setPendingDel((xs) => (xs.includes(c) ? xs : [...xs, c]));
       setBump((n) => n + 1);
     } catch (err) {
       setMsg(`删除 ${c} 失败：${String(err)} —— 它可能还在列表里`);
     }
   };
 
-  const rows = localRows ?? (data?.rows ?? []);
+  const rows = (data?.rows ?? []).filter((w) => !pendingDel.includes(w.code));
 
   return (
     <section>
@@ -97,7 +101,7 @@ export function Watch() {
       {/* 空态只能在**成功刷新**、且没有"已删除但尚未被服务端确认"的条目时
           说出口（Codex 2026-11-28 P2）。否则读者会同时看到
           「列表刷新失败」和「还没有自选股」——后者是错的结论。 */}
-      {state === "ok" && rows.length === 0 && localRows === null && (
+      {state === "ok" && rows.length === 0 && pendingDel.length === 0 && (
         <p className="muted empty">还没有自选股（上面输入代码加入）</p>
       )}
 

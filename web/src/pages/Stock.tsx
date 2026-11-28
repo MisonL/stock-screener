@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { getJson, usePoll } from "../lib/api";
+import { Loading } from "../components/Status";
 import { aggregate, type KBar, type Period } from "../lib/aggregate";
 import { changeColor } from "../lib/colors";
 import { boxOverlay, posInBox, type PoolRow } from "../lib/boxOverlay";
@@ -83,15 +84,49 @@ export function Stock({ code, market }: { code: string; market: string }) {
   const [adjust, setAdjust] = useState<"raw" | "adj">("raw");
   const [daily, setDaily] = useState<KBar[]>([]);
   const [pool, setPool] = useState<PoolRow | null>(null);
+  // 「取数失败」与「本来就没有」必须分开（2026-11-28 修）。
+  //
+  // 原先两条 `.catch(() => setDaily([]))` 把失败**无条件吞成空数组**，
+  // 于是 K 线接口挂了，页面显示的是「没有足够的 K 线」——读者会以为
+  // 这只票上市时间短、或者数据源本来就没有，而事实是请求失败了。
+  // 与主系统那批缺陷同因：**「没取到」被呈现成「没有」**。
+  // 空态可以让读者得出「这票没数据」的结论，失败态不会。
+  const [klineErr, setKlineErr] = useState<string | null>(null);
+  const [poolErr, setPoolErr] = useState<string | null>(null);
+  // 重试计数：作为 effect 依赖，点一次就重新取一次。
+  // 不能用「切周期」来触发——那是靠副作用重取，读者看到周期变了会困惑。
+  const [reload, setReload] = useState(0);
+  // 请求**还在路上**时既不是"成功但没数据"、也不是"失败"（2026-11-28 修）。
+  // 原先只有一个 error 状态：点「重试」会先清掉 error，而 `daily` 还是失败时
+  // 留下的空数组 —— 于是**请求还没回来**，页面就先显示「没有足够的 K 线」。
+  const [klinePhase, setKlinePhase] = useState<"loading" | "ok" | "error">("loading");
 
   useEffect(() => {
+    let gone = false;   // 切票/切周期时丢掉上一只票的迟到响应
+    setKlineErr(null);
+    setKlinePhase("loading");
     getJson<{ bars: KBar[] }>(`/api/kline/${code}?days=${PERIOD_DAYS[period]}&adjust=${adjust}`)
-      .then((r) => setDaily(r.bars ?? []))
-      .catch(() => setDaily([]));
+      .then((r) => {
+        if (gone) return;
+        setDaily(r.bars ?? []);
+        setKlinePhase("ok");
+      })
+      .catch((e) => {
+        if (gone) return;
+        setDaily([]);
+        setKlineErr(e instanceof Error ? e.message : String(e));
+        setKlinePhase("error");
+      });
+    setPoolErr(null);
     getJson<{ rows: PoolRow[] }>("/api/pool").then((r) => {
-      setPool(r.rows.find((x) => x.code === code) ?? null);
-    }).catch(() => setPool(null));
-  }, [code, period, adjust]);
+      if (!gone) setPool(r.rows.find((x) => x.code === code) ?? null);
+    }).catch((e) => {
+      if (gone) return;
+      setPool(null);
+      setPoolErr(e instanceof Error ? e.message : String(e));
+    });
+    return () => { gone = true; };
+  }, [code, period, adjust, reload]);
 
   // 周/月是真聚合（ISO 周、自然月），不是「把天数改小」——同一份日线派生三个周期
   const bars = useMemo(() => aggregate(daily, period), [daily, period]);
@@ -118,7 +153,21 @@ export function Stock({ code, market }: { code: string; market: string }) {
         </button>
       </div>
 
-      <KLineChart bars={bars} overlays={pool ? boxOverlay(pool, bars) : []} />
+      {/* 失败态优先于空态：接口挂了却说「没有足够的 K 线」是误导 */}
+      {klinePhase === "error" ? (
+        <p className="bad" role="alert">
+          K 线加载失败（{klineErr}）—— 这不代表这只票没有数据。
+          <button onClick={() => setReload((n) => n + 1)}>重试</button>
+        </p>
+      ) : klinePhase === "loading" ? (
+        <Loading label="正在拉 K 线…" />
+      ) : (
+        <KLineChart bars={bars} overlays={pool ? boxOverlay(pool, bars) : []} />
+      )}
+
+      {poolErr && (
+        <p className="muted">箱体信息读取失败（{poolErr}）—— 不代表这只票不在池子里。</p>
+      )}
 
       {pool && (
         <p className="muted">

@@ -193,7 +193,10 @@ export function AgentLog() {
   // 日期选择器默认今天；页面上「按时间倒序，一天一屏」（§7.6.2）
   const [date, setDate] = useState<string>(() => todayLocal());
   const { data, error } = usePoll<AgentLogBody>(`/api/agent-log?date=${toApiDate(date)}`, 30_000);
-  const { data: pushData } = usePoll<PushLogBody>(`/api/push-log?date=${toApiDate(date)}`, 30_000);
+  // 推送日志的 error 原先被直接丢弃：读取失败时 `pushData` 永远是 undefined，
+  // 列表就一直显示「加载中…」——一个**永远不结束**的加载态（2026-11-28 修）。
+  // 回合列表那边早就区分了 error / data / 加载中，这里漏了，同函数内两套标准。
+  const { data: pushData, error: pushError } = usePoll<PushLogBody>(`/api/push-log?date=${toApiDate(date)}`, 30_000);
   const summary = data?.summary;
   const turns = useMemo(() => (data?.turns ?? []).slice().reverse(), [data]);
   const pushes = pushData?.rows ?? [];
@@ -239,6 +242,16 @@ export function AgentLog() {
       <div className="logfilter">
         <h2>推送历史</h2>
       </div>
+      {/* 刷新失败时**不要连同上次的汇总一起藏掉**（Codex 2026-11-28 P3）：
+          已送达/被抑制/失败这三个数是上一次成功读到的，仍然有参考价值；
+          而明细最多 500 条，读者没法从列表自己数出汇总。
+          所以：失败提示单独一行，汇总保留并标明来历。 */}
+      {pushError && (
+        <div className="statusbar">
+          <span className="badge bad" role="alert">推送记录读取失败：{pushError}</span>
+          {pushData && <span className="badge">以下汇总来自上次成功读取</span>}
+        </div>
+      )}
       {pushData && (
         <div className="statusbar">
           <span className="badge">已送达 {pushCounts.accepted ?? 0}</span>
@@ -253,7 +266,10 @@ export function AgentLog() {
       <ul className="list pushlist">
         {pushes.map((r, i) => <PushRowItem key={`${r.ts}-${i}`} row={r} />)}
         {pushes.length === 0 && (
-          <li className="muted">{pushData ? `这一天没有推送记录（${date}）` : "加载中…"}</li>
+          <li className="muted">
+            {pushError ? "推送记录读取失败，不代表今天没有推送"
+              : pushData ? `这一天没有推送记录（${date}）` : "加载中…"}
+          </li>
         )}
       </ul>
     </section>

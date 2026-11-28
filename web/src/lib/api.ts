@@ -30,31 +30,64 @@ export type PollState = "loading" | "ok" | "error";
 export function usePoll<T>(
   path: string,
   intervalMs: number,
+  // 可选「立刻重取」信号：调用方写操作成功后 +1，就能马上拿到新数据，
+  // 不必等下一次轮询（否则「已删除」与列表要错开一整个轮询周期）。
+  // 用可选参数而非新 hook，现有调用点一字不改。
+  reloadKey?: number,
 ): { data: T | null; error: string | null; state: PollState } {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const alive = useRef(true);
+  const prevPath = useRef(path);
+  const firstRun = useRef(true);
 
   useEffect(() => {
-    alive.current = true;
+    // 每次 effect 一份**局部**存活标记，不能用共享的 ref（2026-11-28 修）。
+    //
+    // 原先是一个 `useRef(true)`：cleanup 时置 false，新 effect 又置回 true。
+    // 于是「旧请求还没回来、新一轮已经开始」时，旧响应看到的是 `true`，
+    // **照样覆盖新数据**。实测形态：连删两只自选股，第一次刷新比第二次慢，
+    // 旧列表回来把刚删掉的那只又写回去，界面明确说过「已删除」却没删掉。
+    // 同一个 bug 也会让切日期的 AgentLog 显示上一天的错误。
+    let alive = true;
+    // **只有 path 变了才清状态** —— 那是"换了一份数据源"（切板块、切日期），
+    // 不清的话新请求还没回来时，页面显示的是上一个资源的内容或错误。
+    //
+    // `reloadKey` 变（写操作后同源重取）**绝不清**：那会让列表在删除后
+    // 闪一下空白，读者刚点完「删除」，列表整片消失再出现，比不刷新更糟。
+    // 保留旧数据、由新响应覆盖，是这里的正确语义
+    // （与下面 `state` 的"已有数据后又失败仍算 ok"同一考虑）。
+    if (!firstRun.current && prevPath.current !== path) {
+      setData(null);
+      setError(null);
+    }
+    prevPath.current = path;
+    firstRun.current = false;
+    // 每次请求一个序号，**只让最新那次的结果落地**（Codex 2026-11-28 P2）。
+    // `alive` 只解决"effect 已卸载"，解决不了"同一 effect 内响应乱序"：
+    // 轮询每 3s 发一次，若某次特别慢，它的响应会晚于下一次到达，
+    // 于是界面先显示新数据、再被旧数据盖回去 —— 看起来像"数据自己变回去了"。
+    // 实测形态：删除后立即重取拿到空列表但耗时超过 3s，期间用户重新加入
+    // 该股，下一轮显示出来，迟到的空列表又把它藏掉。
+    let seq = 0;
     const tick = async () => {
+      const my = ++seq;
       try {
         const next = await getJson<T>(path);
-        if (alive.current) {
+        if (alive && my === seq) {
           setData(next);
           setError(null);
         }
       } catch (err) {
-        if (alive.current) setError(String(err));
+        if (alive && my === seq) setError(String(err));
       }
     };
     void tick();
     const timer = setInterval(tick, intervalMs);
     return () => {
-      alive.current = false;
+      alive = false;
       clearInterval(timer);
     };
-  }, [path, intervalMs]);
+  }, [path, intervalMs, reloadKey]);
 
   // 已有一份数据后又失败：仍算 `ok`（旧数据继续显示），error 另行提示，
   // 不让一次抖动把整页内容擦成空白。

@@ -81,6 +81,11 @@ export function Watch() {
       }
       setMsg(`已删除 ${c}`);
       setPendingDel((xs) => (xs.includes(c) ? xs : [...xs, c]));
+      // 同时从「本地已加入」里移除（Codex 2026-11-28 P2）：
+      // 若加入后的重取失败，新股只由 `pendingAdd` 渲染 —— 此时删掉它，
+      // `pendingDel` 只过滤服务端快照，那一行和删除按钮会一直留到下次成功刷新，
+      // 而界面已经说过「已删除」。
+      setPendingAdd((xs) => xs.filter((w) => w.code !== c));
       wantOk.current = okSeq + 1;      // 等删除之后的那次成功
       setBump((n) => n + 1);
     } catch (err) {

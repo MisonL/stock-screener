@@ -646,4 +646,37 @@ describe("请求乱序与形状异常", () => {
     await waitFor(() => expect(screen.queryAllByText("sh600519").length).toBe(1));
     expect(document.body.textContent).toContain("新加的");
   });
+
+  test("加入后重取失败的新股，删除后也必须立刻消失", async () => {
+    // `pendingAdd` 渲染的行不受 `pendingDel` 约束（后者只过滤服务端快照），
+    // 所以删除它时如果不同步清 pendingAdd，界面说了「已删除」但那一行
+    // 和删除按钮会一直留到下一次成功刷新（Codex 2026-11-28 P2）。
+    let watchN = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "POST" || init?.method === "DELETE") {
+        return new Response("{}", { status: 200 });
+      }
+      if (path.startsWith("/api/watch")) {
+        watchN += 1;
+        if (watchN === 1) {
+          return new Response(JSON.stringify({ rows: [] }),
+            { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response("boom", { status: 500 });   // 之后一直失败
+      }
+      return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+    });
+    render(<Watch />);
+    fireEvent.change(await screen.findByLabelText("代码"), { target: { value: "sh600519" } });
+    fireEvent.click(screen.getByText("加入"));
+    // 本地合并出来的那一行
+    const delBtn = await screen.findByLabelText("删除 sh600519");
+    fireEvent.click(delBtn);
+    // 删除成功后它必须立刻消失
+    // 只断言**列表项**消失：页面上「已删除 sh600519」这句提示本身
+    // 就包含该代码，拿整页 textContent 断言会误伤提示文案。
+    await waitFor(() => expect(screen.queryByLabelText("删除 sh600519")).toBeNull());
+    expect(screen.queryAllByText("sh600519").length).toBe(0);
+  });
 });

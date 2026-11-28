@@ -34,11 +34,19 @@ export function usePoll<T>(
   // 不必等下一次轮询（否则「已删除」与列表要错开一整个轮询周期）。
   // 用可选参数而非新 hook，现有调用点一字不改。
   reloadKey?: number,
-): { data: T | null; error: string | null; state: PollState } {
+): { data: T | null; error: string | null; state: PollState; okSeq: number } {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const prevPath = useRef(path);
   const firstRun = useRef(true);
+  // 成功次数。调用方靠它判断"某次成功是不是**我这次写操作之后**才发生的"。
+  //
+  // 为什么不能靠 `data` 引用变化：删除前发出的那个 GET 可以在 effect 清理前
+  // 通过序号检查，它的状态更新会**和删除操作的更新在同一批次**里被 React
+  // 提交 —— 此时 `data` 变了，但它并不是删除后的结果。
+  // 实测（Codex 2026-11-28）：同一批次释放两个响应时，页面会把已删除的
+  // 那一行重新显示出来。
+  const [okSeq, setOkSeq] = useState(0);
 
   useEffect(() => {
     // 每次 effect 一份**局部**存活标记，不能用共享的 ref（2026-11-28 修）。
@@ -84,6 +92,7 @@ export function usePoll<T>(
           lastApplied = my;
           setData(next);
           setError(null);
+          setOkSeq((n) => n + 1);
         }
       } catch (err) {
         if (alive && my > lastApplied) {
@@ -103,5 +112,5 @@ export function usePoll<T>(
   // 已有一份数据后又失败：仍算 `ok`（旧数据继续显示），error 另行提示，
   // 不让一次抖动把整页内容擦成空白。
   const state: PollState = data !== null ? "ok" : error !== null ? "error" : "loading";
-  return { data, error, state };
+  return { data, error, state, okSeq };
 }

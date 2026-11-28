@@ -9,7 +9,7 @@ type Quote = { code: string; price: number; prev_close: number };
 
 export function Watch() {
   const [bump, setBump] = useState(0);
-  const { data, error, state } = usePoll<{ rows: Watch[] }>("/api/watch", 3_000, bump);
+  const { data, error, state, okSeq } = usePoll<{ rows: Watch[] }>("/api/watch", 3_000, bump);
   const { data: quotes } = usePoll<{ rows: Quote[] }>("/api/quotes", 30_000);
   const [code, setCode] = useState("");
   const [note, setNote] = useState("");
@@ -27,23 +27,33 @@ export function Watch() {
   //      所以把待确认标记绑定到 `bump`：只有 `bump` 变化之后的成功结果才清。
   //   3. 重新加入同一只票时把它移出待确认集合（否则本地永远看不到它）。
   const [pendingDel, setPendingDel] = useState<string[]>([]);
-  const appliedBump = useRef(-1);
-  const prevData = useRef<unknown>(data);
+  // 「加入」也要本地合并：写成功但重取失败时，新加入的那条必须能看到
+  // （Codex 2026-11-28 P2）。
+  const [pendingAdd, setPendingAdd] = useState<Watch[]>([]);
+  // 期望的"写操作之后的成功序号"：`okSeq` 达到它才清本地标记。
+  //
+  // ⚠️ 不能用 `data` 引用变化来判断（这是第二版被挑出的漏洞）：
+  // 删除前发出的那个 GET 能在 effect 清理前通过序号检查，它的更新会和
+  // 删除操作的更新**在同一批次**被 React 提交 —— data 变了，但它不是
+  // 删除后的结果，清掉标记就会把已删除的行重新显示出来。
+  const wantOk = useRef<number | null>(null);
   useEffect(() => {
-    if (data === prevData.current) return;
-    prevData.current = data;
-    if (bump !== appliedBump.current) {
-      appliedBump.current = bump;
-      setPendingDel([]);        // 删除后的重取成功了，本地标记退场
-    }
-  }, [data, bump]);
+    if (wantOk.current === null || okSeq < wantOk.current) return;
+    wantOk.current = null;
+    setPendingDel([]);
+    setPendingAdd([]);
+  }, [okSeq]);
 
   const priceOf = (c: string) => (quotes?.rows ?? []).find((q) => q.code === c);
 
   const add = async () => {
     try {
       await postJson("/api/watch", { code, note });
+      // 本地先合并这一行：万一紧接着的重取失败，新加入的也必须看得见
       setPendingDel((xs) => xs.filter((x) => x !== code));
+      setPendingAdd((xs) => [...xs.filter((w) => w.code !== code),
+        { code, added_at: "", note, pct_threshold: null }]);
+      wantOk.current = okSeq + 1;
       setCode(""); setNote(""); setMsg("已加入");
       setBump((n) => n + 1);
     } catch (err) {
@@ -71,13 +81,18 @@ export function Watch() {
       }
       setMsg(`已删除 ${c}`);
       setPendingDel((xs) => (xs.includes(c) ? xs : [...xs, c]));
+      wantOk.current = okSeq + 1;      // 等删除之后的那次成功
       setBump((n) => n + 1);
     } catch (err) {
       setMsg(`删除 ${c} 失败：${String(err)} —— 它可能还在列表里`);
     }
   };
 
-  const rows = (data?.rows ?? []).filter((w) => !pendingDel.includes(w.code));
+  const rows = [
+    ...(data?.rows ?? []).filter((w) => !pendingDel.includes(w.code)),
+    // 本地已确认加入、但服务端还没回显的行（按 code 去重，避免重复 key）
+    ...pendingAdd.filter((w) => !(data?.rows ?? []).some((x) => x.code === w.code)),
+  ];
 
   return (
     <section>

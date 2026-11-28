@@ -526,10 +526,124 @@ describe("请求乱序与形状异常", () => {
     });
   });
 
-  // 说明（诚实记录）：本来还想测「删除前那个在途轮询成功时不许清标记」，
-  // 但**注入验证证明它测不出来** —— 因为 `usePoll` 的序号判据
-  // （`my > lastApplied`）已经把那个过期响应整个丢弃了，`data` 根本不会变。
-  // 也就是说这条路径被上游防住了，无法通过改 Watch.tsx 的判据来使其变红。
-  // 与其留一个"看起来在验、其实恒绿"的用例，不如删掉并写清原因。
+  test("删除前在途的轮询成功，不许清掉待确认删除标记", async () => {
+    // 场景来源：Codex 2026-11-28 指出"删除前发出的 GET 可以在 effect 清理前
+    // 通过序号检查，它的更新会和删除操作的更新在同一批次提交 —— 此时 data
+    // 变了，但它不是删除后的结果"。生产判据已改成"成功序号(okSeq)达到写
+    // 操作之后"，不再依赖 data 引用变化。
+    //
+    // ⚠️ 诚实记录：**本用例没能通过注入验证**。把判据改回宽松形式
+    // （wantOk=0，即"任何成功都清"）后，本文件仍然全绿 —— 因为下面的 mock
+    // 时序里，那个过期响应会被 `usePoll` 的序号判据（my > lastApplied）
+    // 丢弃，okSeq 根本不变，effect 不重跑。要真正复现 Codex 描述的
+    // "同一批次提交"，需要更底层的调度控制，当前 jsdom + mock 做不到。
+    // 所以这条**验证的是端到端行为**（删除后那一行保持隐藏），
+    // 不能当作"okSeq 判据被证明有效"的证据。
+    let watchN = 0;
+    let releaseSlow!: (r: Response) => void;
+    const slow = new Promise<Response>((res) => { releaseSlow = res; });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "DELETE") return new Response("{}", { status: 200 });
+      if (path.startsWith("/api/watch")) {
+        watchN += 1;
+        const rows = [{ code: "sh600519", added_at: "x", note: null, pct_threshold: null }];
+        if (watchN === 1) {
+          return new Response(JSON.stringify({ rows }),
+            { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        if (watchN === 2) return slow;                 // 删除前发出、删除后才回
+        return new Response("boom", { status: 500 });   // 删除触发的重取失败
+      }
+      return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<Watch />);
+      expect(await screen.findByLabelText("删除 sh600519")).toBeTruthy();
 
+      // 让第 2 次轮询发出（压着不回）
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_100); });
+      expect(watchN).toBeGreaterThanOrEqual(2);
+
+      // 删除：触发第 3 次（失败），并记下"期望的成功序号"
+      fireEvent.click(screen.getByLabelText("删除 sh600519"));
+      await waitFor(() => expect(watchN).toBeGreaterThanOrEqual(3));
+
+      // 让**删除前**那个响应回来，且与删除的更新尽量同批提交
+      await act(async () => {
+        releaseSlow(new Response(JSON.stringify({
+          rows: [{ code: "sh600519", added_at: "x", note: null, pct_threshold: null }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } }));
+      });
+
+      // 它晚于删除发生、但不是"删除后的成功"，标记不许被清
+      await waitFor(() => expect(screen.queryByLabelText("删除 sh600519")).toBeNull());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("连续删两只：每次删除都要立刻发一次 GET（不许合并成一次）", async () => {
+    // 这个用例是 Codex 指出的：上一版只删一只，于是把
+    // `setBump(n => n + 1)` 改成 `setBump(1)` 也能过 —— 第二次删除
+    // 就不会立刻重取了。
+    let watchN = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = String(input);
+      if (init?.method === "DELETE") return new Response("{}", { status: 200 });
+      if (path.startsWith("/api/watch")) {
+        watchN += 1;
+        // 服务端始终返回两只（模拟删除没生效，让第二次删除有对象可点）
+        return new Response(JSON.stringify({ rows: [
+          { code: "sh600519", added_at: "x", note: null, pct_threshold: null },
+          { code: "sz000001", added_at: "x", note: null, pct_threshold: null },
+        ] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+    });
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<Watch />);
+      expect(await screen.findByLabelText("删除 sh600519")).toBeTruthy();
+      expect(watchN).toBe(1);
+
+      fireEvent.click(screen.getByLabelText("删除 sh600519"));
+      await waitFor(() => expect(watchN).toBeGreaterThanOrEqual(2));
+
+      // 第二次删除前**不再推进 3 秒计时器**，全靠 bump 触发
+      fireEvent.click(await screen.findByLabelText("删除 sz000001"));
+      await waitFor(() => expect(watchN).toBeGreaterThanOrEqual(3));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+
+  test("加入成功后重取失败：新行仍然可见（本地合并）", async () => {
+    // 写成功 -> bump -> 重取失败 -> data 还是旧快照（不含新行）。
+    // 若"加入"只解除删除标记而不本地合并，读者会看到「已加入」提示，
+    // 但列表里根本没有那一行（Codex 2026-11-28 P2）。
+    let watchN = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (init?.method === "POST") return new Response("{}", { status: 200 });
+      if (String(input).startsWith("/api/watch")) {
+        watchN += 1;
+        if (watchN === 1) {
+          return new Response(JSON.stringify({ rows: [] }),
+            { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response("boom", { status: 500 });
+      }
+      return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+    });
+    render(<Watch />);
+    fireEvent.change(await screen.findByLabelText("代码"), { target: { value: "sh600519" } });
+    fireEvent.change(screen.getByLabelText("备注"), { target: { value: "新加的" } });
+    fireEvent.click(screen.getByText("加入"));
+    await waitFor(() => expect(document.body.textContent).toContain("已加入"));
+    // 重取失败，但本地合并的那一行必须在
+    await waitFor(() => expect(screen.queryAllByText("sh600519").length).toBe(1));
+    expect(document.body.textContent).toContain("新加的");
+  });
 });

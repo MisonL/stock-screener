@@ -16,6 +16,9 @@
   --ink-2: #4d545c;
   --accent: #1565c0;
   --accent-soft: #e8f0fe;
+  /* 折半行底色（2026-11-28）：原先写在 JSX 的 inline style 里，
+     深色模式下会僵住 —— 颜色必须走令牌，主题才能整体切换。 */
+  --row-discounted: #f1f3f4;
   /* 间距与圆角统一走这里，避免每个 class 各写一套数值 */
   --gap: 12px;
   --pad: 14px;
@@ -108,7 +111,10 @@ nav {
   padding: 0 4px env(safe-area-inset-bottom, 0);
 }
 nav::-webkit-scrollbar { display: none; }
-nav button {
+nav /* A 组已折半的行：底色与卡片区分开（原先只在 JSX 里 inline 设色） */
+tr.discounted, li.discounted { background: var(--row-discounted); }
+
+button {
   flex: 0 0 auto; min-width: 64px;
   /* 高度 44px（WCAG 2.5.5 AAA 的触控目标下限）。
      原先 padding 10/8 + 13px 行高 = 38px —— 超过 AA(2.5.8) 的 24px

@@ -60,7 +60,6 @@ export function Pool({ market }: { market: string }) {
                 <Fragment key={r.code}>
                   <tr onClick={() => setOpen(open === r.code ? null : r.code)}
                       className={`clickable${discounted ? " discounted" : ""}`}
-                      style={discounted ? { background: "#f1f3f4" } : undefined}
                       title={discounted ? "A 组已折半" : "点击查看因子明细"}>
                     <td>{r.rank}</td>
                     <td><Link to={`/stock/${r.code}`}>{r.code}</Link></td>

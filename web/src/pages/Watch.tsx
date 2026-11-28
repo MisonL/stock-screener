@@ -14,6 +14,16 @@ export function Watch() {
   const [code, setCode] = useState("");
   const [note, setNote] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
+  // 成功提示几秒后自动消失；**失败提示保留**（2026-11-28）。
+  //
+  // 原先两种提示都不清：删完一只，那行「已删除 sh600519」会一直挂在那里，
+  // 直到下一次操作 —— 读者切回来看不出它是刚才那次的结果还是本次的。
+  // 失败则必须留着：它是"刚才那件事没成"的唯一线索，自动消失等于让读者错过。
+  useEffect(() => {
+    if (!msg || !msg.startsWith("已")) return;
+    const t = setTimeout(() => setMsg(null), 5_000);
+    return () => clearTimeout(t);
+  }, [msg]);
 
   // 删除成功但服务端重取还没回来/失败时，本地先隐藏该条 ——
   // 否则页面同时显示「已删除」和那一行的删除按钮，自相矛盾。
@@ -108,7 +118,10 @@ export function Watch() {
         <input placeholder="备注" value={note} onChange={(e) => setNote(e.target.value)}
                aria-label="备注" />
         <button onClick={add} disabled={code.length < 6}>加入</button>
-        {msg && <span className="muted">{msg}</span>}
+        {/* role=status 让屏幕阅读器播报操作结果，而不是只靠视觉 */}
+        {msg && (
+          <span className="muted" role="status" aria-live="polite">{msg}</span>
+        )}
       </div>
 
       {state === "loading" && <Loading label="正在拉取自选…" />}

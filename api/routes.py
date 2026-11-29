@@ -275,8 +275,19 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         # 拿 http:// 或 host 放行等于把 CSRF 防护交给网络层。
         origin = request.headers.get("origin")
         host = str(cfg.notify.public_host).strip()
-        if not origin or origin != f"https://{host}":
-            raise HTTPException(status_code=400, detail="同源校验失败")
+        want = f"https://{host}"
+        if not origin or origin != want:
+            # 错误信息要说清**收到的**和**期望的**（2026-11-29）：写操作被拒时
+            # 用户看到的往往只是"点了没反应"。最常见的原因是部署时没改
+            # `config/notify.yaml` 的 `public_host`（仍是占位域名），
+            # 或者从 `http://` / IP 直连首页 —— 这两种都能从这条消息里看出来。
+            # 不含任何凭据，`host` 本来就在地址栏里。
+            raise HTTPException(
+                status_code=400,
+                detail=(f"跨源写操作被拒绝：Origin 必须是 {want}，"
+                        f"实际收到 {origin or '（空）'}。"
+                        "若这是你自己的部署，检查 config/notify.yaml 的 public_host。"),
+            )
 
     @app.post("/api/watch")
     async def watch_add(request: Request):

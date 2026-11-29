@@ -1,9 +1,31 @@
 /** 只读 API 的极小封装 + 轮询 hook（行情 30s、池子/自选 3s、状态 10s）。 */
 import { useEffect, useRef, useState } from "react";
 
+/**
+ * 非 2xx 时把**后端给的 `detail` 带上**（2026-11-29）。
+ *
+ * 原先只抛 `"${path} → ${status}"`，于是同源校验失败时页面显示
+ * `失败：Error: /api/watch → 400` —— 用户看不出是自己配的域名不对，
+ * 还是代码坏了，还是网络问题。后端明明写了 `detail: "同源校验失败"`，
+ * 却在最后一跳被丢掉。
+ *
+ * `detail` 可能不是字符串（FastAPI 校验错误是数组），解析失败就退回状态码。
+ * 不把整个 body 塞进去：错误提示要一眼能读，不是日志。
+ */
+async function httpError(path: string, resp: Response): Promise<Error> {
+  let detail = "";
+  try {
+    const body = (await resp.clone().json()) as { detail?: unknown };
+    if (typeof body?.detail === "string") detail = body.detail;
+  } catch {
+    // 不是 JSON（网关错误页、空 body）：保持 detail 为空
+  }
+  return new Error(detail ? `${path} → ${resp.status}：${detail}` : `${path} → ${resp.status}`);
+}
+
 export async function getJson<T>(path: string): Promise<T> {
   const resp = await fetch(path, { headers: { Accept: "application/json" } });
-  if (!resp.ok) throw new Error(`${path} → ${resp.status}`);
+  if (!resp.ok) throw await httpError(path, resp);
   return (await resp.json()) as T;
 }
 
@@ -13,7 +35,7 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!resp.ok) throw new Error(`${path} → ${resp.status}`);
+  if (!resp.ok) throw await httpError(path, resp);
   return (await resp.json()) as T;
 }
 

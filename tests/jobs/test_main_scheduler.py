@@ -1887,3 +1887,31 @@ def test_heartbeat_stops_touching_when_scheduler_dies():
     # 脏值也不许判成真
     assert heartbeat_is_fresh({"tick_last_epoch": "abc"},
                               now=boot + BOOT_GRACE_S + 10) is False
+
+
+def test_every_health_write_goes_through_the_freshness_check():
+    """**每一个**写健康文件的地方都必须过判据（2026-11-29，P1）。
+
+    第一次修只改了 `_touch_loop`，而 `health_touch_job` 还在无条件
+    `touch` 同一个文件 —— 只要 APScheduler 还在跑（哪怕 tick 已经卡死、
+    数据库写不进去），它照样每 30 秒刷新，容器永远 healthy。
+
+    换个地方加判据、留着另一个无条件写者，等于没修。这条守卫扫源码，
+    确保"写健康文件"和"判新鲜度"总是成对出现。
+    """
+    import re
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent.parent / "jobs" / "main.py").read_text(
+        encoding="utf-8")
+    # 找到所有 touch 健康文件的行，往上 3 行内必须出现 heartbeat_is_fresh
+    offenders = []
+    lines = src.split("\n")
+    for i, ln in enumerate(lines):
+        # 跳过注释与文档字符串里的示例：只判真代码行（行首是缩进 + Path(...)）
+        if "jobs_healthy" in ln and ".touch()" in ln \
+                and not ln.lstrip().startswith("#") and "`" not in ln:
+            window = "\n".join(lines[max(0, i - 3):i + 1])
+            if "heartbeat_is_fresh" not in window:
+                offenders.append(f"第 {i + 1} 行：{ln.strip()}")
+    assert not offenders, "有地方无条件刷新健康文件，会绕过心跳判据：\n" + "\n".join(offenders)

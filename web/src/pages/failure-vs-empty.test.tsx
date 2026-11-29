@@ -841,3 +841,58 @@ describe("首页状态栏：还没取到 ≠ 没有心跳", () => {
     expect(document.body.textContent).not.toContain("jobs 无心跳");
   });
 });
+
+describe("自选：重复加入不该改动既有数据，404 不该留永久空洞", () => {
+  // 2026-11-29 审查（codex）发现两条：
+  // ① 后端 upsert 的 COALESCE 只保留 NULL，而前端总把 note="" 提交上去
+  //    —— 重复加入一只已有备注的票会把备注清空。用户什么也没输。
+  // ② 删除返回 404 的分支设置了 pendingDel 却没设 wantOk，于是标记
+  //    永不清除；这只票若是最后一项，空列表提示会被永久压住。
+
+  test("备注为空时不提交 note 字段", async () => {
+    const calls: Array<{ url: string; body: unknown }> = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input).split("?")[0];
+      if (init?.method === "POST") {
+        calls.push({ url, body: JSON.parse(String(init.body)) });
+      }
+      const body = url === "/api/watch" ? { rows: [] } : { as_of: null, rows: [] };
+      return new Response(JSON.stringify(body), { status: 200,
+        headers: { "Content-Type": "application/json" } });
+    });
+    render(<Watch />);
+    await waitFor(() => expect(document.body.textContent).toContain("加入"));
+    fireEvent.change(screen.getByLabelText("代码"), { target: { value: "sh600519" } });
+    fireEvent.click(screen.getByText("加入"));
+    await waitFor(() => expect(calls.length).toBeGreaterThan(0));
+    expect(calls[0].body).toEqual({ code: "sh600519" });
+    expect("note" in (calls[0].body as object)).toBe(false);
+  });
+
+  test("删除返回 404 后，下一次成功刷新能把该条从列表里清掉", async () => {
+    let deleted = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input).split("?")[0];
+      if (init?.method === "DELETE") {
+        deleted = true;
+        return new Response(JSON.stringify({ detail: "不在自选里" }),
+          { status: 404, headers: { "Content-Type": "application/json" } });
+      }
+      // 删完之后服务端列表就空了
+      const body = url === "/api/watch"
+        ? { rows: deleted ? [] : [{ code: "sh600519", note: null,
+                                   pct_threshold: null, added_at: "" }] }
+        : { as_of: null, rows: [] };
+      return new Response(JSON.stringify(body), { status: 200,
+        headers: { "Content-Type": "application/json" } });
+    });
+    render(<Watch />);
+    await waitFor(() => expect(document.body.textContent).toContain("sh600519"));
+    fireEvent.click(screen.getByLabelText("删除 sh600519"));
+    await waitFor(() => expect(document.body.textContent).toContain("不在自选里"));
+    // 标记必须被清掉 —— 否则「还没有自选」这句提示永远出不来。
+    // 判据用空态文案而不是"全文不含代码"：提示条里本来就有
+    // 「sh600519 不在自选里」，那是该说的话。
+    await waitFor(() => expect(document.body.textContent).toContain("还没有自选股"));
+  });
+});

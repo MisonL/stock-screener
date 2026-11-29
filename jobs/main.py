@@ -137,9 +137,16 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         原先 `Path("/tmp/jobs_healthy").touch()` 写在 `heartbeat_job` 里，于是
         EOD 持写锁约 4 分钟时它跟着被阻塞。compose 的健康检查是
         `find /tmp/jobs_healthy -mmin -2`、每 60 秒一次、连 3 次失败判 unhealthy——
-        正好会被那 4 分钟打穿。标记只反映「进程还在」，不该受写锁影响。
+        正好会被那 4 分钟打穿。
+
+        ⚠️ 2026-11-29 第二次修：这里**也必须用 `heartbeat_is_fresh`**。
+        原先无条件 touch，于是 `_touch_loop` 的修复被完全绕过 —— 只要
+        APScheduler 还在跑（哪怕 tick 已经卡死、数据库写不进去），
+        这个任务照样每 30 秒刷新文件，容器永远 healthy。
+        换个地方加判据、留着另一个无条件写者，等于没修。
         """
-        Path("/tmp/jobs_healthy").touch()
+        if heartbeat_is_fresh(state):
+            Path("/tmp/jobs_healthy").touch()
 
     def eod_job():
         from jobs.after_close import run as after_close

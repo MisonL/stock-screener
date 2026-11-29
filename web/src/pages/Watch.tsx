@@ -72,7 +72,14 @@ export function Watch() {
 
   const add = async () => {
     try {
-      await postJson("/api/watch", { code, note });
+      // 空备注**不提交**（2026-11-29，P2）：后端 upsert 用
+      // `COALESCE(excluded.note, watch_stock.note)` 只能"保留 NULL"，
+      // 空字符串会照原样写进去。而输入框初始值是 `""`，于是
+      // 「重复加入一只已有备注的票」会把备注清空 —— 用户什么也没输，
+      // 却改了一条数据。注意这里不能改成"删掉备注"，那是另一个动作，
+      // 需要显式的入口（现在还没有）。
+      const trimmed = note.trim();
+      await postJson("/api/watch", trimmed ? { code, note: trimmed } : { code });
       // 本地先合并这一行：万一紧接着的重取失败，新加入的也必须看得见
       setPendingDel((xs) => xs.filter((x) => x !== code));
       setPendingAdd((xs) => [...xs.filter((w) => w.code !== code),
@@ -118,6 +125,13 @@ export function Watch() {
         // 三种结论必须分开说，否则读者不知道要不要再操作一次。
         setMsg(`${c} 不在自选里（可能已被删除）`);
         setPendingDel((xs) => (xs.includes(c) ? xs : [...xs, c]));
+        // **也要等这一次成功刷新把标记清掉**（2026-11-29，P2）：
+        // 原先只设置 pendingDel 不设 wantOk，于是下一次成功刷新
+        // 走到 `useEffect` 时 `wantOk.current` 仍是 null，标记永远留着。
+        // 后果：这只票若原本是列表最后一项，`rows` 会一直为空，
+        // 「自选列表是空的」那句提示被永久压住 —— 一个已经不存在的
+        // 条目在界面上留下一个永久的空洞。
+        wantOk.current = okSeq + 1;
         setBump((n) => n + 1);
         return;
       }
@@ -177,7 +191,9 @@ export function Watch() {
                 {chg === null ? "—" : `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`}
               </span>
               <span className="muted">
-                {w.note ?? ""} {w.pct_threshold ? `阈值 ${w.pct_threshold}%` : ""}
+                {w.note ?? ""} {/* 阈值存的是**比例**（0.10 = 10%），直接印出来会变成「阈值 0.1%」——
+    用户以为自己设了 0.1%，实际设的是 10%。 */}
+              {w.pct_threshold ? `阈值 ${(w.pct_threshold * 100).toFixed(1)}%` : ""}
               </span>
               <button onClick={() => remove(w.code)} aria-label={`删除 ${w.code}`}>删</button>
             </li>

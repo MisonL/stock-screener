@@ -330,12 +330,23 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         if pct is not None and (isinstance(pct, bool) or not isinstance(pct, (int, float))
                                 or pct != pct or pct in (float("inf"), float("-inf"))):
             raise HTTPException(status_code=422, detail="pct_threshold 必须是有限数字")
-        # **阈值必须为正**（2026-11-29）：`watch_rules` 的判据是
-        # `abs(chg) >= pct_threshold`，阈值传 0 或负数时对任何有效行情都成立
-        # —— 这只票每个 tick 都产生信号，不是"更灵敏"，是永远触发。
-        if pct is not None and not (0 < pct <= 100):
-            raise HTTPException(status_code=422,
-                                detail="pct_threshold 必须在 (0, 100] 之间（单位：百分比）")
+        # **阈值的单位是比例，不是百分比**（2026-11-29 第二次修，P2）。
+        #
+        # `watch_rules` 里是 `chg = q.price / prev - 1; abs(chg) >= pct_threshold`
+        # 而 config/strategy.yaml 的注释明写「百分比/幅度类参数一律以比值存
+        # （0.5% → 0.005，12% → 0.12）」，默认值也是 `0.05`。
+        #
+        # 我第一版写成 `(0, 100]` 并注释"单位：百分比" —— 于是用户填 5
+        # （想设 5%）会被存成 5.0，而判据拿它和 `chg`（如 0.05）比较，
+        # 永远不成立：这条自选股的阈值告警**静默失效**，界面上还显示
+        # 「阈值 5%」。单位写错不会报错，只会让功能不出声。
+        #
+        # 另外阈值必须为正：<= 0 时对任何有效行情都成立 —— 不是"更灵敏"，
+        # 是每个 tick 都触发。
+        if pct is not None and not (0 < pct <= 1):
+            raise HTTPException(
+                status_code=422,
+                detail="pct_threshold 必须是 (0, 1] 之间的比例（10% 填 0.10，不是 10）")
 
         conn = conn_factory()
         with conn:

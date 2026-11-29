@@ -587,7 +587,8 @@ def test_watch_pct_threshold_rejects_bool(api, CFG):
                     for body in ({"code": "sh600519", "pct_threshold": True},
                                  {"code": "sh600519", "pct_threshold": "Infinity"},  # JSON 允许
 
-                                 {"code": "sh600519", "pct_threshold": 3.5})]
+                                 # 合法值按**比例**写：0.035 = 3.5%
+                                 {"code": "sh600519", "pct_threshold": 0.035})]
 
     bad_bool, bad_inf, ok = asyncio.run(run())
     assert bad_bool.status_code == 422 and bad_inf.status_code == 422
@@ -989,7 +990,43 @@ def test_watch_add_rejects_non_positive_threshold(api, CFG):
         async with api() as client:
             return [await client.post("/api/watch",
                                       json={"code": "sh600519", "pct_threshold": v}, headers=hdr)
-                    for v in (0, -5, -0.01)]
+                    for v in (0, -5, -0.01, 5, 10)]
 
-    for v, r in zip((0, -5, -0.01), asyncio.run(run())):
-        assert r.status_code == 422, f"阈值 {v} 被接受了，会让这只票恒触发"
+    for v, r in zip((0, -5, -0.01, 5, 10), asyncio.run(run())):
+        # 5 / 10 是"按百分比填"的常见错误：存进去会被当成 500% / 1000%，
+        # 这条票的阈值告警静默失效。也要拒。
+        assert r.status_code == 422, f"阈值 {v} 被接受了（应为比例，10% 填 0.10）"
+
+
+def test_pct_threshold_is_a_ratio_not_a_percent(api, CFG, tmp_db):
+    """阈值存的是**比例**（0.10 = 10%），不是百分比（2026-11-29，P2）。
+
+    `watch_rules` 里是 `abs(price/prev - 1) >= pct_threshold`，
+    `config/strategy.yaml` 的注释写着"百分比/幅度类参数一律以比值存
+    （0.5% → 0.005，12% → 0.12）"，默认值是 0.05。
+
+    我第一版校验写成 `(0, 100]` 并注释"单位：百分比" —— 用户填 5
+    （想设 5%）会存成 5.0，判据拿它和 chg（如 0.05）比，永远不成立：
+    这条票的阈值告警**静默失效**，界面还显示"阈值 5%"。
+    单位写错不会报错，只会让功能不出声。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def post(v):
+        async with api() as client:
+            return await client.post("/api/watch",
+                                     json={"code": "sh600519", "pct_threshold": v},
+                                     headers=hdr)
+
+    # 按百分比填的常见错误值必须被拒
+    for wrong in (5, 10, 3.5):
+        assert asyncio.run(post(wrong)).status_code == 422, \
+            f"{wrong} 被当成比例收下了 —— 它会变成 {wrong * 100}% 阈值，告警永不触发"
+
+    # 比例必须收下，且原样存
+    assert asyncio.run(post(0.1)).status_code == 200
+    row = tmp_db.execute(
+        "SELECT pct_threshold FROM watch_stock WHERE code='sh600519'").fetchone()
+    assert row[0] == 0.1, f"0.10 没有原样存：{row[0]!r}"

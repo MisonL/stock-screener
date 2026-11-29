@@ -296,9 +296,25 @@ class AgentMain:
             if trigger.alarm_id is not None:
                 release_alarm(self.deps.conn, trigger.alarm_id, now=self.clock.now())
             raise
-        turn_id = journal_record(self.deps.conn, trigger, result, self.clock)
+        # **记账与回写也必须包在 try 里**（v0.2.177，审查发现）：上面那段只保护了
+        # `run_with_deadline`，而 `journal_record` 写两张表、`set_fired_turn` 再写一张，
+        # 撞上 SQLite 写锁/磁盘满时同样会抛。那时闹钟已经是 `status='fired'` 且
+        # `fired_turn IS NULL`，三条补偿路径（`release_alarm` 只在 `_run` 里调、
+        # `sweep_stale_alarms` 与 `_answer_missed_alarms` 都只扫 `pending`）
+        # **全都看不到它**，3 天后被 cleanup 直接 DELETE——用户等的那次回访
+        # 连一行日志都没有。
+        try:
+            turn_id = journal_record(self.deps.conn, trigger, result, self.clock)
+        except BaseException:
+            if trigger.alarm_id is not None:
+                release_alarm(self.deps.conn, trigger.alarm_id, now=self.clock.now())
+            raise
         if trigger.alarm_id is not None:
-            set_fired_turn(self.deps.conn, trigger.alarm_id, turn_id)
+            try:
+                set_fired_turn(self.deps.conn, trigger.alarm_id, turn_id)
+            except BaseException:
+                release_alarm(self.deps.conn, trigger.alarm_id, now=self.clock.now())
+                raise
             # **回合失败要把闹钟退回去**：`after_alarm` 在跑之前就认领成 `fired`，
             # 而 LLM 挂掉/预算耗尽/超时都会让这一轮白跑。不放回 `pending` 的话，
             # 模型说的"我 30 分钟后回来看"就静默作废（清理任务只处理 3 天前的
@@ -420,8 +436,6 @@ class AgentMain:
                  ("模型未收敛", self._rounds_cancels))
         if not any(n for _, n in items):
             return
-        self._budget_cancels = 0
-        self._rounds_cancels = 0
         pusher = getattr(self.deps, "pusher", None)
         if pusher is None:
             return
@@ -433,9 +447,17 @@ class AgentMain:
                 if self.deps.conn.execute("SELECT 1 FROM job_state WHERE name = ?",
                                           (key,)).fetchone() is not None:
                     continue                # 今天这个原因已经推过，只累计不再吵
-                pusher.agent_note(
+                # **必须看返回值**（v0.2.177，审查发现）：`agent_note` 在
+                # 「通道 B 日上限/间隔压制」和「真发送失败」两种情况下**都返回 None**，
+                # 原来这里完全不看返回值就写下幂等键 → 通知没发出去、库里却记成
+                # "今天推过了"，当天再攒多少条都不再重试。而最容易被吞掉的时机
+                # 恰恰是暴跌日：通道 B 的 15 条额度早就打满。
+                # 同一文件里的 `_answer_missed_alarms` 写的是正确版本，照抄即可。
+                seq = pusher.agent_note(
                     _give_up_decision(reason, n, self._dropped_events() if reason == "额度不足" else 0),
-                    None, None, None, exempt_from_total_cap=True)
+                    None, None, None, exempt_from_total_cap=True, critical=True)
+                if not seq:
+                    continue                # 没发出去：不写键，下一轮重试
                 self.deps.conn.execute(
                     "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
                     (key,))
@@ -443,7 +465,29 @@ class AgentMain:
             except Exception:                              # noqa: BLE001
                 logging.getLogger("agent").warning(
                     "%s的合并通知失败", reason, exc_info=True)
+        # **清零放在这里**：原来在循环之前就清零，一旦推送被压制/失败，这批计数
+        # 就永久消失了——用户既收不到通知，也永远等不到重试。
+        if all(self.deps.conn.execute("SELECT 1 FROM job_state WHERE name = ?",
+                                      (f"alarm_give_up.{r}.{self.clock.today()}",)).fetchone()
+               for r, n in items if n > 0):
+            self._budget_cancels = 0
+            self._rounds_cancels = 0
 
+
+    def _maybe_probe_budget(self) -> bool:
+        """记账标志置位时先探一次活；返回是否**本次真的探过**。
+
+        **抽成独立方法是为了可测**（v0.2.177）：原来这段内联在 `_once()` 里，
+        而 `_once()` 要整个依赖图才能跑，测试只能退化成"源码里有没有这个字符串"——
+        注释掉真调用、包进永不执行的 lambda、改名，三种失效方式全都抓不住。
+        """
+        if not self._budget_unavailable():
+            return False
+        try:
+            self.deps.budget.probe_recovery()
+        except Exception:                              # noqa: BLE001 —— 探活不能拖垮主循环
+            logging.getLogger("agent").warning("预算记账探活异常", exc_info=True)
+        return True
 
     def _budget_unavailable(self) -> bool:
         """**记账写库坏了**：只看数据库标志，每轮重读。
@@ -723,11 +767,18 @@ class AgentMain:
         today = self.clock.today()
         # **先把当天没跑成的闹钟补答掉**（v0.2.157）：它们问的多是"收盘价守没守 X"，
         # 而收盘数据此刻已经落地。不做的话，次日按日期作废，永远没人回答。
-        ready = "done"
+        # **初值必须是 `wait`，不是 `done`**（v0.2.177，审查发现）：原来先赋 `done`，
+        # 只有 `_answer_missed_alarms` **正常返回**才被覆盖；它抛异常时 `ready` 仍是
+        # `done` → `close_sweep()` 返回 True → `run()` 写下 `agent_close.<日>`，
+        # 当天再也不会重试——那 19 条 `pending` 回访次日被静默 `cancelled`。
+        # 这正是 v0.2.157 想根治的"永远没人回答"，被自己的初值重新打开了。
+        ready = "wait"
         try:
             ready = self._answer_missed_alarms(now, today)
         except Exception:                              # noqa: BLE001
-            logging.getLogger("agent").warning("盘后回访补答失败（不影响清扫）", exc_info=True)
+            ready = "wait"                             # 本轮不算完成，下轮重试
+            logging.getLogger("agent").warning(
+                "盘后回访补答失败（本轮不算完成，稍后重试）", exc_info=True)
         rows = conn.execute(
             "SELECT id FROM event_log WHERE agent_status = 'pending_retry'"
             " AND trade_date <= ?", (today,)).fetchall()
@@ -857,11 +908,7 @@ class AgentMain:
         # `_budget_unavailable()` 为真时整轮跳过 → `deduct()` 不被调用 →
         # 清除标志的路径不可达 → 一次写锁抖动就永久停摆，只有手工删键能救。
         # 这里主动探一次（内部按 WRITE_FAILED_PROBE_S 限频），恢复了就照常跑。
-        if self._budget_unavailable():
-            try:
-                self.deps.budget.probe_recovery()
-            except Exception:                              # noqa: BLE001 —— 探活不能拖垮主循环
-                logging.getLogger("agent").warning("预算记账探活异常", exc_info=True)
+        self._maybe_probe_budget()
         self.budget_exhausted = self._budget_exhausted_now()
         if self.budget_exhausted:
             polled = []

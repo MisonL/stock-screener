@@ -28,7 +28,8 @@ function AuthBanner() {
   if (!lost) return null;
   return (
     <div className="auth-banner" role="alert">
-      会话已失效：请重新打开一次登录链接（<code>/auth</code>），不要直接刷新本页。
+      会话已失效。旧链接是一次性的、已经用掉，刷新本页也没用——
+      请在服务器本机执行 <code>curl -X POST http://127.0.0.1:5000/api/auth/start</code> 取一条新链接再打开。
     </div>
   );
 }

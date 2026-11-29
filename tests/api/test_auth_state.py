@@ -60,3 +60,37 @@ def test_status_without_session_is_403(api):
             return await client.get("/api/auth/status?token=bogus")
 
     assert asyncio.run(run()).status_code == 403
+
+
+def test_login_page_sets_a_usable_session_cookie(api, monkeypatch):
+    """**配了口令时，登录页必须真的发一个能用的会话 Cookie**（v0.2.177）。
+
+    前身只验证了 `/api/auth/status` 返回 `ok: true`——但那只是页面里的一段
+    JS 状态，业务接口认的是 `ss_session` HMAC Cookie。没有 Cookie 的话
+    "已登录"换不来任何访问权：手机端 `/api/status` 依旧 401。
+    测试此前全绿，只因为 CI 与 fixture 都不设 `SS_WEB_PASS`，中间件整段放行。
+    """
+    monkeypatch.setenv("SS_WEB_PASS", "test-pass-123")
+
+    import re
+
+    async def run():
+        # **必须走 https**：会话 Cookie 是 `secure=True`（生产只有 https），
+        # 用 http 客户端时 httpx 不会回传它 → 再怎么调都是 401。
+        # 这类"测试环境与生产协议不一致"正是这条用例前身全绿的原因之一。
+        import httpx
+
+        transport = httpx.ASGITransport(app=api.app)
+        async with httpx.AsyncClient(transport=transport, base_url="https://test") as client:
+            page = await client.get("/auth")
+            assert page.status_code == 200, page.text
+            cookie = page.headers.get("set-cookie", "")
+            assert "ss_session=" in cookie, f"登录页没有下发会话 Cookie：{cookie}"
+            # 用这个 Cookie 访问需要口令的接口，必须能过
+            got = await client.get("/api/status")
+            assert got.status_code == 200, f"拿到 Cookie 仍然被拒：{got.status_code}"
+            m = re.search(r"const TOKEN = \"([^\"]+)\"", page.text)
+            assert m is not None, f"登录页里没有 session token：{page.text[:200]!r}"
+            return got.status_code
+
+    assert asyncio.run(run()) == 200

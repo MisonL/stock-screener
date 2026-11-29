@@ -135,7 +135,12 @@ class HttpCall:
 def _family_of(host: str) -> str:
     if host.endswith("gtimg.cn") or host.endswith("qq.com"):
         return "tencent"
-    if host.endswith("sina.com.cn") or host.endswith("sinajs.cn"):
+    # **`quotes.sina.cn` 必须算进 sina 族**（v0.2.177，审查发现）：新浪日线的
+    # `CN_MarketDataService.getKLineData` 就挂在这个域名上，而它既不是
+    # `.sina.com.cn` 也不是 `.sinajs.cn` → family 变成裸主机名 →
+    # `self._limiters.get(family)` 返回 None → **整段限速被跳过**。
+    # 而 EOD 缺口补拉是在循环里逐只调 kline 的，主源变慢时全部落到这里。
+    if host.endswith("sina.com.cn") or host.endswith("sinajs.cn") or host.endswith("sina.cn"):
         return "sina"
     return host
 

@@ -398,6 +398,7 @@ _ALERT_TITLE = {
     "self_check": "自检失败",
     "cleanup_job": "每日清理失败",
     "gap_backlog": "日线缺口积压",
+    "eod_job": "收盘作业(EOD)失败",
     "westock_renew": "腾讯自选股授权过期",
     "pool": "股票池异常",
     # `jobs/snapshot.py` 通过 `on_alert` 回调传 kind，正则扫不到，手工补

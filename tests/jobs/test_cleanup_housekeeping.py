@@ -43,7 +43,10 @@ def test_dated_job_state_keys_are_pruned(tmp_path):
                       (f"{prefix}.{old}",))
             c.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
                       (f"{prefix}.{fresh}",))
-        # 非日期后缀不能碰
+        # ① 完全不含 8 位日期段的键：绝不能碰
+        c.execute("INSERT OR REPLACE INTO job_state(name, value)"
+                  " VALUES ('alarm_give_up.额度不足', '1')")
+        # ② 日期在中间、且已过期：必须清掉
         c.execute("INSERT OR REPLACE INTO job_state(name, value)"
                   " VALUES ('alarm_give_up.额度不足.20251101', '1')")
 
@@ -53,7 +56,11 @@ def test_dated_job_state_keys_are_pruned(tmp_path):
     for prefix in JOB_STATE_DAILY_PREFIXES:
         assert f"{prefix}.{old}" not in left, f"{prefix} 的过期键没被清"
         assert f"{prefix}.{fresh}" in left, f"{prefix} 的新键被误删"
-    assert "alarm_give_up.额度不足.20251101" in left, "非日期后缀的键被误删了"
+    # **`alarm_give_up.<原因>.<日期>` 是按天键，过期就该删**（原来这条断言写反了：
+    # 它之所以"活着"只是因为前缀不在清理表里，不是因为后缀判断起了作用）。
+    # 真正要守住的是"完全不含 8 位日期段的键不许碰"，用下面这条来测。
+    assert "alarm_give_up.额度不足" in left, "无日期段的键被误删了"
+    assert "alarm_give_up.额度不足.20251101" not in left, "过期的按天键没被清"
 
 
 def test_gap_backlog_raises_an_alert(tmp_path):
@@ -101,6 +108,12 @@ def test_suspended_day_gaps_are_cleared_not_alarmed(tmp_path):
                       " VALUES (?,20261123,?,0)", (f"sh60000{i}", first_seen))
             c.execute("INSERT INTO suspension_calendar(code, start_date, end_date)"
                       " VALUES (?, 20261120, 20261123)", (f"sh60000{i}",))
+        # **"缺口日之后已有 bar"是判定假缺口的前提之一**：没有它，整行可能同时
+        # 代表一个真缺口，不能整行删（v0.2.177 收紧后的规则）。
+        for i in range(5):
+            c.execute("INSERT INTO daily_bars(code, date, open, high, low, close, volume,"
+                      " amount, source) VALUES (?, 20261127, 1,1,1,1,1,1,'test')",
+                      (f"sh60000{i}",))
         c.execute("INSERT INTO gap_pending(code, missing_through, first_seen, attempts)"
                   " VALUES ('sz000001', 20261123, ?, 0)", (first_seen,))
 

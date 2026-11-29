@@ -242,3 +242,12 @@ pre {
 }
 /* 12px 在手机上偏小，指数名与涨跌是盯盘时最常看的两处，提到 13px */
 .indexname, .indexpct { font-size: 13px; }
+
+/* 会话失效提示：只加类名不给样式，就等于没有"提示"这件事（只有一行裸文字） */
+.auth-banner {
+  background: #fdecea;
+  color: #5f1d17;
+  border-left: 4px solid #c62828;
+  padding: 10px 12px;
+  margin: 0 0 12px;
+}

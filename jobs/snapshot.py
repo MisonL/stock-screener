@@ -243,7 +243,16 @@ class SnapshotLoops:
                 "up": q.limit_up, "down": q.limit_down,
                 "ts": q.ts.isoformat() if isinstance(q.ts, datetime) else q.ts}
 
-    def _write_cache(self, scope: str, rows: list[dict], now: datetime, source=None) -> None:
+    def _write_cache(self, scope: str, rows: list[dict], now: datetime, source=None) -> bool:
+        """写快照缓存；**空结果不覆盖已有的好数据**，返回是否真的写了。
+
+        为什么必须挡（v0.2.177，审查发现）：`INSERT OR REPLACE` 会把上一份正常快照
+        直接换成 `rows: []`，`as_of` 还刷成当前时刻，于是面板、agent 复盘、推送
+        全都看到"刚抓的、空的市场"，而不是"抓取失败"。三个 scope 的合法数据源
+        （池子、板块、全市场）一旦建好就不会真的变空——空了只能是上游出问题。
+        """
+        if not rows and self._cached_rows(scope) > 0:
+            return False
         body = json.dumps({"as_of": now.isoformat(), "source": source, "rows": rows},
                           ensure_ascii=False)
         with self.lock, self.conn:
@@ -251,6 +260,18 @@ class SnapshotLoops:
                 "INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload) VALUES (?,?,?)",
                 (scope, now.isoformat(), body),
             )
+        return True
+
+    def _cached_rows(self, scope: str) -> int:
+        """已有快照里有几行（判不出来就当 0，走原路径）。"""
+        try:
+            row = self.conn.execute(
+                "SELECT payload FROM snapshot_cache WHERE scope = ?", (scope,)).fetchone()
+            if row is None:
+                return 0
+            return len((json.loads(row[0]) or {}).get("rows") or [])
+        except Exception:                              # noqa: BLE001 —— 判不了就不改行为
+            return 0
 
     # ---- 线程 ------------------------------------------------------------
 

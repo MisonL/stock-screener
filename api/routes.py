@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 
 import os
@@ -23,8 +24,9 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
+from api import auth as _auth_mod
 from core.clock import TradingCalendar
 from core.market import classify_market
 from core.snapcache import SnapshotCache
@@ -83,7 +85,12 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
                     try:
                         check(conn_factory(), clock, dispatcher, cfg=cfg)
                     except Exception:          # noqa: BLE001 —— 看门狗自己不能死
-                        pass
+                        # **但不能静默死法**：watchdog.py 自己的 docstring 就写着
+                        # "心跳全停也不告警的永久静默"。check() 抛任何非预期异常
+                        # （schema 漂移、写库锁、dispatcher 内部错误）时，原来只有
+                        # `pass`——线程还活着、api 还心跳正常，规则 1~3 却全失效，
+                        # 没有任何日志能发现。
+                        logging.getLogger("api.watchdog").exception("watchdog check 失败")
 
             threading.Thread(target=loop, name="watchdog", daemon=True).start()
         try:
@@ -139,7 +146,16 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             # 快照写入侧不保证带 `market`，按代码前缀推断（与 core.market 同一份口径，
             # 别在 api 里再写一套前缀表）。推断不出的行在筛选时直接排除。
             rows = [r for r in rows if _row_market(r) == market]
-        return {"as_of": data["as_of"], "rows": rows}
+        # **自己序列化**（v0.2.177，审查发现）：全市场 5500+ 行 ≈ 1.26 MB，
+        # 直接 return dict 时 FastAPI 在**事件循环**里做 jsonable_encoder + render，
+        # 实测单请求把事件循环卡住 538ms。api 是单 worker + 0.8 核，
+        # 这期间 /healthz（docker healthcheck）、/api/hook/*（ntfy 按钮）、
+        # /api/chat 全部排队。
+        # 这条路由是同步函数（跑在线程池），所以在这里 json.dumps 等于把
+        # 序列化挪出事件循环——**不改任何契约**。
+        return Response(
+            content=json.dumps({"as_of": data["as_of"], "rows": rows}, ensure_ascii=False),
+            media_type="application/json")
 
     @app.get("/api/quote/{code}")
     def quote(code: str):
@@ -230,10 +246,16 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
                           "pct_threshold": r[3]} for r in rows]}
 
     #: 规范代码：`sh`/`sz`/`bj` + 6 位数字。**与 `agent/review.py::_CODE_RE` 同口径。**
-    _CODE_RE = re.compile(r"^(?:sh|sz|bj)\d{6}$")
+    # **`fullmatch` + `[0-9]` + `re.ASCII`，三者缺一不可**（v0.2.177，审查发现）：
+    #   · `$` 允许结尾前有一个 `\n`  → `"sh600519\n"` 能过；
+    #   · `\d` 默认匹配 Unicode 数字 → `"sh６００５１９"`（全角）、
+    #     `"sh١٢٣٤٥٦"`（阿拉伯-印度数字）也能过。
+    # 这些正是这条校验声称要堵住的同一类脏数据——它会写进 `watch_stock`，
+    # 之后每次心跳都拿它去拼上游查询串。
+    _CODE_RE = re.compile(r"(?:sh|sz|bj)[0-9]{6}", re.ASCII)
 
     def _valid_code(code) -> bool:
-        return isinstance(code, str) and bool(_CODE_RE.match(code))
+        return isinstance(code, str) and _CODE_RE.fullmatch(code) is not None
 
     def _same_origin(request: Request) -> None:
         # 只认 https 精确 Origin：裸 host 与 http:// 都是「同源校验被绕过」，
@@ -285,7 +307,8 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     # ---- 信号 ------------------------------------------------------------
 
     @app.get("/api/signals")
-    def signals(market: str | None = None, date: int | None = None, kind: str | None = None):
+    def signals(market: str | None = None, date: int | None = None, kind: str | None = None,
+                limit: int = Query(500, ge=1, le=5000)):
         sql = ("SELECT id, ts, trade_date, market, code, kind, level, seq, read_at FROM signals"
                " WHERE 1=1")
         args: list = []
@@ -298,7 +321,9 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         if kind:
             sql += " AND kind = ?"
             args.append(kind)
-        rows = q(sql + " ORDER BY ts DESC, id DESC", tuple(args))
+        # **必须有 LIMIT**：`signals` 只增不删，全表返回在 2 万行时是 3 MB、
+        # 事件循环停顿 1.4 秒，而前端每 10 秒轮询一次。
+        rows = q(sql + " ORDER BY ts DESC, id DESC LIMIT ?", (*args, limit))
         return {"rows": [{"id": r[0], "ts": r[1], "trade_date": r[2], "market": r[3], "code": r[4],
                           "kind": r[5], "level": r[6], "seq": r[7], "read_at": r[8]} for r in rows]}
 
@@ -446,23 +471,38 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         exp = app.state.auth_sessions.get(token)
         return exp is not None and exp > time.time()
 
+    def _login_response() -> HTMLResponse:
+        """登录成功：**必须下发真正能用的会话 Cookie**。
+
+        原来这里只把自己的 300 秒内存 session 塞进页面脚本，页面拿它轮询
+        `/api/auth/status`；而业务接口只认 `ss_session` HMAC Cookie。于是
+        "已登录"换不来任何访问权：手机端 `/api/status` 依旧 401。
+        （v0.2.175 修的是"状态永远到不了 confirmed"，v0.2.177 补上真正的凭据。）
+        """
+        app.state.auth_pending = {"state": "confirmed"}
+        page = HTMLResponse(_auth_html(_issue_session()))
+        if conn_factory is not None:
+            try:
+                secret = _auth_mod._load_secret(conn_factory)
+                if secret is not None:
+                    exp = int(time.time()) + _auth_mod._session_days() * 86400
+                    _auth_mod._set_session_cookie(
+                        page, _auth_mod.issue_session(secret, exp), exp)
+            except Exception:                      # noqa: BLE001 —— 发不出 Cookie 也要能看页面
+                logging.getLogger("api").warning("登录成功但会话 Cookie 下发失败", exc_info=True)
+        return page
+
     @app.get("/auth", response_class=HTMLResponse)
     def auth_page(request: Request, token: str | None = None):
         """`/auth` 要么来自 127.0.0.1（SSH 端口转发），要么带一次性 token（经隧道进来）。"""
         client_ip = request.client.host if request.client else ""
         if client_ip in ("127.0.0.1", "::1"):
-            app.state.auth_pending = {"state": "confirmed"}
-            # **登录成功必须把状态推进到 confirmed**（v0.2.175）：原来
-            # `/api/auth/start` 置 waiting 之后**没有任何地方再改它**，
-            # 于是 `/api/auth/status` 的 `ok = (state == "confirmed")` 恒为 False——
-            # 谁按这个接口轮询都只会一直等下去，拿到的是一个永远不成立的承诺。
-            return HTMLResponse(_auth_html(_issue_session()))
+            return _login_response()
         # 用后即焚（pop）：一次性链接被截图/日志泄露后不能再用第二次
         if token:
             exp = app.state.auth_tokens.pop(token, 0)
             if exp > time.time():
-                app.state.auth_pending = {"state": "confirmed"}
-                return HTMLResponse(_auth_html(_issue_session()))
+                return _login_response()
         raise HTTPException(status_code=403, detail="需要本机访问或一次性的 /auth 链接")
 
     @app.post("/api/auth/start")

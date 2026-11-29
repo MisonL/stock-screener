@@ -155,6 +155,13 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
             last_date = row[0] if row else None
             if last_date is None or last_date >= prev_day:
                 continue                     # 没有缺口
+            # **停牌/未上市的那天不算缺口**（v0.2.177，审查发现）：这里只用
+            # `last_date < prev_day` 判，没有问"这段日子里这只票有没有资格有 bar"。
+            # 长期停牌、次新股（上市前）每天都会被记成缺口，吃掉 `GAP_MAX=200`
+            # 的补拉配额，把真正需要补的票挤出去；`v0.2.173` 的停牌判定只加在
+            # `_defer_gap`/`_clear_gap` 那侧，根因一直留在这里。
+            if _suspended_on(conn, code, prev_day):
+                continue
             usable_snapshot = (
                 quote is not None
                 and not _is_stale(quote, today_date, close_time, now))

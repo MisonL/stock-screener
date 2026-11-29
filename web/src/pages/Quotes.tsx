@@ -41,8 +41,14 @@ export function Quotes() {
       {state === "loading" && <Loading label="正在拉取行情…" />}
       {state === "error" && error && <ErrorNote error={error} what="行情" />}
 
-      {state === "ok" && rows.length === 0 && (
+      {/* **空态判 `all`，不是过滤后的 `rows`**：输入一个不存在的关键字时，
+          原来会同时显示"共 2 只，显示 0 只"和"快照还没到"——把"筛不到"
+          说成"数据源没数据"，正是这次改动想消灭的"没取到 ≠ 没有"。 */}
+      {state === "ok" && all.length === 0 && (
         <p className="muted empty">快照还没到（数据源本轮可能没返回）</p>
+      )}
+      {state === "ok" && all.length > 0 && matched.length === 0 && (
+        <p className="muted empty">没有匹配的代码或名称</p>
       )}
 
       {all.length > 0 && (

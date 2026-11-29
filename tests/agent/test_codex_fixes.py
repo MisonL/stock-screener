@@ -2252,11 +2252,16 @@ async def test_rounds_exhausted_push_notification_reaches_user(tmp_path):
         def __init__(self):
             self.notes = []
             self.exempts = []
+            self.criticals = []
 
+        # **签名必须与 `agent/push.py::agent_note` 一致**（含 `critical`）：
+        # 假对象少一个关键字参数，生产加了参数后这里会 TypeError，
+        # 而测试看起来"覆盖了推送路径"。
         def agent_note(self, decision, grounded, code=None, target=None,
-                       *, exempt_from_total_cap=False):
+                       *, exempt_from_total_cap=False, critical=False):
             self.notes.append((decision.body, target))
             self.exempts.append(exempt_from_total_cap)
+            self.criticals.append(critical)
             return "seq-1"
 
     class _Deps:
@@ -2620,7 +2625,7 @@ async def test_budget_cancelled_alarms_notify_the_user_once(tmp_path):
             self.exempts = []
 
         def agent_note(self, decision, grounded, code=None, target=None,
-                       *, exempt_from_total_cap=False):
+                       *, exempt_from_total_cap=False, critical=False):
             self.notes.append(getattr(decision, "body", ""))
             self.exempts.append(exempt_from_total_cap)
             return "seq-1"

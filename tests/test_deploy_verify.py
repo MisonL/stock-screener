@@ -1848,18 +1848,26 @@ def test_acquiring_the_lock_actually_starts_the_heartbeat(monkeypatch):
 def test_weekend_is_not_blocked_by_weekday_only_jobs():
     """**周末不该被"工作日任务"的窗口拦住**（v0.2.168）。
 
-    `eod`(15:05) / `archive`(15:30) / `cleanup`(16:00) / 开盘前那批，全是
-    `day_of_week="mon-fri"`；原来闸只看时间不看星期，周末照样拒绝部署，
-    只能人工核实后 `--force-window`。常态化的"无谓强推"会把闸养成摆设。
+    `eod`(15:05) / `archive`(15:30) / `cleanup`(16:00) 都是
+    `day_of_week="mon-fri"`，周末放行。
+    **但 08:40/09:00 不是**：`westock_renew`(08:40/08:46) 与 `backup_health`(08:55)
+    的 CronTrigger **没有** day_of_week——续期必须每天跑，否则 token 会过期。
+    v0.2.168 把整段标成"只在工作日"是错的，测试把错误期望固化了（v0.2.177 修正）。
     """
     from datetime import datetime as _dt
 
     # 2026-11-28 周六、2026-11-29 周日
     for day in (28, 29):
-        for hhmm in ["15:05", "15:30", "16:00", "08:40", "09:00"]:
+        # 只有工作日任务的时间段放行
+        for hhmm in ["15:05", "15:30", "16:00"]:
             h, m = map(int, hhmm.split(":"))
             assert deploy.in_blocked_window(_dt(2026, 11, day, h, m)) is None, (
-                f"周末 {hhmm} 不该被拦：那天根本没有 eod/archive/cleanup")
+                f"周末 {hhmm} 不该被拦：那天没有 eod/archive/cleanup")
+        # 每日任务的时间段必须照拦（否则部署会打断续期/备份健康检查）
+        for hhmm in ["08:40", "08:55", "09:00"]:
+            h, m = map(int, hhmm.split(":"))
+            reason = deploy.in_blocked_window(_dt(2026, 11, day, h, m))
+            assert reason is not None, f"周末 {hhmm} 必须拦住（每天跑的续期/备份健康检查）"
 
 
 def test_backup_window_still_blocks_on_weekend():

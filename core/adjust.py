@@ -143,7 +143,17 @@ def _rebuild_one(conn, code: str) -> int:
     # 「中间补回一根」：raw 从 [28,30] 变成 [28,29,30] 时最大日仍是 30，缓存却认为无事发生，
     # 结果 raw 三行、adj 两行，整只票以 no_adj 被淘汰。
     raw_count = len(raw)
-    raw_sum = sum(d for d, *_ in raw)
+    # **指纹必须含价格**（v0.2.177，生产审查发现）：原来只用 `sum(日期)`，
+    # 于是"日期集合没变、但价格被修正"不会触发重建——缺口补拉/backfill 改写
+    # 某天的收盘价后，`daily_bars_adj` 永远停留在旧值。生产实测这种不一致有
+    # 300 行（`abs(adj.close - raw.close*factor) > 0.005`），最差一条差 17.49，
+    # 且 `factor=1.0` 却 `adj != raw`，自相矛盾。而 2288 只票共享同一份
+    # `raw_sum`（因为它们的交易日集合相同），足以说明这条指纹退化了。
+    #
+    # 用「日期和 + 收盘价整数分 + 成交量」做指纹：三者任一变化都重建。
+    # 取整到分是为了避开浮点累加的顺序误差（同集合不同顺序本该视为同一份数据）。
+    raw_sum = sum(d for d, *_ in raw) + sum(int(round(r[4] * 100)) for r in raw) \
+        + sum(int(r[5] or 0) for r in raw)
     if (state is not None and state[0] == actions_hash and state[1] == raw_max
             and state[2] == raw_count and state[3] == raw_sum):
         return 0                                   # 什么都没变

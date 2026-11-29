@@ -12,6 +12,7 @@ export function Sector() {
   const [picked, setPicked] = useState<string | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [memberLoading, setMemberLoading] = useState(false);
+  const [memberError, setMemberError] = useState<string | null>(null);
 
   const open = async (code: string) => {
     // 再点一次收起：展开后没法关掉是很烦的一件事
@@ -21,10 +22,16 @@ export function Sector() {
     }
     setPicked(code);
     setMembers([]);
+    setMemberError(null);
     setMemberLoading(true);
     try {
       const body = await getJson<{ rows: Member[] }>(`/api/sector/${code}/members`);
       setMembers(body.rows);
+    } catch (err) {
+      // **取不到 ≠ 没有**：原来只有 try/finally，异常后 members 仍是 []，
+      // 页面写出"这个板块没有成分股数据"——用户看到的是"没有数据"而不是
+      // "取数失败"，不会去查接口；异常本身还成了未捕获 rejection。
+      setMemberError(String(err));
     } finally {
       setMemberLoading(false);
     }
@@ -68,7 +75,11 @@ export function Sector() {
         <>
           <h3>成分股</h3>
           {memberLoading && <Loading label="正在拉成分股…" />}
-          {!memberLoading && members.length === 0 && <p className="muted empty">这个板块没有成分股数据</p>}
+          {!memberLoading && memberError && <ErrorNote error={memberError} what="成分股" />}
+          {/* 空态只在**成功返回**时显示：失败已经有 ErrorNote 了 */}
+          {!memberLoading && !memberError && members.length === 0 && (
+            <p className="muted empty">这个板块没有成分股数据</p>
+          )}
           <ul className="list">
             {members.map((m) => (
               <li key={m.code}>

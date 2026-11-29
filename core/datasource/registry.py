@@ -107,7 +107,18 @@ class SourceRegistry:
                     return result, _name_of(self.primary)
                 self.health.record_failure()      # 慢响应或空结果同样算一次失败
 
+        # **备源同样要判"200 但一行都没有"**（v0.2.177，审查发现）：v0.2.166 只修了
+        # 主源那一支，备源这里直接 return，于是上游整体被拦时——主源退化 → 落到
+        # 备源 → 备源也回 `{}` → 调用方看到"成功、0 行"，`snapshot._write_cache`
+        # 用空 rows 覆盖掉上一份好快照，`upstream_dead` 永不触发（watchdog 的
+        # `loop_last_tick_at` 还照常推进）。判法必须和主源一致，否则两个分支行为不同。
         result = getattr(self.fallback, method)(*args, **kwargs)
+        if self._degenerate(method, args, result):
+            self.health.record_failure()
+            raise UpstreamError(f"备源 {_name_of(self.fallback)} 也要了代码却一行没有: {method}")
+        # **备源成功不能把主源的失败计数清零**：计数统计的是"主源还能不能用"，
+        # 备源兜住了不等于主源恢复了。原来这里调 `record_success()`，等于
+        # 只要备源一直正常、主源就永远显示"可用"——`upstream_dead` 永不触发。
         return result, _name_of(self.fallback)
 
 

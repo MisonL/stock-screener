@@ -28,7 +28,11 @@ TOLERANCE = 5e-3
 
 def fetch_qfq(http: Http, code: str, count: int = 1700) -> list[Bar]:
     """`fqkline` 的 `qfqday` 分支：列序与 `day` 相同，价格已前复权。"""
-    text = http.get(f"{KLINE_URL}?param={code},day,,,{count},", scope="backfill")
+    # **末尾必须是 `qfq`**（v0.2.177，审查发现）：腾讯 `newfqkline/get` 只有传了
+    # `qfq` 才返回 `qfqday`，只写 `day` 拿到的是**未复权**序列。原来的 URL 少了它，
+    # 于是本地"没有 qfqday"→ 抛 ValueError → `bad += 1` → 退出码 1。
+    # 也就是说这个对拍脚本**上线以来从没真正对拍过复权**，却一直在报失败。
+    text = http.get(f"{KLINE_URL}?param={code},day,,,{count},qfq", scope="backfill")
     payload = json.loads(text)
     node = (payload.get("data") or {}).get(code) or {}
     rows = node.get("qfqday") or []

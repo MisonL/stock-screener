@@ -456,14 +456,22 @@ def llm_config_problems(cfg) -> list[str]:
 
     out: list[str] = []
     llm = getattr(cfg, "llm", None)
-    base = (getattr(llm, "base_url", "") or "").strip()
-    if base:
+    # **必须套用与客户端相同的覆盖顺序**（v0.2.177，审查发现）：`llm/client.py`
+    # 是"环境变量优先"，而这里原来只读 YAML。按推荐方式用 `LLM_BASE_URL` /
+    # `LLM_API_KEY` 覆盖的站点，每次启动都会打两条假 warning——把真问题淹掉。
+    env_base = (os.environ.get("LLM_BASE_URL") or "").strip()
+    base = env_base or (getattr(llm, "base_url", "") or "").strip()
+    if base and env_base:
+        env_name = ""
+    else:
+        env_name = (getattr(llm, "api_key_env", "") or "").strip()
         host = urlparse(base).hostname
         if is_placeholder_host(host):
             out.append(
                 f"llm.base_url 仍是占位值 {base}：agent 第一次调模型就会失败"
                 f"（改 config/llm.yaml 或设 LLM_BASE_URL）")
-    env_name = (getattr(llm, "api_key_env", "") or "").strip()
+    if (os.environ.get("LLM_API_KEY") or "").strip():
+        env_name = ""                          # 已用环境变量直接给了密钥
     if env_name and not (os.environ.get(env_name) or "").strip():
         out.append(
             f"llm.api_key_env 指向 `{env_name}`，但环境变量为空/未设置："

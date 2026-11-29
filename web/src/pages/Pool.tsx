@@ -13,8 +13,18 @@ export function Pool({ market }: { market: string }) {
     `/api/pool?market=${market}`, 3_000);
   const [open, setOpen] = useState<string | null>(null);
 
-  const factorsOf = (raw: Row["factors"]) =>
-    typeof raw === "string" ? (JSON.parse(raw || "{}") as Record<string, number>) : raw;
+  // **后端明确会返回 null**（`api/routes.py::_json_or_none` 对 NULL/坏 JSON 返回 None），
+  // 原来直接 `f.a_group_discounted` → TypeError → 整页被错误框替换。
+  const factorsOf = (raw: Row["factors"]): Record<string, number> => {
+    if (typeof raw === "string") {
+      try {
+        return (JSON.parse(raw || "{}") as Record<string, number>) ?? {};
+      } catch {
+        return {};
+      }
+    }
+    return raw ?? {};
+  };
 
   const rows = data?.rows ?? [];
 
@@ -48,7 +58,7 @@ export function Pool({ market }: { market: string }) {
                     <td><Link to={`/stock/${r.code}`}>{r.code}</Link></td>
                     <td>{r.score?.toFixed(1)}</td>
                     <td>{r.box_days} 日</td>
-                    <td>{(r.pos_in_box * 100).toFixed(0)}%</td>
+                    <td>{Number.isFinite(r.pos_in_box) ? `${(r.pos_in_box * 100).toFixed(0)}%` : "—"}</td>
                   </tr>
                   {open === r.code && (
                     <tr>

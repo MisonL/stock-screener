@@ -74,27 +74,70 @@ def test_probe_keeps_failing_closed_under_lock(conn):
         conn.execute("PRAGMA busy_timeout = 5000")
 
 
-def test_once_actually_calls_the_probe(conn, monkeypatch):
-    """**`_once()` 必须真的去探**：否则探活在生产里是死代码。"""
-    from agent import main as main_mod
+def test_maybe_probe_budget_clears_the_flag(conn):
+    """**行为级**：记账标志在 → 调一次 → 标志真的被清掉。
 
+    这条用例的前身是"在源码里 grep `probe_recovery()` 这个字符串"——名字写着
+    "`_once()` 必须真的去探"，实际一次都没调用 `_once()`。注释掉真调用、
+    包进永不执行的 lambda、给调用改名，三种"探活彻底失效"的改法全绿。
+    """
+    from types import SimpleNamespace
+
+    from agent.main import AgentMain
+
+    b = _budget(conn)
     with conn:
         conn.execute("INSERT OR REPLACE INTO job_state(name, value)"
                      " VALUES ('budget.write_failed:agent', '1')")
+    b._last_probe_at = None                 # 跳过限频（生产里由 _mark_write_failed 置位）
+
+    m = AgentMain.__new__(AgentMain)
+    m.deps = SimpleNamespace(conn=conn, budget=b)
+
+    assert m._maybe_probe_budget() is True, "记账不可用时没有去探活"
+    assert conn.execute("SELECT 1 FROM job_state WHERE name='budget.write_failed:agent'"
+                        ).fetchone() is None, "探过活了，标志却没被清掉"
+
+
+def test_maybe_probe_budget_is_noop_when_healthy(conn):
+    """没坏就不该探：每轮都写一次库等于白撞锁。"""
+    from types import SimpleNamespace
+
+    from agent.main import AgentMain
+
     b = _budget(conn)
     called = []
-
     real = b.probe_recovery
+    b.probe_recovery = lambda: (called.append(1), real())[1]
 
-    def _spy():
-        called.append(1)
-        return real()
+    m = AgentMain.__new__(AgentMain)
+    m.deps = SimpleNamespace(conn=conn, budget=b)
 
-    b.probe_recovery = _spy
+    assert m._maybe_probe_budget() is False
+    assert called == [], "记账正常时不该探活"
 
-    # 直接检查源码里的调用点存在（行为级：跑 _once 需要整个依赖图，
-    # 这里只保证「探活在 _busget_exhausted_now 之前被调」这一步没被删掉）
-    src = __import__("pathlib").Path(main_mod.__file__).read_text(encoding="utf-8")
-    assert "probe_recovery()" in src, "_once() 里没有探活调用"
-    assert src.index("probe_recovery()") < src.index("self.budget_exhausted = self._budget_exhausted_now()"), (
-        "探活必须在预算判定之前")
+
+def test_once_calls_the_probe_before_the_budget_gate():
+    """**顺序守卫用 AST，不用字符串 index**：必须确认 `_once` 里真的有一句
+    `self._maybe_probe_budget()` 的 Call 表达式，且排在 `_budget_exhausted_now()`
+    之前。字符串比较在"调用被注释掉/改名"时会失效。
+    """
+    import ast
+    import pathlib
+
+    src = pathlib.Path("agent/main.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    # `_once` 是 `async def`，AST 里是 AsyncFunctionDef——只认 FunctionDef 会漏
+    once = next(n for n in ast.walk(tree)
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and n.name == "_once")
+
+    def call_lines(node, attr):
+        return [n.lineno for n in ast.walk(node)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == attr]
+
+    probes = call_lines(once, "_maybe_probe_budget")
+    gates = call_lines(once, "_budget_exhausted_now")
+    assert probes, "_once() 里没有调用 _maybe_probe_budget()"
+    assert min(probes) < min(gates), "探活必须在预算判定之前（否则又是死锁）"

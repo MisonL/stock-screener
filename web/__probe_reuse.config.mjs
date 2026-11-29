@@ -1,0 +1,1 @@
+export default { input:"__probe_reuse.tsx", platform:"browser", resolve:{extensions:[".tsx",".ts",".jsx",".js"]}, plugins:[{name:"stub-css",resolveId(id){if(id.endsWith(".css"))return "\0css-stub"},load(id){if(id==="\0css-stub")return "export default {};"}}], external:["react","react-dom/client"], output:{file:"__probe_reuse.out.mjs",format:"esm"} };

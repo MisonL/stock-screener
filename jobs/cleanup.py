@@ -23,6 +23,9 @@ log = logging.getLogger(__name__)
 PRUNE_RULES = (
     ("push_log", "ts", 30, None),
     ("event_log", "ts", 30, None),
+    # **`signals` 原来不在清理表里**：只增不减，2 万行时接口返回 3MB、
+    # 事件循环停顿 1.4 秒，而 Signals 页每 10 秒轮询一次（v0.2.177）。
+    ("signals", "ts", 30, None),
     ("pool", "trade_date", 90, None),
     # chat_message 必须排在 chat_session 前面：它有 `REFERENCES chat_session(id)`，
     # 先删父表会让整条清理链以 FOREIGN KEY constraint failed 中断
@@ -47,6 +50,11 @@ JOB_STATE_DAILY_PREFIXES = (
     "review.missed_alarms",
     "open_done",
     "auction_done",
+    # 下面四个是**每天都在新增**的（原来不在表里，等于"只增不减"只修了一半）：
+    "agent.paced_skip",          # 每天 1 条
+    "push.dropped",              # 每天若干条，日期在**中间**
+    "alarm_give_up",             # 每天若干条，日期在**中间**
+    "llm_failover.count",        # 每天 1 条
 )
 
 
@@ -54,18 +62,29 @@ def _prune_dated_job_state(conn, now, keep_days: int) -> int:
     """删掉 `keep_days` 天前的按天 `job_state` 键，返回删除行数。"""
     cutoff = int((now - timedelta(days=keep_days)).strftime("%Y%m%d"))
     removed = 0
-    for prefix in JOB_STATE_DAILY_PREFIXES:
-        rows = conn.execute(
-            "SELECT name FROM job_state WHERE name LIKE ?", (f"{prefix}.%",)).fetchall()
-        stale = []
-        for (name,) in rows:
-            suffix = name.rsplit(".", 1)[-1]
-            # 只认 8 位数字的日期键：非日期后缀（如 `alarm_give_up.额度不足`）不碰
-            if len(suffix) == 8 and suffix.isdigit() and int(suffix) < cutoff:
-                stale.append(name)
-        for name in stale:
-            conn.execute("DELETE FROM job_state WHERE name = ?", (name,))
-        removed += len(stale)
+    # **必须在事务里**（v0.2.177，审查发现）：原来这三行裸 DELETE 会隐式开启写事务
+    # 并一直挂着，紧接着 `cleanup` 里的 `dispatcher.alert()` 第一句就是
+    # `BEGIN IMMEDIATE` → 抛 `cannot start a transaction within a transaction`，
+    # 于是整轮 cleanup 报失败，而 `gap_backlog` 那条告警**一次都落不了库**。
+    with conn:
+        for prefix in JOB_STATE_DAILY_PREFIXES:
+            rows = conn.execute(
+                "SELECT name FROM job_state WHERE name LIKE ?", (f"{prefix}.%",)).fetchall()
+            stale = []
+            for (name,) in rows:
+                # **日期可能不在最后一段**：`push.dropped.<日>.<原因>`、
+                # `alarm_give_up.<原因>.<日>` 都是这种形状，只看后缀永远匹配不上，
+                # 于是"清理按天键"这件事只对一半的键成立。这里扫描**任意一段**。
+                parts = name.split(".")
+                day = next((p for p in parts if len(p) == 8 and p.isdigit()), None)
+                if day is not None and int(day) < cutoff:
+                    stale.append(name)
+                elif day is None and len(parts) > 1 and parts[-1].isdigit() \
+                        and len(parts[-1]) != 8:
+                    continue                       # 非日期后缀（如 `额度不足`）不碰
+            for name in stale:
+                conn.execute("DELETE FROM job_state WHERE name = ?", (name,))
+            removed += len(stale)
     return removed
 
 
@@ -170,11 +189,30 @@ def cleanup(conn, clock, dispatcher=None, data_dir: str = "/app/data") -> dict[s
                 " AND s.start_date <= p.missing_through"
                 " AND (s.end_date IS NULL OR s.end_date >= p.missing_through))"
             ).fetchall()
+            # **不能按 code 整行删**：`gap_pending` 每只票只有一行，
+            # `missing_through` 用 `MIN` 聚合——它往往同时代表多个缺口，
+            # 其中一个是停牌造成的假缺口、另一个是真缺口。整行删会把真缺口
+            # 的续跑入口一起抹掉，而 `_defer_gap` 因为"行已存在"也不会重建。
+            # v0.2.173 第一版就是这么写的，这里收紧成只删**整行都能确认是假缺口**
+            # 的那些：除停牌判据外，还要求该日之后已有 bar（说明缺口确实被跨过）。
             if bad:
-                with conn:
-                    conn.executemany("DELETE FROM gap_pending WHERE code = ?",
-                                     [(r[0],) for r in bad])
-                out["gap_suspended_cleared"] = len(bad)
+                truly_fake = []
+                for (code,) in bad:
+                    row = conn.execute(
+                        "SELECT missing_through FROM gap_pending WHERE code = ?",
+                        (code,)).fetchone()
+                    if row is None:
+                        continue
+                    day = int(row[0])
+                    later = conn.execute(
+                        "SELECT 1 FROM daily_bars WHERE code = ? AND date > ? LIMIT 1",
+                        (code, day)).fetchone()
+                    if later is not None:
+                        truly_fake.append((code,))
+                if truly_fake:
+                    with conn:
+                        conn.executemany("DELETE FROM gap_pending WHERE code = ?", truly_fake)
+                    out["gap_suspended_cleared"] = len(truly_fake)
 
         stuck = conn.execute(
             "SELECT count(*), min(first_seen) FROM gap_pending").fetchone()
@@ -309,8 +347,10 @@ def check_disk(conn, dispatcher=None, path: str | None = None) -> float | None:
         if Path("/app/data").exists():
             path = "/"
         else:
-            log.warning("/app/data 不存在（bind mount 丢了？），改测 /")
+            # 日志要说**实际**测的是哪个路径：原来写"改测 /"，而下一行是 "."，
+            # 排障时会把人引到完全不同的文件系统上。
             path = "."
+            log.warning("/app/data 不存在（bind mount 丢了？），改测 %s", Path(path).resolve())
     used = disk_used_pct(path)
     if dispatcher is not None:
         _alert_disk(dispatcher, used, conn)

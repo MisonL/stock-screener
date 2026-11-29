@@ -83,27 +83,49 @@ export function Stock({ code, market }: { code: string; market: string }) {
   const [adjust, setAdjust] = useState<"raw" | "adj">("raw");
   const [daily, setDaily] = useState<KBar[]>([]);
   const [pool, setPool] = useState<PoolRow | null>(null);
+  const [klineError, setKlineError] = useState<string | null>(null);
 
+  // **请求要能被取消**：切周期（日→周）时旧的慢响应晚回来，会把周线覆盖成日线，
+  // 而图表按 `period=week` 聚合日线 → 蜡烛数量、箱体位置全错，且没有任何报错。
+  // 同时失败必须留痕：`setDaily([])` 会让页面显示"没有足够的 K 线"（像是没数据）。
   useEffect(() => {
+    let cancelled = false;
+    setDaily([]);
+    setKlineError(null);
     getJson<{ bars: KBar[] }>(`/api/kline/${code}?days=${PERIOD_DAYS[period]}&adjust=${adjust}`)
-      .then((r) => setDaily(r.bars ?? []))
-      .catch(() => setDaily([]));
+      .then((r) => {
+        if (!cancelled) setDaily(r.bars ?? []);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDaily([]);
+          setKlineError(String(err));
+        }
+      });
     getJson<{ rows: PoolRow[] }>("/api/pool").then((r) => {
-      setPool(r.rows.find((x) => x.code === code) ?? null);
-    }).catch(() => setPool(null));
+      if (!cancelled) setPool(r.rows.find((x) => x.code === code) ?? null);
+    }).catch(() => {
+      if (!cancelled) setPool(null);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [code, period, adjust]);
 
   // 周/月是真聚合（ISO 周、自然月），不是「把天数改小」——同一份日线派生三个周期
   const bars = useMemo(() => aggregate(daily, period), [daily, period]);
 
-  const chg = quote && quote.prev_close ? ((quote.price / quote.prev_close - 1) * 100) : 0;
+  // **取数失败不能渲染成 0.00%**：0.00% 的语义是"今天平盘"，而真相是"没拿到报价"。
+  const chg = quote && quote.prev_close ? ((quote.price / quote.prev_close - 1) * 100) : null;
   const isCn = market.startsWith("cn_");
 
   return (
     <section>
       <h2>
-        {code} <span style={{ color: `var(${changeColor(chg)})` }}>
-          {quote?.price?.toFixed(2)} ({chg.toFixed(2)}%)
+        {code}{" "}
+        <span style={chg === null ? undefined : { color: `var(${changeColor(chg)})` }}>
+          {typeof quote?.price === "number" ? quote.price.toFixed(2) : "—"}
+          {chg === null ? "" : ` (${chg.toFixed(2)}%)`}
         </span>
       </h2>
 

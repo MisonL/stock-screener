@@ -149,7 +149,18 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # 连续几个心跳周期失败就会让 watchdog 误判 jobs 已死（P0 误报）。
         # `loops.lock` 是 RLock，after_close 内部不会再取它，可安全包进来。
         with _write_lock(loops):               # 与 tick 共用连接，写库必须串行
-            report = run_eod(cfg, reg, conn, clock)
+            try:
+                report = run_eod(cfg, reg, conn, clock)
+            except Exception as exc:           # noqa: BLE001
+                # **EOD 是唯一没包 try 的重任务**（v0.2.177，审查发现）：
+                # cleanup/members/archive/backup/self_check 全都 `log.exception` +
+                # `dispatcher.alert`，只有它裸奔。异常落到 APScheduler 只留一条
+                # ERROR，而容器 stdout 在部分宿主机上不落 docker logs——当天没有
+                # bar、没有 pool，`/tmp/jobs_healthy` 照常刷新，Docker 显示 healthy。
+                log.exception("EOD 失败")
+                if dispatcher is not None:
+                    dispatcher.alert("eod_job", f"EOD 失败：{type(exc).__name__}: {exc}", "P0")
+                return                            # 不写 marker，留给 startup_recovery
             if not report.skipped:
                 after_close(cfg, conn, clock, eod_report=report, dispatcher=dispatcher)
                 # **marker 只能在真跑完时写**：`skipped` 表示「这次没算」（上游快照
@@ -278,7 +289,12 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         from notify.retry import retry_failed
 
         try:
-            out = retry_failed(conn, dispatcher.ntfy, cfg, clock, secret=dispatcher.secret)
+            # **写库必须持共享写锁**（v0.2.177，审查发现）：补发在同一个 `conn` 上
+            # `with conn:` 逐行提交，若与 tick 的半条事务交错，会把别人的事务提前
+            # 提交——正是 `core/db.py` 里记过的"event 有、signal 没有"。
+            # 锁只包写库阶段（发布在锁外），见 `retry_failed` 的说明。
+            out = retry_failed(conn, dispatcher.ntfy, cfg, clock, secret=dispatcher.secret,
+                               write_lock=_write_lock(loops))
         except Exception:                              # noqa: BLE001 —— 调度任务不能死
             log.warning("告警补发失败", exc_info=True)
             return 0

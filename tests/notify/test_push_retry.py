@@ -111,3 +111,25 @@ def test_non_alert_kinds_are_left_alone(conn):
     _row(conn, kind="breakout", status="failed", body="某只票突破")
     out = retry_failed(conn, _Ntfy(), _cfg(), FixedClock(NOW))
     assert out["tried"] == 0
+
+
+def test_bad_level_does_not_abort_the_batch(conn):
+    """**单条脏数据不该让整批补发全灭**（v0.2.177）。
+
+    `render_alert` 内部查 `_ALERT_PRIORITY = {"P0":5,"P1":4,"P2":3}`；遇到
+    `P3`/空值会直接 KeyError，而这个调用原本**不在 try 里**——异常冒出
+    `retry_failed`，被调度器兜住，于是同一批里本来能补发的也一起不发。
+    """
+    _row(conn, kind="disk_p1", body="第一条正常的")
+    with conn:
+        conn.execute(
+            "INSERT INTO push_log(ts, kind, level, seq_id, segment, body, trade_date,"
+            " status, retries) VALUES (?,?,?,?,1,?,?,?,0)",
+            ((NOW - timedelta(minutes=3)).isoformat(), "disk_p2", "P3",
+             "bad-level", "第二条 level 是 P3", 20261129, "failed"))
+
+    ntfy = _Ntfy()
+    out = retry_failed(conn, ntfy, _cfg(), FixedClock(NOW))
+
+    assert out["tried"] == 2, "脏 level 把整批截断了"
+    assert out["recovered"] == 2, f"有能补发的没补出去：{out}"

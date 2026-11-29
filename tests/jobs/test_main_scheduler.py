@@ -826,6 +826,10 @@ def test_every_db_writing_job_holds_the_shared_write_lock():
         "close_digest", "alert", "open_brief", "_send",
         # 这两个内部自带 `tick.lock`，而它就是 `loops.lock`
         "tick", "capture_auction",
+        # 补发出口：`retry_failed` 自己不做锁（发布要留在锁外），由调用方
+        # `push_retry_job` 用 `_write_lock(loops)` 包住写库阶段。
+        # **不收录它，这条守卫对"新增任务忘了加锁"就是永久失明的**。
+        "retry_failed",
     }
     SELF_LOCKING = {"tick", "capture_auction"}
     # 名字像写库、实际不写源库，明确排除并说明原因（不要靠注释蒙混）

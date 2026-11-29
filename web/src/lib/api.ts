@@ -74,25 +74,31 @@ export function usePoll<T>(
 ): { data: T | null; error: string | null; state: PollState } {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const alive = useRef(true);
+  const seqRef = useRef(0);
 
   useEffect(() => {
-    alive.current = true;
+    // **每次 effect 用一个自己的序号**：原来共用 `alive` 这一格 ref，
+    // cleanup 置 false 后新 effect 立刻又置回 true，于是上一个 path 的在途请求
+    // 回来时 `alive.current === true` 被照收——切市场（或切个股代码）时，
+    // 旧市场的行会被贴到新市场的标签下，最长持续到下一个轮询周期。
+    const seq = ++seqRef.current;
+    const fresh = () => seq === seqRef.current;
+    setData(null);                 // 换 path 就该先清空，别让旧数据冒充新数据
+    setError(null);
     const tick = async () => {
       try {
         const next = await getJson<T>(path);
-        if (alive.current) {
+        if (fresh()) {
           setData(next);
           setError(null);
         }
       } catch (err) {
-        if (alive.current) setError(String(err));
+        if (fresh()) setError(String(err));
       }
     };
     void tick();
     const timer = setInterval(tick, intervalMs);
     return () => {
-      alive.current = false;
       clearInterval(timer);
     };
   }, [path, intervalMs]);

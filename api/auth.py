@@ -87,7 +87,14 @@ OPEN_PATHS = ("/healthz", "/auth")
 #: read / confirm / session 三类票据互不通用。
 #:
 #: **新增 `/api/hook/` 下的路由时必须自己验签**，守卫测试会检查这一点。
-SELF_SIGNED_PREFIXES = ("/api/hook/",)
+SELF_SIGNED_PREFIXES = (
+    "/api/hook/",
+    # **`/api/auth/status` 自带校验**（v0.2.177，审查发现）：它内部已经用
+    # `_valid_session(token)` 判过 403，而登录页 `_AUTH_HTML` 每 1.2 秒轮询它。
+    # 不放进这里的话，配了 `SS_WEB_PASS` 的生产环境会被口令中间件直接拦成 401，
+    # 于是登录页**永远**显示"等待确认…"——v0.2.175 想修的那个转圈其实还在。
+    "/api/auth/status",
+)
 
 
 def _has_dotdot_segment(path: str) -> bool:
@@ -401,7 +408,9 @@ def make_middleware(conn_factory=None):
         """
         path = request.url.path
         if not _has_dotdot_segment(path):
-            if any(path == p or path.startswith(p + "/") for p in OPEN_PATHS):
+            # **精确匹配**：`/healthz` 与 `/auth` 都不需要子树权限，用前缀匹配
+            # 会让将来任何 `/healthz/xxx` 路由自动变成公开接口（潜伏地雷）。
+            if path in OPEN_PATHS:
                 return await call_next(request)
             if any(path.startswith(prefix) for prefix in SELF_SIGNED_PREFIXES):
                 # **自带验签 ≠ 可以不限流**：这两条路由完全绕过口令与上面两档桶，

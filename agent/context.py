@@ -125,13 +125,27 @@ def _sector_block(conn, group, anchor: int, cfg=None) -> tuple[str, list[dict]]:
                 "SELECT id, ts, target, kind, payload, salience FROM event_log"
                 " WHERE trade_date = ? AND kind = ? ORDER BY salience DESC LIMIT ?",
                 (anchor, group.events[0].kind, limit * 2)):
+            # 同一屏的候选里同板块的代码会重复出现，缓存一次省掉 N 次查询
+            _ind_cache: dict = {}
             if r[0] in seen:
                 continue
             try:
                 payload = json.loads(r[4]) if r[4] else {}
             except (TypeError, ValueError):
                 payload = {}
-            if payload.get("industry") != ind:
+            # **行业以 `stock_meta` 为准，不能只信 payload**（v0.2.177，审查发现）：
+            # `attention.attach_industry()` 只把 industry 写进**内存里的事件对象**，
+            # 从不落回 `event_log.payload`；而这里是从表里重新 SELECT 出来的 payload。
+            # 于是 v0.2.165 修完"industry 从未写入"之后，这一段**依然 100% 不命中**，
+            # 【同板块事件】永远不会出现——改的是一半。
+            code_industry = payload.get("industry")
+            if not code_industry:
+                if r[2] not in _ind_cache:
+                    meta = conn.execute(
+                        "SELECT industry FROM stock_meta WHERE code = ?", (r[2],)).fetchone()
+                    _ind_cache[r[2]] = (meta[0] if meta else None)
+                code_industry = _ind_cache[r[2]]
+            if code_industry != ind:
                 continue
             rows.append({"id": r[0], "ts": r[1], "code": r[2], "kind": r[3],
                          "industry": ind, "salience": float(r[5])})

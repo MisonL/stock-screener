@@ -29,7 +29,8 @@ import sqlite3
 
 #: 闹钟 note 里出现的 A 股代码（带市场前缀）。只认 6 位数字+前缀，
 #: 避免把"3.9954"这种价位误当成代码。
-_CODE_RE = re.compile(r"\b(?:sh|sz|bj)(\d{6})\b")
+# `[0-9]` + `re.ASCII`：`\d` 会匹配全角/阿拉伯-印度数字（与 api/routes.py 同口径）
+_CODE_RE = re.compile(r"\b(?:sh|sz|bj)([0-9]{6})\b", re.ASCII)
 
 
 def codes_in(notes) -> list[str]:

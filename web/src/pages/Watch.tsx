@@ -25,9 +25,20 @@ export function Watch() {
     }
   };
 
+  // **DELETE 也要判状态**：原来不看 `resp.ok`、不 catch，删除失败（500/同源 400/
+  // 会话 401）时界面照样显示"已删除"，3 秒后轮询又把它拉回来——用户以为是自己看错了。
+  // 而且走了裸 fetch，401 不会点亮全局会话提示。
   const remove = async (c: string) => {
-    await fetch(`/api/watch/${c}`, { method: "DELETE" });
-    setMsg("已删除");
+    try {
+      const resp = await fetch(`/api/watch/${c}`, { method: "DELETE" });
+      if (!resp.ok) {
+        setMsg(`删除失败：${resp.status}`);
+        return;
+      }
+      setMsg("已删除");
+    } catch (err) {
+      setMsg(`删除失败：${String(err)}`);
+    }
   };
 
   const rows = data?.rows ?? [];

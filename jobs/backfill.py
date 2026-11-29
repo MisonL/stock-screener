@@ -218,7 +218,16 @@ def main(argv: list[str] | None = None) -> int:
         f"gap_unfilled={report.gap_unfilled} at {SystemClock().now().isoformat()}",
         flush=True,
     )
-    return 0 if report.failed == 0 else 1
+    # **`gap_unfilled` 非零不能返回 0**（v0.2.165，审查发现）：这个命令的用途就是
+    # 补缺口，补不上却退出 0，运维/定时任务会把"还差几天"当成"补完了"。
+    # 它是**手工执行**的（RUNBOOK §6.3 要求先 stop jobs），不会刷屏。
+    if report.failed:
+        return 1
+    if report.gap_unfilled:
+        print(f"WARN 仍有 {report.gap_unfilled} 个待补日未补上（上游还没给到目标日），退出码 1",
+              flush=True)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

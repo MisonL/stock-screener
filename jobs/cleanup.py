@@ -302,6 +302,12 @@ def check_backup_freshness(conn, data_dir, now=None, dispatcher=None,
 
     root = _P(data_dir) / "backups"
     if not root.is_dir():
+        # **目录不存在不能静默**（v0.2.165，审查发现）：bind mount 丢了、data_dir
+        # 配错了、启动补备建目录失败——这三种情况下备份一条都不会有，而原来这里
+        # 直接 return None，和"检查通过"长得一模一样，一整天没有任何告警。
+        if dispatcher is not None:
+            dispatcher.alert("backup_stale",
+                             f"备份目录不存在（{root}）：bind mount 丢了或路径配错", "P1")
         return None
     files = sorted(root.glob("market-*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not files:

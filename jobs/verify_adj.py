@@ -55,6 +55,8 @@ def main(argv: list[str] | None = None) -> int:
 
     worst = 0.0
     bad = 0
+    compared = 0          # 真正参与对拍的样本数（0 = 复权表不可用，见下方出口）
+    skipped = 0 
     for code in [c.strip() for c in args.codes.split(",") if c.strip()]:
         try:
             qfq = fetch_qfq(http, code)
@@ -64,8 +66,13 @@ def main(argv: list[str] | None = None) -> int:
             continue
         diffs = verify_adj(conn, code, qfq)
         if not diffs:
-            print(f"{code}: 本地 adj 与 qfq 无重叠区间，跳过")
+            # **零比较不能算通过**（v0.2.165，审查发现）：`daily_bars_adj` 没有该 code
+            # 的因子行（没跑 rebuild_adj / 新库 / 回填中断）或日期完全不重叠时，
+            # 三个样本全跳过，最后 worst=0 bad=0 退出 0——把"根本没验"报成"复权正确"。
+            print(f"{code}: 本地 adj 与 qfq 无重叠区间，**未参与对拍**")
+            skipped += 1
             continue
+        compared += 1
         peak = max(diffs, key=lambda d: abs(d[1]))
         worst = max(worst, abs(peak[1]))
         flag = "OK" if abs(peak[1]) <= TOLERANCE else "MISMATCH"
@@ -73,7 +80,11 @@ def main(argv: list[str] | None = None) -> int:
         if flag != "OK":
             bad += 1
 
-    print(f"worst={worst:.4%} bad={bad} at {SystemClock().now().isoformat()}")
+    print(f"worst={worst:.4%} bad={bad} compared={compared} skipped={skipped}"
+          f" at {SystemClock().now().isoformat()}")
+    if compared == 0:
+        print("ERROR 没有任何样本参与对拍——复权表可能根本没建，不能算通过", flush=True)
+        return 2
     return 0 if bad == 0 else 1
 
 

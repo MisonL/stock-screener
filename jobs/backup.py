@@ -103,6 +103,13 @@ def _backup_locked(conn, out_dir: Path, final: Path, tmp: Path,
 
     os.replace(tmp, final) #原子改名：不会出现「写了一半的备份」
     _prune(out_dir, keep)
+    # **轮换失败要留痕**（v0.2.165，审查发现）：`_prune` 删除失败只是跳过，
+    # 原来既不打日志也不影响返回值。持续删不掉 → 份数超过 keep 且每天继续涨，
+    # 而新鲜度检查只看最新文件时间，永远不会发现。这里直接数一遍实际份数。
+    live = sorted(out_dir.glob("market-*.db"))
+    if len(live) > keep:
+        log.warning("备份轮换后仍有 %d 份（上限 %d）：有旧文件删不掉，磁盘会持续增长",
+                    len(live), keep)
     return final
 
 

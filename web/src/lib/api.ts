@@ -1,10 +1,45 @@
 /** 只读 API 的极小封装 + 轮询 hook（行情 30s、池子/自选 3s、状态 10s）。 */
 import { useEffect, useRef, useState } from "react";
 
+/**
+ * 会话失效的全局信号。
+ *
+ * **原来 401 只是普通错误**：页面照常显示「行情加载失败」，用户看不出
+ * 「你需要重新登录」，而每个页面都要各自处理一遍 401 等于没人处理。
+ * 这里做成一件事：任何请求收到 401 就点亮一个全局标志，顶部统一提示；
+ * 下一次任意请求成功即自动熄灭（会话恢复/重新登录后不用刷新页面）。
+ */
+type AuthListener = () => void;
+let unauthorized = false;
+const authListeners = new Set<AuthListener>();
+
+export function isUnauthorized(): boolean {
+  return unauthorized;
+}
+
+export function subscribeAuth(fn: AuthListener): () => void {
+  authListeners.add(fn);
+  return () => {
+    authListeners.delete(fn);
+  };
+}
+
+function setUnauthorized(next: boolean): void {
+  if (unauthorized === next) return;
+  unauthorized = next;
+  authListeners.forEach((fn) => fn());
+}
+
 export async function getJson<T>(path: string): Promise<T> {
   const resp = await fetch(path, { headers: { Accept: "application/json" } });
+  if (resp.status === 401) {
+    setUnauthorized(true);
+    throw new Error(`${path} → 401（会话已失效，请重新打开登录链接）`);
+  }
   if (!resp.ok) throw new Error(`${path} → ${resp.status}`);
-  return (await resp.json()) as T;
+  const data = (await resp.json()) as T;
+  setUnauthorized(false);
+  return data;
 }
 
 export async function postJson<T>(path: string, body: unknown): Promise<T> {
@@ -13,8 +48,14 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (resp.status === 401) {
+    setUnauthorized(true);
+    throw new Error(`${path} → 401（会话已失效，请重新打开登录链接）`);
+  }
   if (!resp.ok) throw new Error(`${path} → ${resp.status}`);
-  return (await resp.json()) as T;
+  const data = (await resp.json()) as T;
+  setUnauthorized(false);
+  return data;
 }
 
 /**

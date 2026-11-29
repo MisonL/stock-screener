@@ -13,11 +13,25 @@ import { Watch } from "./pages/Watch";
 import { Signals } from "./pages/Signals";
 import { AgentLog } from "./pages/AgentLog";
 import { Chat } from "./pages/Chat";
-import { usePoll } from "./lib/api";
+import { useSyncExternalStore } from "react";
+import { isUnauthorized, subscribeAuth, usePoll } from "./lib/api";
 import { IndexBar, type QuoteRow } from "./components/IndexBar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 
 const stockCodeOf = (route: string) => route.startsWith("/stock/") ? route.slice("/stock/".length) : null;
+
+/** 会话失效时的顶部提示：**只提示、不自动跳转**。 */
+function AuthBanner() {
+  // 后端 `/auth` 只接受本机访问或一次性 token，直接跳过去只会拿到 403，
+  // 所以这里给一句能照做的话，而不是把用户甩到一个打不开的页面。
+  const lost = useSyncExternalStore(subscribeAuth, isUnauthorized, isUnauthorized);
+  if (!lost) return null;
+  return (
+    <div className="auth-banner" role="alert">
+      会话已失效：请重新打开一次登录链接（<code>/auth</code>），不要直接刷新本页。
+    </div>
+  );
+}
 
 export function App() {
   const [route, setRoute] = useState<string>(() => currentRoute());
@@ -77,7 +91,8 @@ export function App() {
 
       <main>
         {/* 用当前路由做 key：切页时边界自动重置，上一页的错误不会留在下一页 */}
-        <ErrorBoundary key={route}>
+        <AuthBanner />
+      <ErrorBoundary key={route}>
         {route === "/" && <Home market={shownMarket} />}
         {route === "/quotes" && <Quotes />}
         {route === "/pool" && <Pool market={shownMarket} />}

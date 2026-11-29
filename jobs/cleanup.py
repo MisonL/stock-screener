@@ -15,7 +15,7 @@ import logging
 import shutil
 import sqlite3
 from pathlib import Path
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +33,40 @@ PRUNE_RULES = (
 
 def _has_table(conn, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+#: `job_state` 里**按天记账**的键前缀（`<前缀>.<YYYYMMDD>`）。
+#:
+#: 这些键是"今天这件事做完了"的幂等标记，过几天就没有意义了，但原来**从不删除**：
+#: 生产实测 53 个带日期的键（`agent_close` 20 / `eod` 14 / `sector_members` 13 …），
+#: 每天 +3、永远增长。表小，但它是"只增不减"的，容器跑一年就是上千行。
+JOB_STATE_DAILY_PREFIXES = (
+    "agent_close",
+    "eod",
+    "sector_members",
+    "review.missed_alarms",
+    "open_done",
+    "auction_done",
+)
+
+
+def _prune_dated_job_state(conn, now, keep_days: int) -> int:
+    """删掉 `keep_days` 天前的按天 `job_state` 键，返回删除行数。"""
+    cutoff = int((now - timedelta(days=keep_days)).strftime("%Y%m%d"))
+    removed = 0
+    for prefix in JOB_STATE_DAILY_PREFIXES:
+        rows = conn.execute(
+            "SELECT name FROM job_state WHERE name LIKE ?", (f"{prefix}.%",)).fetchall()
+        stale = []
+        for (name,) in rows:
+            suffix = name.rsplit(".", 1)[-1]
+            # 只认 8 位数字的日期键：非日期后缀（如 `alarm_give_up.额度不足`）不碰
+            if len(suffix) == 8 and suffix.isdigit() and int(suffix) < cutoff:
+                stale.append(name)
+        for name in stale:
+            conn.execute("DELETE FROM job_state WHERE name = ?", (name,))
+        removed += len(stale)
+    return removed
 
 
 def cleanup(conn, clock, dispatcher=None, data_dir: str = "/app/data") -> dict[str, int]:
@@ -118,6 +152,29 @@ def cleanup(conn, clock, dispatcher=None, data_dir: str = "/app/data") -> dict[s
         # **必须传 `conn`**（Codex 评审）：不传就绕过了去抖，每日 cleanup 会在
         # 稳态水位下**再推一条**，把 10 分钟巡检的去抖白做。
         _alert_disk(dispatcher, used, conn)
+
+    # 按天记账的 `job_state` 键：保留 30 天足够排查，再旧就是纯垃圾
+    out["job_state_daily"] = _prune_dated_job_state(conn, now, 30)
+
+    # **缺口积压要说话**（v0.2.172）：`gap_pending` 只有手动跑 `backfill` 才会清，
+    # 而没人会主动去看这张表。生产实测 13 条缺口跨 7 个交易日（约 2 条/天），
+    # 最老的已经 9 天——这几只票的指标/复权/回测都是带洞的，而系统一个字都不提。
+    if _has_table(conn, "gap_pending"):
+        stuck = conn.execute(
+            "SELECT count(*), min(first_seen) FROM gap_pending").fetchone()
+        out["gap_pending"] = int(stuck[0] or 0)
+        if dispatcher is not None and stuck[0]:
+            oldest_days = 0
+            if stuck[1]:
+                try:
+                    oldest_days = (now - datetime.fromisoformat(stuck[1])).days
+                except (TypeError, ValueError):
+                    oldest_days = 0
+            if stuck[0] >= 5 or oldest_days >= 7:
+                dispatcher.alert(
+                    "gap_backlog",
+                    f"日线缺口积压 {stuck[0]} 条（最老 {oldest_days} 天）：这些票的"
+                    f"指标/复权会带洞，跑一次 backfill 补（见 RUNBOOK §7）", "P2")
     return out
 
 

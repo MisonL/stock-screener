@@ -78,6 +78,10 @@ def backfill(cfg, http, conn, codes: list[str] | None = None, count: int = 1700,
         if bars is None:
             report.failed += 1
             _log(conn, code, 0, "error")
+            if code in pending:
+                conn.execute("UPDATE gap_pending SET attempts = attempts + 1 WHERE code = ?",
+                             (code,))
+                conn.commit()
             consec_fail += 1
             if consec_fail >= BREAKER_THRESHOLD:
                 # 熔断：连续多只首轮失败说明上游整体不可用，继续跑只会浪费配额
@@ -112,6 +116,13 @@ def backfill(cfg, http, conn, codes: list[str] | None = None, count: int = 1700,
                 conn.commit()
             else:
                 report.gap_unfilled += 1
+                # **`attempts` 必须自增**（v0.2.172）：这一列的注释写着「已尝试补拉
+                # 次数（避免无限重试同一只）」，但全仓**没有任何地方让它 +1**。
+                # 生产实测 13 条缺口全是 attempts=0，等于"从来没试过"——运维看到
+                # 这个数会得出完全相反的结论。
+                conn.execute("UPDATE gap_pending SET attempts = attempts + 1 WHERE code = ?",
+                             (code,))
+                conn.commit()
 
         if index % BATCH == 0:
             HEALTH_FILE.touch()

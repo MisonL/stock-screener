@@ -1034,3 +1034,116 @@ def test_pct_threshold_is_a_ratio_not_a_percent(api, CFG, tmp_db):
     row = tmp_db.execute(
         "SELECT pct_threshold FROM watch_stock WHERE code='sh600519'").fetchone()
     assert row[0] == 0.1, f"0.10 没有原样存：{row[0]!r}"
+
+
+def test_status_counts_are_today_only(api, tmp_db, CFG):
+    """首页「今日活动」的三个计数必须是**今日**（2026-11-29，P1）。
+
+    原先是无条件 `count(*)`：event_log 由 cleanup 保留 30 天、signals
+    根本不清，于是那三枚徽章实际是「30 天事件数」「建库以来信号数」。
+    而日志页的同一组数字是按 trade_date 过滤的 —— 同一概念两个口径，
+    且首页那个每天都错（首日之后必然远大于当日）。
+    """
+    import asyncio
+
+    for _d, _ts in ((20261030, "2026-10-30"), (20260105, "2026-01-05")):
+        tmp_db.execute(
+            "INSERT INTO event_log(ts, trade_date, market, kind, scope, payload, salience, dedupe_key)"
+            " VALUES (?, ?, 'cn_main', 'x', 'stock', '{}', 1.0, ?)",
+            (f"{_ts}T09:30:00+08:00", _d, f"k{_d}"))
+        tmp_db.execute(
+            "INSERT INTO signals(ts, trade_date, market, code, kind, level, event_id, seq, payload)"
+            " VALUES (?, ?, 'cn_main', 'sh600519', 'x', 'info', 1, 1, '{}')",
+            (f"{_ts}T09:31:00+08:00", _d))
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/status")
+
+    c = asyncio.run(run()).json()["counts"]
+    assert c["event_log"] == 1, f"事件数不是今日口径：{c['event_log']}"
+    assert c["signals"] == 1, f"信号数不是今日口径：{c['signals']}"
+
+
+def test_signals_defaults_to_today_not_all_history(api, tmp_db):
+    """不传 date 应返回**今天**，不是全库历史（2026-11-29，P1）。
+
+    signals 表没有任何清理规则，会一直累积；前端 Signals 页只显示
+    `ts.slice(11,19)`，于是一条上个月的信号会显示成「09:31:00」，
+    与今天的无法区分。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        # 注意夹具的"今天"是 20261030（FixedClock），所以这里必须插别的日期
+        "INSERT INTO signals(ts, trade_date, market, code, kind, level, event_id, seq, payload)"
+        " VALUES ('2026-01-05T09:31:00+08:00', 20260105, 'cn_main', 'sh600519', 'x', 'info', 1, 1, '{}')")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/signals")
+
+    assert asyncio.run(run()).json()["rows"] == [], "默认返回了历史信号，不是今天"
+
+
+def test_signals_date_zero_does_not_return_everything(api, tmp_db):
+    """`date=0` 不许被当成「没传」，也不许返回全库历史（2026-11-29，P2）。
+
+    两种改法都能接受：返回空（那天没有）或 422（日期不合法）。
+    不可接受的是**静默返回全量** —— 调用方以为在看 0 号那天。
+    现在走 `Query(ge=19000101)` 的 422。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        # 注意夹具的"今天"是 20261030（FixedClock），所以这里必须插别的日期
+        "INSERT INTO signals(ts, trade_date, market, code, kind, level, event_id, seq, payload)"
+        " VALUES ('2026-01-05T09:31:00+08:00', 20260105, 'cn_main', 'sh600519', 'x', 'info', 1, 1, '{}')")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/signals?date=0")
+
+    r = asyncio.run(run())
+    assert r.status_code == 422, (
+        f"date=0 返回了 {r.status_code}；它要么该 422，要么该是空列表，"
+        "绝不能是「全库历史」")
+
+
+def test_huge_date_is_422_not_500(api):
+    """超大整数日期必须是 422，不是 500（2026-11-29，P2）。
+
+    原先没有上下界，FastAPI 正常解析任意精度整数，绑进 SQLite 时抛
+    OverflowError -> 兜底 500「服务内部错误」。
+    """
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return [await client.get(p) for p in
+                    ("/api/signals?date=99999999999999999999999999",
+                     "/api/pool?date=99999999999999999999999999")]
+
+    for r in asyncio.run(run()):
+        assert r.status_code == 422, f"超大日期返回了 {r.status_code}（应为 422）"
+
+
+def test_hook_read_out_of_range_id_is_403_not_500(api):
+    """超范围 id 必须 403（2026-11-29，P2）。
+
+    这条路由在 SELF_SIGNED_PREFIXES 里对公网匿名放行。原先只有
+    `row is None -> 403`，超 int64 的 id 让 sqlite3 抛 OverflowError
+    -> 500 + 带堆栈的 error 日志。匿名者因此能刷日志，也能从
+    「500 vs 403」区分出参数越界 —— 而这条路由的前提是「统一 403，
+    不给任何存在性探针」。
+    """
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return await client.post("/api/hook/signals/99999999999999999999999999/read?t=bad")
+
+    assert asyncio.run(run()).status_code == 403

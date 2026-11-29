@@ -211,8 +211,15 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     # ---- 池子 ------------------------------------------------------------
 
     @app.get("/api/pool")
-    def pool(market: str | None = None, date: int | None = None, limit: int = Query(500, ge=1, le=2000)):
-        day = date or latest_pool_date()
+    def pool(market: str | None = None,
+             date: int | None = Query(None, ge=19000101, le=29991231),
+             limit: int = Query(500, ge=1, le=2000)):
+        # `date or latest_pool_date()` 把 `date=0` 当成"没传"，
+        # 于是返回的是**最新一天**的池子，而调用方以为在看 0 号 ——
+        # 「你要的那天不存在」被呈现成「你要的就是这个」。
+        # 改 `is None` 判"没传"，并加 `ge/le` 挡住超大整数
+        # （绑进 SQLite 会 OverflowError -> 500）。
+        day = latest_pool_date() if date is None else date
         if day is None:
             return {"trade_date": None, "rows": []}
         sql = ("SELECT trade_date, market, code, rank, score, box_days, box_high_raw, box_low_raw,"
@@ -413,16 +420,29 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     # ---- 信号 ------------------------------------------------------------
 
     @app.get("/api/signals")
-    def signals(market: str | None = None, date: int | None = None, kind: str | None = None):
+    def signals(market: str | None = None,
+                date: int | None = Query(None, ge=19000101, le=29991231),
+                kind: str | None = None):
         sql = ("SELECT id, ts, trade_date, market, code, kind, level, seq, read_at FROM signals"
                " WHERE 1=1")
         args: list = []
         if market:
             sql += " AND market = ?"
             args.append(market)
-        if date:
-            sql += " AND trade_date = ?"
-            args.append(date)
+        # `if date:` 有两个坑（2026-11-29）：
+        # ① `date=0` 是 falsy -> 不追加条件 -> **返回全库历史**，
+        #    而调用方以为在看"0 号那天"。正确语义是"那天没有"。
+        # ② 不传 date 时也返回全量历史 —— 而 signals 表**没有任何清理规则**
+        #    （见 jobs/cleanup.py），会一直累积；前端 Signals 页只显示
+        #    `ts.slice(11,19)`，于是一条上个月的信号会显示成"09:31:00"，
+        #    与今天的无法区分。这与首页「今日活动」是同一类日期作用域缺失。
+        #
+        # 现在：不传 date = 今天；传了就精确匹配。`ge/le` 让超大整数
+        # 直接 422，而不是绑进 SQLite 时抛 OverflowError -> 500。
+        if date is None:
+            date = clock.today()
+        sql += " AND trade_date = ?"
+        args.append(date)
         if kind:
             sql += " AND kind = ?"
             args.append(kind)
@@ -435,6 +455,14 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     @app.post("/api/hook/signals/{signal_id}/read")
     def hook_read(signal_id: int, t: str = Query("")):
         """验签失败一律 403 **且不改库**；成功只写 `read_at`。"""
+        # **id 超范围也必须走 403**（2026-11-29）：这条路由在
+        # `SELF_SIGNED_PREFIXES` 里对公网匿名放行。原先只处理了
+        # `row is None -> 403`，而超出 int64 的 id 会让 sqlite3 抛
+        # OverflowError -> 兜底 500 + 一条带完整堆栈的 error 日志。
+        # 匿名者因此能：① 刷日志；② 从「500 vs 403」区分出"参数越界"
+        # 这一档，而这条路由的设计前提是"统一 403，不给任何存在性探针"。
+        if not (0 < signal_id < 2 ** 63):
+            raise HTTPException(status_code=403, detail="签名或有效期不通过")
         # **不主动 `close()`，与全文件其它路由保持一致**：
         # `create_app(cfg, conn_factory, ...)` 的契约允许 factory 返回
         # **进程级共享连接**（`api/main.py` 的注释、以及测试夹具都这么用）。
@@ -628,7 +656,18 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
                 services[name] = {"last_beat_at": row[0],
                                   "stale_s": int(delta) if delta is not None else None}
 
-        counts = {t: one(f"SELECT count(*) FROM {t}")[0] for t in ("event_log", "signals", "push_log")}
+        # **必须按今日过滤**（2026-11-29）。原先是无条件 `count(*)`：
+        # event_log 由 cleanup 保留 30 天、signals 根本不清，
+        # 于是首页「今日活动」下那三枚徽章实际是
+        # 「30 天事件数」和「建库以来信号数」——
+        # 而日志页的同一组数字是按 `trade_date` 过滤的。
+        # 同一概念在两个页面给出不同口径，且首页那个每天都错
+        # （首日之后必然远大于当日）。
+        #
+        # 这三张表都有 `trade_date`（INTEGER，YYYYMMDD），与 pool 同口径。
+        _today = clock.today()
+        counts = {t: one(f"SELECT count(*) FROM {t} WHERE trade_date = ?", (_today,))[0]
+                  for t in ("event_log", "signals", "push_log")}
 
         day = latest_pool_date()
         pools: dict[str, int] = {}

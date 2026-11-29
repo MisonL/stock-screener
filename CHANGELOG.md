@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.2.175] - 2026-11-29
+
 ###修复（登录状态机永远到不了 `confirmed`，登录页会一直转圈）
 
 - `/api/auth/start` 把 `auth_pending` 置成 `waiting` 之后，**没有任何地方再改它**，

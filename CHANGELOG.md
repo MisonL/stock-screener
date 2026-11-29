@@ -1,5 +1,78 @@
 ## [Unreleased]
 
+###修复（多代理全维度审查：14 个 DSH 子代理 + 10 个 Orca Codex worker）
+
+两条线独立取证、多处互相印证。下面每一条都自己复核过代码，不是照抄结论。
+
+**P1 `llm.fallbacks` 在生产永不生效**
+
+`core/config.py::_freeze()` 把 YAML 的 list 递归变成 **tuple**，而 `llm/client.py`
+用 `isinstance(raw, list)` 判定 → 生产拿到 tuple 直接返回，只剩主端点。整套故障
+转移、熔断、切换告警在线上是**空转**；单测用普通 list 假配置所以全绿。2026-11-27
+那次 403 全天静默本可靠备用端点兜住。连带的启动告警还会说"无 llm.fallbacks"，
+把已配置的运维引向错误结论。→ 收 `(list, tuple)`，并加一条走**真实 `load_config`**
+（经 `_freeze`）的回归用例。
+
+**P1 盘后补答的三处状态机缺陷**
+
+`close_sweep` 由 `now.hour >= 15` 触发（15:00），而 `eod` 的 cron 是 **15:05**：
+
+- 补答只能拿到快照广度、正文里一只票都没有，却把当天所有闹钟关成"已用收盘数据补答"；
+- `_close_done()` 是"检查即标记"，先写 `agent_close.<日>` 再 return False，于是任何
+  一步失败当天都不再重试；
+- `agent_note` 返回 `None`（通道 B 上限 / ntfy 失败）被忽略，照样关闹钟；
+- 正文最多点名 6 只，却关闭全部 pending；正文还硬编码"（额度用尽）"，而没跑成
+  也可能是重启或上游故障。
+
+→ 加日线就绪闸（未就绪返回 `wait` 下一轮重试）、`_close_done` 改纯读 + 成功后才
+`_mark_close_done()`、推送返回 None 时保留 pending、`review.build` 改返回**真正
+答到**的代码并只关这些闹钟、去掉硬编码原因。
+
+**P1 每日 cleanup 是唯一裸奔任务**
+
+`jobs/main.py` 里 eod/members/archive/backup/self_check 都有 P0/P1 告警，只有
+`cleanup` 无 try 无告警。它一炸，push_log/event_log/pool/agent_schedule/upstream_calls
+停止回收，僵尸 pending 回收与过期闹钟作废一起停摆，而健康检查只看 `/tmp/jobs_healthy`
+（不依赖 DB 与写锁），Docker 照样 healthy。→ 包 try + 在写锁内发 P1（告警本身写
+push_log，必须在锁里）+ 补中文标题。
+
+**P1 部署整体覆盖 `strategy.yaml` / `markets.yaml`**
+
+`PRESERVE_ON_TARGET` 原来只有 notify/ntfy/llm/agent 四项，而 RUNBOOK §10.1 明确
+要求运维在站点调 `strategy.yaml` 做 shadow 标定。部署是先 tar 全量解压再恢复保留项
+→ 每次升级把站点标定值悄悄换回仓库默认。→ 加入保留名单。
+
+**P1 开盘简报"LLM 解读"第二段从来没发出去**
+
+模板用 `pool_date`（恒为 T−1）拼 `seq_id=open-<T−1>`，而 agent 追加第二段时用
+`clock.today()` 拼 `open-<今天>` 去查第一段 → 永不匹配，`_first_segment` 返回 None，
+静默无日志。`push_log` 那行的 `trade_date` 本就是今天，自相矛盾。
+→ 模板加 `seq_date`，由 dispatcher 传 `clock.today()`，与 push_log 同口径。
+
+**P2 `LlmClient.aclose()` 必抛 AttributeError**
+
+引用不存在的 `self._client`（`__init__` 只建 `_http_client` 与 `_clients` 字典，
+`client` 是 property）。生产不注入 `http_client` 时 `_owns_http=True`，
+`aclose()`/`__aexit__` 必炸，还会盖掉真正的异常。→ 关闭 `_clients` 里每个
+AsyncOpenAI。
+
+**P1/P2 四处"没做成却报成功"的运维盲区**
+
+- `backfill` 的 `gap_unfilled` 不参与退出码 —— 补不上缺口仍退 0；
+- `verify_adj` 三个样本全部无重叠区间时 `worst=0 bad=0` 退 0，把"根本没验"报成
+  "复权正确"（复权表没建就是这个形状）；
+- `check_backup_freshness` 在 `backups` 目录不存在时直接 return None，与"检查通过"
+  一模一样；
+- 备份轮换删除失败只跳过、不打日志、不影响返回值 → 份数可持续超过 `BACKUP_KEEP`。
+
+→ 前两条修退出码（零比较退 2，与"有偏差"的 1 区分）；后两条改为 P1 告警与轮换后
+实点份数。
+
+###测试
+
+新增 7 条用例，其中 4 条做过变异验证（去掉闸门 / 忽略返回值 / 全关闹钟 / 只认 list
+改回去都会红）。全量 **1611 passed, 3 skipped**。
+
 ## [0.2.163] - 2026-11-28
 
 ###清理（文档对齐、源码静态清零、测试去重）

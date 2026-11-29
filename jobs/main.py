@@ -98,6 +98,9 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             return
         tick.tick()
         state["tick_last_at"] = now.isoformat()
+        # 心跳线程用 epoch 判"调度是否还在跑"：ISO 字符串还要解析时区，
+        # 而这里每秒钟都在写，用数字最省。
+        state["tick_last_epoch"] = time.time()
         # **loop 标记必须反映快照循环，不是 tick 自己**：tick 每秒都在空转，
         # 用它当标记会让「快照循环已经卡死」在心跳里显示成「一切正常」。
         epoch = getattr(loops, "last_tick_at", 0.0) if loops is not None else 0.0
@@ -1059,10 +1062,55 @@ def make_refresh_hooks(mcp, cfg, conn):
     return _actions, _suspensions
 
 
+#: 启动宽限：`startup_recovery` 实测最长 13 分钟（要拉除权数据），
+#: 而 healthcheck 的 `start_period` 只有 300 秒。这段时间里 tick 可能还没跑，
+#: 无条件 touch，避免把"正在恢复"误判成"挂了"。
+BOOT_GRACE_S = 900
+#: 超过这个秒数没有 tick，就认为调度已经停了。
+TICK_STALE_S = 120
+#: 进程启动时刻（模块级，import 时定一次）。
+_BOOT_AT = time.time()
+
+
 def _touch_loop(state) -> None:                     # pragma: no cover
+    """健康心跳：**只有在调度真的在跑时才更新**（2026-11-29，P1）。
+
+    原先无条件每 30 秒 `touch` 一次。那个文件是容器 healthcheck 的唯一判据：
+
+        test -n "$$(find /tmp/jobs_healthy -mmin -2 2>/dev/null)"
+
+    于是启动恢复卡死、调度器停了、数据库写不进去 —— 容器**一直是 healthy**。
+    健康检查检查的是"这个线程还活着"，而那个线程活着的唯一意义就是
+    告诉 Docker 它活着：**体检本身在骗人，比没有体检更糟**，
+    因为它会让人相信已经在监控了。
+
+    改为看 `tick_last_epoch`（调度器每秒 tick 时写入）：
+    超过 `TICK_STALE_S` 没动就不再更新心跳文件，healthcheck 会在 2 分钟后
+    判 unhealthy。
+
+    注意 Docker 的 `restart: unless-stopped` **不会**因为 unhealthy 重启容器，
+    所以这里只是让状态"可见"，不负责"自愈"。要自愈得另加看门狗 ——
+    但先让故障能被看见，是更靠前的一步。
+    """
     while True:
-        Path("/tmp/jobs_healthy").touch()
+        if heartbeat_is_fresh(state):
+            Path("/tmp/jobs_healthy").touch()
         time.sleep(30)
+
+
+def heartbeat_is_fresh(state, now: float | None = None) -> bool:
+    """本次是否该更新健康文件。抽成函数是为了能直接测判据
+    （`_touch_loop` 是死循环，测不了）。
+
+    · 启动宽限内：无条件真（`startup_recovery` 合法耗时，别误判成挂了）
+    · 之后：必须 `tick_last_epoch` 在 `TICK_STALE_S` 内 —— 调度停了就不碰，
+      healthcheck 自然在 2 分钟后判 unhealthy
+    """
+    t = time.time() if now is None else now
+    if t - _BOOT_AT < BOOT_GRACE_S:
+        return True
+    last = state.get("tick_last_epoch")
+    return isinstance(last, (int, float)) and (t - last) < TICK_STALE_S
 
 
 def _in_session(now: datetime) -> bool:

@@ -1866,3 +1866,30 @@ def test_verify_script_never_glues_a_variable_name_to_chinese():
         for m in re.finditer(r"\$([A-Za-z_][A-Za-z0-9_]*)([^\x00-\x7F])", line):
             bad.append(f"第 {i} 行：{m.group(0)!r} in {line.strip()[:60]}")
     assert not bad, "生成脚本里有变量名粘连中文，bash 会当成未定义变量：\n" + "\n".join(bad)
+
+
+def test_jobs_grace_period_covers_the_backup():
+    """jobs 的优雅停机必须长于备份耗时（2026-11-29，P1）。
+
+    备份要拷 1.3GB（实测 8 分钟，含 integrity_check），而配置是 180 秒。
+    备份流程是"写临时文件 -> 校验 -> 原子改名"，第 180 秒被 SIGKILL
+    就留下一个临时文件、**当天的正式备份直接没有**。
+
+    注释里一直写着"备份实测 8 分钟"，配置却没跟上 —— 注释和配置
+    自相矛盾，而这类矛盾只会在重启撞上备份时才变成事故。
+    """
+    import re
+    from pathlib import Path
+
+    yml = Path(__file__).resolve().parent.parent / "deploy" / "docker-compose.yml"
+    text = yml.read_text(encoding="utf-8")
+    # 取 jobs 服务块里的 stop_grace_period
+    m = re.search(r"^\s{2}jobs:\n(.*?)(?=^\s{2}\w+:\n|\Z)", text, re.S | re.M)
+    assert m, "找不到 jobs 服务块"
+    g = re.search(r"stop_grace_period:\s*(\d+)s", m.group(1))
+    assert g, "jobs 没有配置 stop_grace_period"
+    seconds = int(g.group(1))
+    # 备份实测 8 分钟 = 480s，留 2 分钟余量
+    assert seconds >= 480, (
+        f"jobs 的 stop_grace_period 只有 {seconds}s，短于备份实测耗时（约 480s）—— "
+        "重启撞上备份会把它 SIGKILL 掉，当天正式备份丢失")

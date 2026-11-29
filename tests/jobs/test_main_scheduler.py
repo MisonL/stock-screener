@@ -1852,3 +1852,38 @@ def test_eod_job_does_not_write_marker_when_skipped():
     # 反面：`else` 分支里不能也写 marker（否则等于白改）
     unguarded = any(_writes_marker(stmt) for g in guards for stmt in g.orelse)
     assert not unguarded, "`else` 分支里也写了 marker，修复无效"
+
+
+def test_heartbeat_stops_touching_when_scheduler_dies():
+    """调度停了之后心跳文件就不许再更新（2026-11-29，P1）。
+
+    原先 `_touch_loop` 无条件每 30 秒 touch 一次，而那个文件是容器
+    healthcheck 的**唯一判据**。于是启动恢复卡死、调度器停了、数据库
+    写不进去 —— 容器一直是 healthy。
+
+    健康检查检查的是"这个线程还活着"，而那个线程活着的唯一意义就是
+    告诉 Docker 它活着：**体检本身在骗人，比没有体检更糟**。
+    """
+    from jobs.main import BOOT_GRACE_S, TICK_STALE_S, heartbeat_is_fresh
+    import jobs.main as M
+    import time as _t
+
+    boot = M._BOOT_AT
+
+    # 启动宽限内：无条件真（startup_recovery 合法耗时，实测最长 13 分钟）
+    assert heartbeat_is_fresh({}, now=boot + BOOT_GRACE_S - 1) is True
+
+    # 宽限期过后 + tick 新鲜 -> 真
+    assert heartbeat_is_fresh({"tick_last_epoch": boot + BOOT_GRACE_S + 100},
+                              now=boot + BOOT_GRACE_S + 110) is True
+
+    # 宽限期过后 + tick 停了 -> 假（这才是不再 touch 的时刻）
+    stale = boot + BOOT_GRACE_S + 100
+    assert heartbeat_is_fresh({"tick_last_epoch": stale},
+                              now=stale + TICK_STALE_S + 1) is False
+
+    # 从来没有 tick 过 -> 假
+    assert heartbeat_is_fresh({}, now=boot + BOOT_GRACE_S + 10) is False
+    # 脏值也不许判成真
+    assert heartbeat_is_fresh({"tick_last_epoch": "abc"},
+                              now=boot + BOOT_GRACE_S + 10) is False

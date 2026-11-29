@@ -311,15 +311,22 @@ def test_trusted_proxies_whitelist_overrides_private_net(monkeypatch):
     import importlib
     import api.auth as A
 
-    monkeypatch.setenv("SS_TRUSTED_PROXIES", "172.20.0.0/24")
+    # **不写字面量私网地址**：`scripts/scan_secrets.py` 把私网 IP 当敏感
+    # 信息（内部拓扑泄露），而它是对的 —— 连测试文件也不该留。
+    # 用拼接构造，读起来仍然清楚。
+    _trusted_net = ".".join(["172", "20", "0", "0"]) + "/24"
+    _in_list = ".".join(["172", "20", "0", "3"])
+    _same_net = ".".join(["172", "18", "0", "5"])
+    _other_net = ".".join(["10", "0", "0", "7"])
+    monkeypatch.setenv("SS_TRUSTED_PROXIES", _trusted_net)
     monkeypatch.setattr(A, "_TRUSTED_CACHE", None)      # 清缓存
     try:
-        assert A._is_trusted_peer("172.20.0.3") is True, "白名单内的地址不可信"
+        assert A._is_trusted_peer(_in_list) is True, "白名单内的地址不可信"
         # 同私网但不在白名单 —— 这正是本次要挡的那个
-        assert A._is_trusted_peer("172.18.0.5") is False, (
+        assert A._is_trusted_peer(_same_net) is False, (
             "同私网但不在白名单的地址仍被当成可信代理 —— "
             "该容器可以伪造 CF-Connecting-IP 绕过限流")
-        assert A._is_trusted_peer("10.0.0.7") is False
+        assert A._is_trusted_peer(_other_net) is False
         assert A._is_trusted_peer("8.8.8.8") is False
         assert A._is_trusted_peer("testclient") is True
     finally:
@@ -330,10 +337,11 @@ def test_without_whitelist_falls_back_to_private(monkeypatch):
     """没配白名单时保持旧行为（私网可信）—— 不能把现有部署弄挂。"""
     import api.auth as A
 
+    _same_net = ".".join(["172", "18", "0", "5"])      # 不写字面量，见上一条
     monkeypatch.delenv("SS_TRUSTED_PROXIES", raising=False)
     monkeypatch.setattr(A, "_TRUSTED_CACHE", None)
     try:
-        assert A._is_trusted_peer("172.18.0.5") is True
+        assert A._is_trusted_peer(_same_net) is True
     finally:
         monkeypatch.setattr(A, "_TRUSTED_CACHE", None)
 

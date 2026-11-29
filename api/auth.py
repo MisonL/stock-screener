@@ -295,8 +295,8 @@ def _is_trusted_peer(host: str) -> bool:
     Compose 里 `api` / `jobs` / `agent` / `cloudflared` 默认共用同一个
     私网。于是**任何一个能访问 API 的容器**都能伪造 `CF-Connecting-IP`，
     把限流分桶切到任意地址 —— 一个被拿下的 agent 容器可以直接绕过
-    所有按 IP 的限流，甚至把攻击记到别人头上。实测用 `172.20.0.3`
-    对端、伪造头，`_client_key` 照样采信。
+    所有按 IP 的限流，甚至把攻击记到别人头上。回归审查用容器网段里的
+    对端地址、伪造头实测，`_client_key` 照样采信。
 
     现在两种模式：
     · 配了 `SS_TRUSTED_PROXIES` —— **只认列出的地址/网段**（推荐：

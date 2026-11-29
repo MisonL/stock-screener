@@ -181,6 +181,9 @@ def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
                      f" ｜ 上涨 {b['up']} / 下跌 {b['down']}")
 
     if not lines:
-        return "", codes
+        return "", []
     lines.append("（以上为收盘数据，替代今日未能发出的回访）")
-    return "\n".join(lines), codes
+    # **返回的是「真正答到了的代码」，不是「想答的代码」**（v0.2.163）：
+    # 调用方据此决定关掉哪些闹钟。原来返回请求列表，于是「只要正文非空就把当天
+    # 所有闹钟关掉」——一只票的收盘价都没有的闹钟也被记成"已补答"。
+    return "\n".join(lines), [c for c in codes if c in got]

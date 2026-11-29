@@ -299,7 +299,12 @@ class LlmClient:
         """
         eps = [_Endpoint(base_url=base_url, model=self.model, api_key=api_key)]
         raw = getattr(getattr(self.cfg, "llm", None), "fallbacks", None) or []
-        if not isinstance(raw, list):
+        # **`list` 和 `tuple` 都要收**（v0.2.164，多代理审查发现）：`core/config.py`
+        # 的 `_freeze()` 会把 YAML 的 list 递归变成 **tuple**，所以生产上这里拿到
+        # 的永远是 tuple。原来只判 `isinstance(raw, list)`，于是 `llm.fallbacks`
+        # **配了也永远不生效**——故障转移整套机制在生产是空转，而单测用的是普通
+        # list 假配置，全绿。2026-11-27 那次 403 全天静默本可靠备用端点兜住。
+        if not isinstance(raw, (list, tuple)):
             return eps
         for item in raw:
             try:
@@ -355,8 +360,14 @@ class LlmClient:
     async def aclose(self) -> None:
         """自己建的连接自己关；调用方传进来的 httpx 实例归调用方管。"""
         # 没建过 client 就没有连接要关（不能走 property，否则会白导入 openai）
-        if self._owns_http and self._client is not None:
-            await self._client.close()
+        # **`self._client` 不存在**（v0.2.164，多代理审查发现）：`__init__` 只建
+        # `_http_client` 与 `_clients`（按 base_url 的字典），`client` 是 property。
+        # 原来这里必然 AttributeError，而且会**盖掉真正的异常**（`__aexit__` 抛错）。
+        # 测试因为注入了 http_client、`_owns_http=False` 短路而没暴露。
+        if not self._owns_http:
+            return
+        for http in {id(c): c for c in self._clients.values() if c is not None}.values():
+            await http.close()
 
     async def __aenter__(self) -> "LlmClient":
         return self

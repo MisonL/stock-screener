@@ -411,9 +411,12 @@ class Dispatcher:
 
     def open_brief(self, rows: list[BriefRow], n: int, overflow=None, pool_date=None,
                    baseline_days=None, auction_detections=None) -> None:
+        # `seq_date` 与下面 push_log 的 `trade_date` 必须是**同一个值**，否则
+        # 第一段落的 seq 与 agent 追加第二段时查的 seq 对不上（v0.2.164）。
         msg = render_open_brief(rows, n, self.secret, self.cfg, overflow=overflow,
                                 pool_date=pool_date, baseline_days=baseline_days,
-                                auction_detections=auction_detections)
+                                auction_detections=auction_detections,
+                                seq_date=self.clock.today())
         self._push_log(row={"code": None, "kind": "open_brief", "level": "P2",
                             "seq_id": msg.seq_id, "event_id": None, "signal_id": None,
                             "segment": 1, "trade_date": self.clock.today()}, msg=msg)

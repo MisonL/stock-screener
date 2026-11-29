@@ -243,8 +243,25 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # 线程交错时对方的 `with conn` 会把 cleanup 的中间状态提前提交，
         # 多条 DELETE 就失去原子性。本文件里其它写库任务（eod / members / archive /
         # self_check）都已经在锁里了，只有这里漏了。
-        with _write_lock(loops):
-            cleanup(conn, clock, dispatcher=dispatcher)
+        # **必须包 try 并告警**（v0.2.164，多代理审查发现）：本文件里 eod / members /
+        # archive / backup / self_check 全都有 P0/P1 告警，**只有 cleanup 是裸奔的**。
+        # 它一炸，push_log / event_log / pool / agent_schedule / upstream_calls 全部
+        # 停止回收，10 分钟僵尸 pending 回收与过期闹钟作废也一起停摆；而健康检查只看
+        # `/tmp/jobs_healthy`（不依赖 DB 与写锁），Docker 照样显示 healthy。
+        try:
+            with _write_lock(loops):
+                cleanup(conn, clock, dispatcher=dispatcher)
+        except Exception as exc:                       # noqa: BLE001 —— 调度任务不能死
+            logging.getLogger("jobs").exception("每日清理失败")
+            # **告警本身也要在锁里**：`dispatcher.alert()` 会往 push_log 写行
+            # （BEGIN IMMEDIATE），和 tick/心跳共用同一个 conn。
+            # `test_every_db_writing_job_holds_the_shared_write_lock` 专门守这条。
+            if dispatcher is not None:
+                try:
+                    with _write_lock(loops):
+                        dispatcher.alert("cleanup_job", f"每日清理失败：{exc}", "P1")
+                except Exception:                      # noqa: BLE001 —— 告警失败不能再抛
+                    logging.getLogger("jobs").exception("清理失败的告警也没发出去")
 
     def disk_job():
         """每 10 分钟查一次宿主机磁盘水位。

@@ -66,6 +66,13 @@ PRESERVE_ON_TARGET = (
     # 需要按 `_config_drift()` 的提示手工同步——这是有意的：
     # 站点配置属于运维，不该被程序覆盖。
     "config/agent.yaml",
+    # **`strategy.yaml` 与 `markets.yaml` 也必须保留**（v0.2.164，多代理审查发现）：
+    # RUNBOOK §10.1 明确要求运维在站点上调 `strategy.yaml` 的 `salience_min` / 因子
+    # 权重做 shadow 标定，`core/config.py` 也声明阈值住在 YAML 里。但这两个文件
+    # 原来**不在保留名单**，而部署是先 `tar` 全量解压、再恢复保留项——于是每次升级
+    # 都会把站点标定值悄悄换回仓库默认，日志还只说"保留了 4 个配置"，不提这件事。
+    "config/strategy.yaml",
+    "config/markets.yaml",
 )
 
 

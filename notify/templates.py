@@ -265,7 +265,8 @@ _BODY_MAX_BYTES = 3900
 
 def render_open_brief(rows: list[BriefRow], n: int, secret: bytes, cfg, overflow=None,
                       pool_date=None, baseline_days=None,
-                      auction_detections: list | None = None) -> Message:
+                      auction_detections: list | None = None,
+                      seq_date=None) -> Message:
     """开盘简报：池子 Top N（按总分 序号. 代码 名称  总分）+ 竞价异常（§7.2）。"""
     shown = rows[:n]
     # 调用方可能只传 Top N 行、把余下的放进 `overflow`：标题与「完整 N 只」都要是整池数
@@ -324,7 +325,13 @@ def render_open_brief(rows: list[BriefRow], n: int, secret: bytes, cfg, overflow
         lines.append(f"（Top {n} 只列前 {shown_n} 条，完整见网页）")
     lines += tail
 
-    trade_date = pool_date or 0
+    # **`seq_id` 必须用「这条消息是哪天的」，不能用池子日期**（v0.2.164，多代理
+    # 审查发现）：开盘简报推的是**昨日选出的池子**，`pool_date` 恒等于 T−1；
+    # 而 agent 追加「LLM 解读」时用 `clock.today()` 拼 `open-<今天>` 去查第一段
+    # （`agent/loop.py` → `push.open_second_segment`）。两边口径不一致 →
+    # `_first_segment()` 永远返回 None → 第二段从上线起就**一条都没发出去**，
+    # 且静默无日志。`push_log` 那一行的 `trade_date` 本来就是今天，本就自相矛盾。
+    trade_date = seq_date or pool_date or 0
     return Message(
         title=f"📋 今日观察池 {total} 只", body="\n".join(lines), priority=4, tags=["memo"],
         click=_link(cfg, "/pool", secret), seq_id=f"open-{trade_date}",
@@ -389,6 +396,7 @@ _ALERT_TITLE = {
     "members": "成分股刷新失败",
     "archive": "agent_turn 归档失败",
     "self_check": "自检失败",
+    "cleanup_job": "每日清理失败",
     "westock_renew": "腾讯自选股授权过期",
     "pool": "股票池异常",
     # `jobs/snapshot.py` 通过 `on_alert` 回调传 kind，正则扫不到，手工补

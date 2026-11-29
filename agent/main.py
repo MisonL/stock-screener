@@ -646,49 +646,85 @@ class AgentMain:
         conn = self.deps.conn
         key = f"review.missed_alarms.{today}"
         if conn.execute("SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone():
-            return
+            return "done"
         rows = conn.execute(
-            "SELECT target, note FROM agent_schedule"
+            "SELECT id, target, note FROM agent_schedule"
             " WHERE substr(due_at, 1, 10) = ? AND status = 'pending'"
             " ORDER BY due_at", (now.date().isoformat(),)).fetchall()
         if not rows:
-            return
+            return "done"
+        # **必须等当日日线落库**（v0.2.163，Codex 审查发现）：`close_sweep` 在
+        # 15:00 就被 `now.hour >= 15` 触发，而 `run_eod` 的定时是 **15:05**。
+        # 不等的话补答只能拿到快照广度、正文里一只票都没有，却会把当天所有闹钟
+        # 关成"已用收盘数据补答"——用户拿到的是一句涨停家数，股票一个没答。
+        if conn.execute("SELECT 1 FROM daily_bars WHERE date = ? LIMIT 1",
+                        (today,)).fetchone() is None:
+            return "wait"
         from agent import review
 
-        body, _codes = review.build(conn, [r[1] for r in rows], today,
-                                    targets=[r[0] for r in rows if r[0]])
+        body, covered = review.build(conn, [r[2] for r in rows], today,
+                                     targets=[r[1] for r in rows if r[1]])
         if not body:
-            return                     # 没有收盘数据就不推，绝不发空消息
+            # 日线在、正文却空：数据形态异常，重试也不会变好，别空转。
+            return "done"
         pusher = getattr(self.deps, "pusher", None)
         if pusher is None:
-            return
+            return "wait"
         from agent.decision import TurnDecision
 
+        # 措辞不能替用户下结论（v0.2.163）：没跑成可能是额度用尽，也可能是重启、
+        # 上游故障。写死"额度用尽"是在编造原因。
         decision = TurnDecision(
             kind="speak", speak=True, level="P2",
-            body=f"今日有 {len(rows)} 条回访没跑成（额度用尽）。{body}")
-        pusher.agent_note(decision, None, None, None,
-                          exempt_from_total_cap=True, critical=True)
-        # **补答后立刻关掉这些闹钟**（v0.2.160）：不关的话它们会一直挂到下一个
-        # 交易日，被 `sweep_stale_alarms()` 按日期静默作废——用户明明已经收到
-        # 这 19 条的答案，库里却记成"过期取消"，对不上账。
-        # `cancelled_reason` 写明是"已补答"，日志页能直接看到。
+            body=f"今日有 {len(rows)} 条回访没跑成。{body}")
+        # **推送没成功就不能关闹钟**（v0.2.163，Codex 审查发现）：`agent_note`
+        # 在通道 B 日上限、ntfy 失败等情况下返回 `None`。原来忽略返回值就把
+        # 当天所有 pending 关掉——用户什么都没收到，库里却记成"已补答"。
+        seq = pusher.agent_note(decision, None, None, None,
+                                exempt_from_total_cap=True, critical=True)
+        if not seq:
+            return "wait"                # 保留 pending，下一轮重试
+        # **只关「确实被这条补答答到」的闹钟**（v0.2.163）：正文最多点名 6 只，
+        # 把 19 条全关会替没答到的那 13 条撒谎。无代码的闹钟（问广度/家数）
+        # 只在正文确实带了广度时才算答到。
+        covered_set = set(covered)
+        has_breadth = "涨停" in body
+        to_close = []
+        for rid, target, note in rows:
+            codes_here = set(review.codes_in([note or ""]))
+            if target:
+                codes_here.add(target)
+            if codes_here:
+                if codes_here & covered_set:
+                    to_close.append(rid)
+            elif has_breadth:
+                to_close.append(rid)
         with conn:
-            conn.execute(
-                "UPDATE agent_schedule SET status = 'cancelled', cancelled_reason = ?"
-                " WHERE substr(due_at, 1, 10) = ? AND status = 'pending'",
-                ("已用收盘数据补答", now.date().isoformat()))
+            if to_close:
+                marks = ",".join("?" for _ in to_close)
+                conn.execute(
+                    f"UPDATE agent_schedule SET status = 'cancelled',"
+                    f" cancelled_reason = ? WHERE id IN ({marks})"
+                    f" AND status = 'pending'",
+                    ("已用收盘数据补答", *to_close))
             conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
                          (key,))
+        return "done"
 
-    def close_sweep(self):
+    def close_sweep(self) -> bool:
+        """收盘清扫。**返回 True 才允许记「当天收尾已完成」**（v0.2.163）。
+
+        补答要等当日日线落库，而 `eod` 在 15:05 才写——15:00 这一刻必然"还没好"。
+        若此时就把 `agent_close.<日>` 记上，这一天再也不会重试，19 条回访就废了。
+        """
         conn = self.deps.conn
         now = self.clock.now()
         today = self.clock.today()
         # **先把当天没跑成的闹钟补答掉**（v0.2.157）：它们问的多是"收盘价守没守 X"，
         # 而收盘数据此刻已经落地。不做的话，次日按日期作废，永远没人回答。
+        ready = "done"
         try:
-            self._answer_missed_alarms(now, today)
+            ready = self._answer_missed_alarms(now, today)
         except Exception:                              # noqa: BLE001
             logging.getLogger("agent").warning("盘后回访补答失败（不影响清扫）", exc_info=True)
         rows = conn.execute(
@@ -703,6 +739,7 @@ class AgentMain:
                     (now.isoformat(), "close", f"收盘清扫 事件={eid}", 0, "gave_up",
                      "收盘未接手", 0, "cn_main"))
         conn.commit()
+        return ready == "done"
 
     def _open_turn_done(self, today_iso):
         return self.deps.conn.execute(
@@ -753,17 +790,22 @@ class AgentMain:
                          escalated=int(r[9] or 0), turn_id=r[10], agent_status=r[11],
                          escalated_at=r[12], dedupe_key=r[13] or "") for r in rows]
 
-    def _close_done(self):
-        row = self.deps.conn.execute(
+    def _close_done(self) -> bool:
+        """今天收尾做完了没。**只读**，不再顺手把标记写上（v0.2.163）。
+
+        原来是「检查即标记」：第一次问就写入 `agent_close.<日>` 再返回 False。
+        于是 `close_sweep()` 里任何一步没成功（15:00 日线还没落库、推送失败、
+        抛异常），当天都不会重试——标记已经在了。
+        """
+        return self.deps.conn.execute(
             "SELECT 1 FROM job_state WHERE name = ?",
-            (f"agent_close.{self.clock.today()}",)).fetchone()
-        if row is None:
-            self.deps.conn.execute(
-                "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
-                (f"agent_close.{self.clock.today()}",))
-            self.deps.conn.commit()
-            return False
-        return True
+            (f"agent_close.{self.clock.today()}",)).fetchone() is not None
+
+    def _mark_close_done(self) -> None:
+        self.deps.conn.execute(
+            "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
+            (f"agent_close.{self.clock.today()}",))
+        self.deps.conn.commit()
 
     async def _once(self):
         now = self.clock.now()
@@ -981,7 +1023,8 @@ class AgentMain:
                 awake = should_wake(conn_tmp, now)
             if not awake:
                 if now.hour >= 15 and not self._close_done():
-                    self.close_sweep()
+                    if self.close_sweep():
+                        self._mark_close_done()
                 time.sleep(SLEEP_OUT_OF_SESSION_S)
                 continue
             try:

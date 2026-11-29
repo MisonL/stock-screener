@@ -221,3 +221,101 @@ def test_other_days_alarms_are_not_touched(conn):
         "SELECT substr(due_at,1,10), status FROM agent_schedule"
         " WHERE status = 'pending'").fetchall()]
     assert left == [("2026-11-30", "pending")], f"误伤了别的交易日：{left}"
+
+
+# ---- v0.2.163：Codex 审查发现的三个状态机缺陷 ----------------------------
+#
+# 三个问题来自同一次只读审查，都发生在"补答没真正完成，但闹钟已经被关掉"这条路上。
+
+
+def _add_alarm(conn, due, note, target=None, status="pending"):
+    conn.execute(
+        "INSERT INTO agent_schedule(due_at, market, status, note, target, created_at)"
+        " VALUES (?, ?, ?, ?, ?, 'x')", (due, "cn_main", status, note, target))
+    conn.commit()
+
+
+def test_waits_until_todays_bars_land(conn):
+    """**15:00 就触发、日线 15:05 才落库**：没等到就答，正文里一只票都没有。
+
+    `close_sweep` 的条件是 `now.hour >= 15`，而 `eod` 的 cron 是 15:05。
+    原来这一刻就会拿快照广度出一段正文，然后把当天所有闹钟关成"已补答"。
+    """
+    with conn:
+        conn.execute("DELETE FROM daily_bars WHERE date = 20261127")
+    _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")
+    pushed = []
+    status = _boss(conn, pushed)._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 0, tzinfo=SH), 20261127)
+
+    assert status == "wait", f"日线还没落库就往下走了：{status}"
+    assert pushed == [], f"数据没到就推了消息：{pushed}"
+    left = conn.execute("SELECT count(*) FROM agent_schedule WHERE status = 'pending'").fetchone()[0]
+    assert left == 1, "数据没到就把闹钟关了"
+
+
+def test_waits_when_data_lands_again(conn):
+    """日线一落库，同一套逻辑立刻能出完整正文——证明 `wait` 是真的在等，不是坏掉。"""
+    _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")
+    pushed = []
+    status = _boss(conn, pushed)._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 6, tzinfo=SH), 20261127)
+
+    assert status == "done"
+    assert len(pushed) == 1
+    assert "飞利信 收 4.01" in pushed[0][0], "日线在却只报了广度"
+
+
+def test_push_failure_keeps_alarms_pending(conn):
+    """**推送没成功就不能关闹钟**：`agent_note` 在通道 B 上限 / ntfy 失败时返回 None。
+
+    原来是"调用完就当发出去了"，用户什么也没收到，库里却记成"已补答"。
+    """
+    _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")
+
+    class _Silent:
+        def agent_note(self, *a, **k):
+            return None                    # 上限/失败都是 None
+
+    m = _boss(conn, [])
+    m.deps = SimpleNamespace(conn=conn, pusher=_Silent())
+    status = m._answer_missed_alarms(datetime(2026, 11, 27, 15, 30, tzinfo=SH), 20261127)
+
+    assert status == "wait", "推送失败却当成做完了"
+    left = conn.execute("SELECT count(*) FROM agent_schedule WHERE status='pending'").fetchone()[0]
+    assert left == 1, "没发出去就把闹钟关了"
+
+
+def test_only_covered_alarms_are_closed(conn):
+    """**只关真被答到的**：正文最多点名 6 只，把没答到的也关掉就是替它撒谎。"""
+    _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")     # 有日线
+    _add_alarm(conn, "2026-11-27T14:40:00", "史丹利 7.81 守住没", target="sz002588")  # 无日线
+    _add_alarm(conn, "2026-11-27T14:45:00", "涨停家数守住 300 没")           # 纯广度
+
+    pushed = []
+    _boss(conn, pushed)._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 30, tzinfo=SH), 20261127)
+
+    closed = {r[0] for r in conn.execute(
+        "SELECT note FROM agent_schedule WHERE status = 'cancelled'")}
+    pending = {r[0] for r in conn.execute(
+        "SELECT note FROM agent_schedule WHERE status = 'pending'")}
+    assert closed == {"看飞利信能否收回 3.9954", "涨停家数守住 300 没"}, closed
+    assert pending == {"史丹利 7.81 守住没", }, f"没答到的被关了：{closed}"
+
+
+def test_close_sweep_reports_not_ready(conn):
+    """`close_sweep()` 的返回值决定要不要记「今天收尾完成」。"""
+    with conn:
+        conn.execute("DELETE FROM daily_bars WHERE date = 20261127")
+    _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")
+    boss = _boss(conn, [])
+    boss.deps = SimpleNamespace(conn=conn, pusher=boss.deps.pusher)
+
+    assert boss.close_sweep() is False, "数据没到就宣称收尾完成了"
+
+    # 日线落库后，同一时刻再跑就能完成
+    with conn:
+        conn.execute("INSERT INTO daily_bars(code, date, open, high, low, close, volume, amount, source)"
+                     " VALUES ('sz300287', 20261127, 3.69, 4.05, 3.69, 4.01, 1, 1, 't')")
+    assert boss.close_sweep() is True, "数据到了仍说没完成"

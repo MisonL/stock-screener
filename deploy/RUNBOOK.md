@@ -418,6 +418,28 @@ llm:
 配好后：启动日志不再告警、`LlmClient.endpoints` 变 2、主渠道失败自动切换并写
 `job_state: llm_failover.last` + 推一条 P1「LLM 已切换备用端点」。
 
+> **v0.2.164 之前，这一段是彻头彻尾的谎话**：`core/config.py::_freeze()` 把 YAML 的
+> `list` 递归变成 **tuple**，而客户端判定写的是 `isinstance(raw, list)` —— 生产拿到
+> tuple 直接 `return`，`fallbacks` **配了也永远不生效**，启动日志还会告诉你「无
+> `llm.fallbacks`」，把已经配好的运维引向错误结论。单测用普通 list 假配置，全绿。
+> 现在收 `(list, tuple)`，并有一条走**真实 `load_config`**（经 `_freeze`）的回归用例。
+
+### 7.6.1 启动日志里这几行要会读
+
+这三个告警都只在**启动**打一次，出现即代表对应能力不可用，不是噪音：
+
+| 日志片段 | 含义 | 怎么办 |
+|---|---|---|
+| `LLM 只有 1 个端点` | 没配 `llm.fallbacks`，供应商故障即全静默 | 按 §7.6 加备用端点 |
+| `LLM 配置：llm.base_url 仍是占位值` | 跑的是 `api.example.com` 这种保留域名 | 改 `config/llm.yaml` 或设 `LLM_BASE_URL` |
+| `LLM 配置：llm.api_key_env 指向 …` | 变量名对，但环境里没有值 | 查 `deploy/web.env` 与 compose 的 `environment` |
+| `交易日历：…` | 内置节假日表覆盖到 **2027-10-07**，临近或已超出 | 按新年度国办发明电补 `core/clock.py::builtin_holidays` |
+
+> **交易日历过期不报错、只静默跑错**：`is_trading_day()` 的判据是「周一至周五
+> 且不在 `builtin_holidays` 里」。表过期后，元旦/春节这些**落在工作日的假**会被
+> 当成正常交易日——开盘扫描、EOD、agent 回合照跑，推出来的是空转，日志里
+> 一个字都不提。所以加了这条启动提醒，2027-07-01 起开始喊。
+
 ## 8. 上线（首次与日常）
 
 ```bash

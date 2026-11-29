@@ -2,7 +2,7 @@ import { colorVar } from "../lib/colors";
 import { usePoll } from "../lib/api";
 import type { Market } from "../lib/market";
 import { Link } from "../components/Link";
-import { ErrorNote, Loading } from "../components/Status";
+import { ErrorNote, Loading, StaleNote } from "../components/Status";
 
 type Status = {
   services: Record<
@@ -148,7 +148,7 @@ export function agentActivityOf(status: Status | null): {
 export function Home({ market }: { market: Market }) {
   const { data: status, error: statusError, state: statusState } =
     usePoll<Status>("/api/status", 10_000);
-  const { data: pool, error: poolError, state: poolState } =
+  const { data: pool, error: poolError, state: poolState, stale: poolStale } =
     usePoll<{ rows: PoolRow[] }>(`/api/pool?market=${market}`, 3_000);
   // 顶层没有再从日志 summary 兜底（Task 13：不臆造字段名，读不到按 false）
   const { data: log } = usePoll<AgentLogBody>("/api/agent-log", 60_000);
@@ -194,6 +194,7 @@ export function Home({ market }: { market: Market }) {
       <h2>池子 Top 10</h2>
       {poolState === "loading" && <Loading label="正在拉取观察池…" />}
       {poolState === "error" && poolError && <ErrorNote error={poolError} what="观察池" />}
+      {poolStale && poolError && <StaleNote error={poolError} what="观察池" />}
       <ul className="list">
         {top.map((r) => {
           // 红涨绿跌必须按**涨幅**上色：价格恒大于 0，`close - 1` 会让所有票都显示红色。

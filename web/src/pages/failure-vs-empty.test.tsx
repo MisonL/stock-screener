@@ -896,3 +896,51 @@ describe("自选：重复加入不该改动既有数据，404 不该留永久空
     await waitFor(() => expect(document.body.textContent).toContain("还没有自选股"));
   });
 });
+
+describe("已有数据后的刷新失败必须说出来（不能只显示旧数据）", () => {
+  // 2026-11-29 审查发现：`usePoll` 在 data 非 null 时把 state 恒定为 `ok`，
+  // 而所有页面都写 `state === "error" && <ErrorNote/>` —— 于是**首次成功
+  // 之后，任何刷新失败都彻底静默**：表格显示着几十分钟前的行情，
+  // 没有任何标记，读者以为还在更新。
+  //
+  // 对盯盘工具来说，「旧数据没有任何提示」比「报错」危险得多。
+
+  test("行情页：首次成功、之后失败 -> 显示刷新失败提示，行还在", async () => {
+    let n = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      n += 1;
+      if (n === 1) {
+        return new Response(JSON.stringify({
+          as_of: "t", rows: [{ code: "sh600519", name: "贵州茅台", price: 10, prev_close: 10 }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("boom", { status: 500 });
+    });
+    vi.useFakeTimers();
+    try {
+      render(<Quotes />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(document.body.textContent).toContain("sh600519");
+      // 推过一轮 30s 轮询，这次会 500
+      await act(async () => { await vi.advanceTimersByTimeAsync(31_000); });
+      const txt = document.body.textContent ?? "";
+      expect(txt).toContain("刷新失败");
+      expect(txt).toContain("sh600519");     // 旧数据还在，没被擦掉
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("自选页：行情接口挂掉要提示，不能只剩一列破折号", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/quotes") return new Response("boom", { status: 500 });
+      return new Response(JSON.stringify({
+        rows: [{ code: "sh600519", note: null, pct_threshold: null, added_at: "" }],
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    render(<Watch />);
+    await waitFor(() => expect(document.body.textContent).toContain("sh600519"));
+    expect(document.body.textContent).toContain("行情");
+  });
+});

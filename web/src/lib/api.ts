@@ -72,7 +72,14 @@ export function usePoll<T>(
   // 不必等下一次轮询（否则「已删除」与列表要错开一整个轮询周期）。
   // 用可选参数而非新 hook，现有调用点一字不改。
   reloadKey?: number,
-): { data: T | null; error: string | null; state: PollState; okSeq: number } {
+): {
+  data: T | null;
+  error: string | null;
+  state: PollState;
+  /** 有数据、但最近一次刷新失败 —— 页面该提示"显示的是旧数据"。 */
+  stale: boolean;
+  okSeq: number;
+} {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const prevPath = useRef(path);
@@ -147,8 +154,17 @@ export function usePoll<T>(
     };
   }, [path, intervalMs, reloadKey]);
 
-  // 已有一份数据后又失败：仍算 `ok`（旧数据继续显示），error 另行提示，
-  // 不让一次抖动把整页内容擦成空白。
+  // 已有一份数据后又失败：仍算 `ok`（旧数据继续显示），不让一次抖动把
+  // 整页内容擦成空白。
+  //
+  // **但"不算错误状态"不等于"不该说"**（2026-11-29）。原先只返回
+  // `state`，页面一律写 `state === "error" && <ErrorNote/>` —— 于是
+  // **一旦首次成功，之后所有刷新失败都彻底静默**：表格显示着几十分钟前
+  // 的行情，没有任何标记，读者以为还在更新。
+  //
+  // `stale` 就是这件事的专用信号：有数据、且最近一次刷新失败了。
+  // 页面用它显示一条"显示的是旧数据"的提示，而不是把整页擦成错误页。
   const state: PollState = data !== null ? "ok" : error !== null ? "error" : "loading";
-  return { data, error, state, okSeq };
+  const stale = data !== null && error !== null;
+  return { data, error, state, stale, okSeq };
 }

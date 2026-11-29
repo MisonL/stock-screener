@@ -1,7 +1,7 @@
 import { usePoll } from "../lib/api";
 import { colorVar } from "../lib/colors";
 import { Link } from "../components/Link";
-import { ErrorNote, Loading } from "../components/Status";
+import { ErrorNote, Loading, StaleNote } from "../components/Status";
 
 type Signal = { id: number; ts: string; code: string; kind: string; level: string; read_at: string | null };
 
@@ -54,7 +54,7 @@ function Column({ title, items, loaded }: { title: string; items: Signal[]; load
 }
 
 export function Signals({ market }: { market: string }) {
-  const { data, error, state } = usePoll<{ rows: Signal[] }>(
+  const { data, error, state, stale } = usePoll<{ rows: Signal[] }>(
     `/api/signals?market=${market}`, 10_000);
   const rows = data?.rows ?? [];
   const breakout = rows.filter((r) => r.kind === "breakout");
@@ -71,6 +71,7 @@ export function Signals({ market }: { market: string }) {
       <h2>信号</h2>
       {state === "loading" && <Loading label="正在拉取信号…" />}
       {state === "error" && error && <ErrorNote error={error} what="信号" />}
+      {stale && error && <StaleNote error={error} what="信号" />}
       <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
         <Column title="突破" items={breakout} loaded={state === "ok"} />
         <Column title="跌破" items={breakdown} loaded={state === "ok"} />

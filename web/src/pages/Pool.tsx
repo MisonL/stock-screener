@@ -1,7 +1,7 @@
 import { Fragment, useState } from "react";
 import { usePoll } from "../lib/api";
 import { Link } from "../components/Link";
-import { ErrorNote, Loading } from "../components/Status";
+import { ErrorNote, Loading, StaleNote } from "../components/Status";
 
 type Row = {
   code: string; rank: number; score: number; box_days: number; close: number;
@@ -9,7 +9,7 @@ type Row = {
 };
 
 export function Pool({ market }: { market: string }) {
-  const { data, error, state } = usePoll<{ trade_date: number | null; rows: Row[] }>(
+  const { data, error, state, stale } = usePoll<{ trade_date: number | null; rows: Row[] }>(
     `/api/pool?market=${market}`, 3_000);
   const [open, setOpen] = useState<string | null>(null);
 
@@ -41,6 +41,7 @@ export function Pool({ market }: { market: string }) {
 
       {state === "loading" && <Loading label="正在拉取观察池…" />}
       {state === "error" && error && <ErrorNote error={error} what="观察池" />}
+      {stale && error && <StaleNote error={error} what="观察池" />}
       {/* 「今天没有」是结论，只能在一份**成功拿到**的数据上说得出口 */}
       {state === "ok" && rows.length === 0 && (
         <p className="muted empty">今天还没有池子（选股任务可能还没跑）</p>

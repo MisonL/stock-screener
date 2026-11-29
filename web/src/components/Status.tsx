@@ -66,3 +66,25 @@ export function NotFound({ path }: { path: string }) {
     </div>
   );
 }
+
+/**
+ * 「显示的是旧数据」提示（2026-11-29）。
+ *
+ * 与 `ErrorNote` 是两种情况，不能混用：
+ *   · `ErrorNote`   —— 压根没取到，页面是空的
+ *   · `StaleNote`   —— 有数据，但**最近一次刷新失败了**，表格里是旧的
+ *
+ * 原先只有前者。`usePoll` 在 data 非 null 时把 state 恒定为 `ok`，
+ * 而所有页面都写 `state === "error" && <ErrorNote/>` —— 于是**首次成功
+ * 之后，任何刷新失败都彻底静默**：表格显示着几十分钟前的行情，
+ * 没有任何标记，读者以为还在更新。对盯盘工具来说，
+ * 「旧数据没有任何提示」比「报错」危险得多。
+ */
+export function StaleNote({ error, what }: { error: string; what?: string }) {
+  return (
+    <p className="staleline" role="status" aria-live="polite">
+      {what ? `${what}刷新失败` : "刷新失败"}，下面是上次成功取到的数据
+      <span className="muted">（{error}）</span>
+    </p>
+  );
+}

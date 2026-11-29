@@ -2,13 +2,13 @@ import { useRef, useState } from "react";
 import { colorVar } from "../lib/colors";
 import { usePoll, getJson } from "../lib/api";
 import { Link } from "../components/Link";
-import { ErrorNote, Loading } from "../components/Status";
+import { ErrorNote, Loading, StaleNote } from "../components/Status";
 
 type SectorRow = { code: string; name: string; chg: number | null; members: number | null };
 type Member = { code: string; name: string | null };
 
 export function Sector() {
-  const { data, error, state } = usePoll<{ rows: SectorRow[] }>("/api/sector", 15_000);   // D23
+  const { data, error, state, stale } = usePoll<{ rows: SectorRow[] }>("/api/sector", 15_000);   // D23
   const [picked, setPicked] = useState<string | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [memberLoading, setMemberLoading] = useState(false);
@@ -59,6 +59,7 @@ export function Sector() {
 
       {state === "loading" && <Loading label="正在拉取板块…" />}
       {state === "error" && error && <ErrorNote error={error} what="板块" />}
+      {stale && error && <StaleNote error={error} what="板块" />}
       {state === "ok" && rows.length === 0 && <p className="muted empty">今天还没有板块数据</p>}
 
       <ul className="list">

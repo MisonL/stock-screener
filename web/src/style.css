@@ -165,6 +165,13 @@ tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: var(--hover); }
 .muted { color: var(--flat); }
 .bad { color: var(--bad-ink); font-weight: 600; }
+/* 「显示的是旧数据」：要能看见，但不能像错误页那样占满一屏 ——
+   数据还在，只是不新鲜了。 */
+.staleline {
+  margin: 8px 0; padding: 6px 10px; border-radius: 8px;
+  background: var(--bad-bg); color: var(--bad-ink);
+  border-left: 3px solid var(--up); font-size: 13px;
+}
 /* 未通过校验的回答要**看得出被降级**（2026-11-29）：文案写着「已灰显」，
    而 CSS 里从来没有这个类 —— 界面在向用户断言"已标注"，实际没有任何
    视觉标注。对一个以数字可信度为核心的盯盘工具，这是假的降级信号。 */

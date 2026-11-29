@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { deleteJson, getJson, postJson, usePoll } from "../lib/api";
 import { colorVar } from "../lib/colors";
 import { Link } from "../components/Link";
-import { ErrorNote, Loading } from "../components/Status";
+import { ErrorNote, Loading, StaleNote } from "../components/Status";
 
 type Watch = { code: string; added_at: string; note: string | null; pct_threshold: number | null };
 type Quote = { code: string; price: number; prev_close: number };
@@ -10,7 +10,8 @@ type Quote = { code: string; price: number; prev_close: number };
 export function Watch() {
   const [bump, setBump] = useState(0);
   const { data, error, state, okSeq } = usePoll<{ rows: Watch[] }>("/api/watch", 3_000, bump);
-  const { data: quotes } = usePoll<{ rows: Quote[] }>("/api/quotes", 30_000);
+  const { data: quotes, error: quotesError, stale: quotesStale } =
+    usePoll<{ rows: Quote[] }>("/api/quotes", 30_000);
   const [code, setCode] = useState("");
   const [note, setNote] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
@@ -162,6 +163,11 @@ export function Watch() {
 
       {state === "loading" && <Loading label="正在拉取自选…" />}
       {state === "error" && error && <ErrorNote error={error} what="自选股" />}
+      {/* 行情接口失败原先**完全丢弃**（2026-11-29）：每条自选只显示「—」，
+          读者分不清"这只票没有报价"和"行情接口挂了"。
+          同页对 /api/watch 的失败是显式提示的，只有这一路静默。 */}
+      {!quotes && quotesError && <ErrorNote error={quotesError} what="行情" />}
+      {quotesStale && quotesError && <StaleNote error={quotesError} what="行情" />}
       {error && state === "ok" && (
         <p className="muted" role="status">
           列表刷新失败（{error}）—— 上面可能还留着刚删除的条目。

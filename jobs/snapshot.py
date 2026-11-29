@@ -251,15 +251,20 @@ class SnapshotLoops:
         全都看到"刚抓的、空的市场"，而不是"抓取失败"。三个 scope 的合法数据源
         （池子、板块、全市场）一旦建好就不会真的变空——空了只能是上游出问题。
         """
-        if not rows and self._cached_rows(scope) > 0:
-            return False
         body = json.dumps({"as_of": now.isoformat(), "source": source, "rows": rows},
                           ensure_ascii=False)
-        with self.lock, self.conn:
-            self.conn.execute(
-                "INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload) VALUES (?,?,?)",
-                (scope, now.isoformat(), body),
-            )
+        # **读写都要在同一把锁里**：`_cached_rows` 走的是**跨线程共享的同一个连接**，
+        # 在锁外读会与别的线程的写事务交错——本仓库把"共享连接的所有访问都要串行"
+        # 写成硬性约束（见 `core/db.py` 与 `record_call` 的注释）。
+        # `self.lock` 是 RLock，嵌套不会自锁。
+        with self.lock:
+            if not rows and self._cached_rows(scope) > 0:
+                return False
+            with self.conn:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload) VALUES (?,?,?)",
+                    (scope, now.isoformat(), body),
+                )
         return True
 
     def _cached_rows(self, scope: str) -> int:

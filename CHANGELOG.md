@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+###修复（板块链路两处断点，生产数据实证）
+
+两条都先用生产库真实数据确认，再改代码。
+
+**P1 `event_log.payload` 里从来没有 `industry` → 同板块合并从未触发**
+
+生产实测（2026-11-29，event_log 随机 200 行）payload 的键只有
+`baseline_days / chg / extended / panic / reason / scope / sealed / watch`。而
+`EventRow.industry` 只读 `payload["industry"] or payload["sector"]`，于是恒为 None：
+`_merge()` 全走 singles，同板块合并不触发（板块异动洪峰时 12 只同行业票各跑 12 个
+回合，这也是一天烧光预算的真实路径之一），`_sector_block` 的【同板块事件】永不出现。
+→ 新增 `attach_industry()`，读事件时按 code 从 `stock_meta` 补；顺带修
+`_pending_retry()` 写死 `payload={}` 丢材料的问题。
+
+**P1 `SectorRow.members` 从未解析 → `sector_move` 规则 100% 不触发**
+
+`_sector_rows()` 跳过了上游布局里的第 3 列（成分股数）。生产实测
+`snapshot_cache.sector` 221 行 `members` 全是 None；`_members()` 回落到
+`len(row.codes)`（SectorRow 没这个属性）→ 恒 0 → `0 < min_members(10)` 恒成立 →
+板块异动永久静默，`/api/sector` 一直显示"0 只"。→ 解析 `parts[2]`。
+
+新增 3 条用例（2 条变异验证：不补行业 / 不解析成分股数都会红），其中一条是端到端
+（成分股数够了、涨幅过阈值，`eval_sector` 真的产出 detection）。
+全量 **1614 passed, 3 skipped**。
+
 ## [0.2.164] - 2026-11-29
 
 ###修复（多代理全维度审查：14 个 DSH 子代理 + 10 个 Orca Codex worker）

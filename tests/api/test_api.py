@@ -1197,3 +1197,28 @@ def test_alert_reports_undelivered_as_not_sent(api, tmp_db, CFG):
     sent = watchdog._alert(tmp_db, FixedClock(now), _FailDispatcher(),
                            "llm_down", "x", now)
     assert sent is False, f"未送达被报告成已发出：{sent!r}"
+
+
+def test_corrupt_heartbeat_detail_is_logged_not_silent(api, tmp_db, caplog):
+    """`service_heartbeat.detail` 坏掉时必须留痕（2026-11-29）。
+
+    原先 `except ValueError: pass`，于是 `calls_by_scope` 全 0 ——
+    界面上看是"今天没调用任何接口"，而那是一个具体结论。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        "INSERT INTO service_heartbeat(service, last_beat_at, detail)"
+        " VALUES ('jobs', '2026-10-30T10:00:00+08:00', '{ 坏掉的 json')")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/status")
+
+    import logging
+    with caplog.at_level(logging.WARNING, logger="api"):
+        r = asyncio.run(run())
+    assert r.status_code == 200, "坏 detail 不该让整个 status 挂掉"
+    assert any("detail" in rec.message for rec in caplog.records), (
+        "detail 解析失败被静默吞掉了，界面上只会显示「今天没调用」")

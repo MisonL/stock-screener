@@ -698,8 +698,15 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
                 raw = (json.loads(detail_row[0]) or {}).get("calls_by_scope") or {}
                 # 只认七个已知 scope：库里的额外键不该通过接口透出（契约漂移）
                 upstream.update({k: int(v) for k, v in raw.items() if k in upstream})
-            except ValueError:
-                pass
+            except (TypeError, ValueError):
+                # **不许静默**（2026-11-29）：`detail` 是 jobs 写进去的 JSON，
+                # 坏掉时（手工改库、半截写、旧 schema）原先 `pass` 掉，
+                # 于是 `calls_by_scope` 全 0 —— 界面上看是"今天没调用任何接口"，
+                # 而那是一个具体结论。至少要在日志里留一条。
+                # 契约不变（仍是全 0），改契约要动前端，不在这轮范围。
+                logging.getLogger("api").warning(
+                    "service_heartbeat(jobs).detail 解析失败，calls_by_scope 回退全 0",
+                    exc_info=True)
 
         agent_row = one("SELECT detail FROM service_heartbeat WHERE service = 'agent'")
         budget_exhausted = False

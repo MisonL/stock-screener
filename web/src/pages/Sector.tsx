@@ -74,6 +74,16 @@ export function Sector() {
           return (
             <li key={s.code}
                 onClick={() => open(s.code)}
+                // 键盘可达（2026-11-29）：原先只有 onClick，不用鼠标的人
+                // 打不开成分股 —— 而那是这个页面唯一的内容。
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter" && e.key !== " ") return;
+                  e.preventDefault();            // 空格否则会滚页
+                  open(s.code);
+                }}
+                tabIndex={0}
+                role="button"
+                aria-pressed={picked === s.code}
                 className={`clickable${picked === s.code ? " selected" : ""}`}
                 title="点击查看成分股">
               <span>{s.name}</span>

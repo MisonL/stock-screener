@@ -944,3 +944,31 @@ describe("已有数据后的刷新失败必须说出来（不能只显示旧数�
     expect(document.body.textContent).toContain("行情");
   });
 });
+
+describe("可展开的行必须键盘可达", () => {
+  // 2026-11-29：Pool 的因子明细行和 Sector 的板块行原先只有 onClick。
+  // 不用鼠标的人（键盘、读屏、触摸辅助）完全打不开 ——
+  // 而那是"为什么这只票排第一"/"这个板块有哪些成分股"的唯一入口。
+
+  test("Pool：行有 tabIndex 与 aria-expanded，回车能展开", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input).split("?")[0];
+      const body = path === "/api/pool"
+        ? { trade_date: 20261030, rows: [{ trade_date: 20261030, market: "cn_main",
+            code: "sh600519", rank: 1, score: 90, box_days: 30, box_high_raw: 11,
+            box_low_raw: 10, close_raw: 10.5, box_vol_mean: 1, pos_in_box: 0.5,
+            factors: { total: 90 } }] }
+        : { rows: [], as_of: null };
+      return new Response(JSON.stringify(body), { status: 200,
+        headers: { "Content-Type": "application/json" } });
+    });
+    render(<Pool market="cn_main" />);
+    await waitFor(() => expect(document.body.textContent).toContain("sh600519"));
+    const row = screen.getAllByRole("button").find((el) => el.getAttribute("aria-label")?.includes("因子明细"));
+    expect(row, "找不到可展开的行（没有 role=button）").toBeTruthy();
+    expect(row!.getAttribute("tabindex")).toBe("0");
+    expect(row!.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.keyDown(row!, { key: "Enter" });
+    await waitFor(() => expect(row!.getAttribute("aria-expanded")).toBe("true"));
+  });
+});

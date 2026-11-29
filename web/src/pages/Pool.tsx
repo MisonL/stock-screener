@@ -59,7 +59,20 @@ export function Pool({ market }: { market: string }) {
               const discounted = Boolean(f?.a_group_discounted);
               return (
                 <Fragment key={r.code}>
+                  {/* **必须键盘可达**（2026-11-29）：可展开行原先只有
+                      onClick —— 不用鼠标的人（键盘、读屏、触摸辅助）
+                      完全打不开因子明细，而这正是"为什么这只票排第一"的
+                      唯一入口。`aria-expanded` 让读屏能听出展开状态。 */}
                   <tr onClick={() => setOpen(open === r.code ? null : r.code)}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter" && e.key !== " ") return;
+                        e.preventDefault();          // 空格否则会滚页
+                        setOpen(open === r.code ? null : r.code);
+                      }}
+                      tabIndex={0}
+                      role="button"
+                      aria-expanded={open === r.code}
+                      aria-label={`${r.code} 因子明细`}
                       className={`clickable${discounted ? " discounted" : ""}`}
                       title={discounted ? "A 组已折半" : "点击查看因子明细"}>
                     <td>{r.rank}</td>

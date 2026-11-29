@@ -185,6 +185,12 @@ def _sector_rows(text: str) -> list[SectorRow]:
             continue
         price = num(field(parts, 3))
         chg_amount = num(field(parts, 4))
+        # **成分股数在第 3 列（parts[2]），必须解析**（v0.2.165）：`SectorRow.members`
+        # 原来从来没被赋值，生产缓存里 221 行的 `members` 全是 None。而
+        # `watch_rules._members()` 在 None 时回落到 `len(row.codes)` —— SectorRow
+        # 没有 `codes` 属性 → 恒 0 → `0 < min_members(10)` 恒成立 →
+        # **`sector_move` 板块异动规则 100% 不触发**，`/api/sector` 也一直显示"0 只"。
+        raw_members = num(field(parts, 2))
         out.append(
             SectorRow(
                 code=field(parts, 0).strip(),
@@ -194,6 +200,8 @@ def _sector_rows(text: str) -> list[SectorRow]:
                 else round(price - chg_amount, 2),
                 chg=num(field(parts, 5)),
                 volume=num(field(parts, 6)),
+                members=int(raw_members) if raw_members is not None else None,
+
             )
         )
     return out

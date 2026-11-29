@@ -64,6 +64,42 @@ class EventRow:
         return self.payload.get("industry") or self.payload.get("sector")
 
 
+def attach_industry(conn, events) -> None:
+    """把事件的**行业**从 `stock_meta` 补进 `payload["industry"]`。
+
+    **为什么要在读的时候补**（v0.2.165）：`event_log.payload` 里从来没有
+    `industry` 这个键——2026-11-29 在生产库上实测，payload 的键只有
+    `baseline_days / chg / extended / panic / reason / scope / sealed / watch`。
+    而 `EventRow.industry` 只读 `payload["industry"] or payload["sector"]`，
+    于是**恒为 None**，后果有两个：
+
+    1. `_merge()` 里 `if not e.industry: singles` —— 同板块合并**从未触发**，
+       板块异动洪峰时 12 只同行业票会各自跑 12 个回合（合并本来就是为了防这个，
+       这也是一天花光预算的一条真实路径）；
+    2. `context._sector_block` 的【同板块事件】**永远不会出现**。
+
+    检测器写库时并不知道行业，读出来再补是最省事、也最不容易漏的位置。
+    `stock_meta.industry` 为空（未生成）时保持原样，不编造。
+    """
+    codes = sorted({e.code for e in events if e.code})
+    if not codes:
+        return
+    try:
+        marks = ",".join("?" for _ in codes)
+        rows = conn.execute(
+            f"SELECT code, industry FROM stock_meta WHERE code IN ({marks})", codes).fetchall()
+    except Exception:                                  # noqa: BLE001 —— 补齐失败不影响主流程
+        return
+    ind = {r[0]: r[1] for r in rows if r[1]}
+    if not ind:
+        return
+    for e in events:
+        if not e.payload.get("industry") and not e.payload.get("sector"):
+            got = ind.get(e.code)
+            if got:
+                e.payload["industry"] = got
+
+
 @dataclass
 class WakeGroup:
     id: str
@@ -112,6 +148,7 @@ class AttentionLayer:
                                 scope=r[5], target=r[6], payload=payload, salience=float(r[8]),
                                 escalated=int(r[9] or 0), turn_id=r[10], agent_status=r[11],
                                 escalated_at=r[12], dedupe_key=r[13] or ""))
+        attach_industry(self.conn, out)
         return out
 
     # ---- 判定 ------------------------------------------------------------

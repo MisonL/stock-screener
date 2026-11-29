@@ -1,5 +1,6 @@
 """新浪数据源（校验源、股为单位、全市场代码列表）。"""
 import pytest
+from datetime import datetime, timedelta
 
 
 def test_sina_volume_unit_is_shares(sina_fixture):
@@ -88,3 +89,49 @@ def test_sector_snapshot_rows_are_sector_rows(sina_sector):
     from core.models import SectorRow
 
     assert all(isinstance(row, SectorRow) for row in sina_sector.fetch_sector_snapshot())
+
+
+def test_sector_rows_carry_member_count(sina_sector):
+    """**成分股数必须被解析出来**（v0.2.165）。
+
+    上游布局是 `[代码, 名称, 成分股数, 平均价, 涨跌额, 涨跌幅%, 成交量, …]`。
+    `SectorRow.members` 原来从没被赋值，生产缓存里 221 行全是 None；而
+    `watch_rules._members()` 在 None 时回落到 `len(row.codes)`（SectorRow 没有这个
+    属性）→ 恒 0 → `0 < min_members(10)` 恒成立 → **`sector_move` 规则 100% 不触发**，
+    `/api/sector` 也一直显示"0 只"。
+    """
+    rows = sina_sector.fetch_sector_snapshot()
+    assert rows, "没解析出板块"
+    assert all(r.members is not None for r in rows), (
+        f"仍有板块缺成分股数：{[r.code for r in rows if r.members is None]}")
+    got = {r.code: r.members for r in rows}
+    assert got["new_blhy"] == 19, f"成分股数取错了：{got.get('new_blhy')}"
+
+
+def test_sector_move_can_actually_fire(sina_sector):
+    """端到端：成分股数被解析出来后，`eval_sector` 才有可能真的产出 detection。"""
+    from core.intraday.watch_rules import eval_sector
+
+    rows = [r for r in sina_sector.fetch_sector_snapshot() if r.code == "new_blhy"]
+    assert rows and rows[0].members == 19
+
+    class _P:
+        class sector_move:
+            threshold = 0.05          # 5%：构造的是 +11%，能过
+            min_members = 10
+
+    # 走真实判定：环里先放一个"60 秒前"的低价样本，再推当前价形成涨幅
+    # （SectorRow 是 frozen，用 replace 造）
+    import dataclasses
+
+    from core.intraday.watch_rules import MoveRing
+    from tests.helpers import SH as _SH
+
+    ring = MoveRing(window_s=60)
+    row = rows[0]
+    t0 = datetime(2026, 11, 27, 10, 0, tzinfo=_SH)
+    ring.push(row.code, t0 - timedelta(seconds=120), row.price * 0.9)
+
+    dets = eval_sector(ring, [dataclasses.replace(row, chg=3.0)], t0, _P())
+    assert dets and dets[0].kind == "sector_move", (
+        "成分股数够了、涨幅也过阈值，仍然没产出板块异动")

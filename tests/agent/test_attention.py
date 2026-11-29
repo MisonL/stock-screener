@@ -358,3 +358,32 @@ def test_shadow_events_do_not_sink_forever(env):
     assert layer2.poll() == [], "沉底事件在次日又被观测了一遍"
     assert env.conn.execute(
         "SELECT count(*) FROM agent_turn WHERE decision='shadow'").fetchone()[0] == 1
+
+
+# ---- v0.2.165：行业必须被补出来，否则同板块合并永远不触发 ----------------
+
+def test_industry_is_attached_from_stock_meta(env):
+    """**生产上 `event_log.payload` 里没有 `industry`**（2026-11-29 实测：键只有
+    baseline_days/chg/extended/panic/reason/scope/sealed/watch）。而 `EventRow.industry`
+    只读 payload → 恒 None → `_merge()` 里 `if not e.industry: singles` → 同板块合并
+    **从未触发**，`_sector_block` 的【同板块事件】也永远不出现。
+
+    这里用**生产形状的 payload**（不含 industry）建事件，行业只能来自 stock_meta。
+    """
+    from agent.attention import AttentionLayer
+
+    for i, code in enumerate(("sh600519", "sh600809", "sh603369")):
+        env.conn.execute(
+            "INSERT INTO stock_meta(code, name, market, industry, updated_at)"
+            " VALUES (?,?,'cn_main','白酒','2026-11-27')", (code, f"白酒{i}"))
+        env.conn.execute(
+            "INSERT INTO event_log(ts, trade_date, market, kind, scope, target, payload,"
+            " salience, agent_status, dedupe_key) VALUES (?,?,?,?,?,?,?,?,'new',?)",
+            (f"2026-11-27T10:0{i}:00+08:00", 20261127, "cn_main", "breakdown", "stock",
+             code, '{"chg": -3.2, "scope": "stock"}', 0.6, f"k{i}"))
+    env.conn.commit()
+
+    events = AttentionLayer(env.conn, env.cfg, env.clock)._new_events(20261127)
+    assert len(events) == 3
+    assert all(e.industry == "白酒" for e in events), (
+        f"行业没补出来，板块合并不会触发：{[e.industry for e in events]}")

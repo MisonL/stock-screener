@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -785,10 +786,24 @@ class AgentMain:
             (self.clock.today(),)).fetchall()
         from agent.attention import EventRow
 
-        return [EventRow(id=r[0], ts=r[1], trade_date=r[2], market=r[3], kind=r[4],
-                         scope=r[5], target=r[6], payload={}, salience=float(r[8]),
-                         escalated=int(r[9] or 0), turn_id=r[10], agent_status=r[11],
-                         escalated_at=r[12], dedupe_key=r[13] or "") for r in rows]
+        # **payload 不能丢**（v0.2.165）：原来这里写死 `payload={}`，连事件自己的
+        # chg / sealed / reason 都没了，行业自然也无从谈起——重试路径上的合并与
+        # 上下文渲染都会因此少材料。现在按原样解析，再补行业。
+        from agent.attention import attach_industry
+
+        out: list[EventRow] = []
+        for r in rows:
+            try:
+                payload = json.loads(r[7]) if r[7] else {}
+            except (TypeError, ValueError):
+                payload = {}
+            out.append(EventRow(id=r[0], ts=r[1], trade_date=r[2], market=r[3], kind=r[4],
+                                scope=r[5], target=r[6], payload=payload,
+                                salience=float(r[8]), escalated=int(r[9] or 0), turn_id=r[10],
+                                agent_status=r[11], escalated_at=r[12],
+                                dedupe_key=r[13] or ""))
+        attach_industry(self.deps.conn, out)
+        return out
 
     def _close_done(self) -> bool:
         """今天收尾做完了没。**只读**，不再顺手把标记写上（v0.2.163）。

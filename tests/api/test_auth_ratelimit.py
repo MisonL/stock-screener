@@ -297,3 +297,42 @@ class _FakeReq:
     def __init__(self, headers: dict[str, str]):
         self.headers = headers
         self.client = None
+
+
+def test_trusted_proxies_whitelist_overrides_private_net(monkeypatch):
+    """配了 SS_TRUSTED_PROXIES 后，只有白名单里的地址可信（2026-11-29）。
+
+    原先 `_is_trusted_peer` 只看 `ip.is_private`。而 Compose 里
+    api/jobs/agent/cloudflared 共用同一个私网 —— **任何一个能访问 API
+    的容器**都能伪造 `CF-Connecting-IP`，把限流分桶切到任意地址：
+    一个被拿下的 agent 容器可以直接绕过所有按 IP 的限流，
+    甚至把攻击记到别人头上。
+    """
+    import importlib
+    import api.auth as A
+
+    monkeypatch.setenv("SS_TRUSTED_PROXIES", "172.20.0.0/24")
+    monkeypatch.setattr(A, "_TRUSTED_CACHE", None)      # 清缓存
+    try:
+        assert A._is_trusted_peer("172.20.0.3") is True, "白名单内的地址不可信"
+        # 同私网但不在白名单 —— 这正是本次要挡的那个
+        assert A._is_trusted_peer("172.18.0.5") is False, (
+            "同私网但不在白名单的地址仍被当成可信代理 —— "
+            "该容器可以伪造 CF-Connecting-IP 绕过限流")
+        assert A._is_trusted_peer("10.0.0.7") is False
+        assert A._is_trusted_peer("8.8.8.8") is False
+        assert A._is_trusted_peer("testclient") is True
+    finally:
+        monkeypatch.setattr(A, "_TRUSTED_CACHE", None)
+
+
+def test_without_whitelist_falls_back_to_private(monkeypatch):
+    """没配白名单时保持旧行为（私网可信）—— 不能把现有部署弄挂。"""
+    import api.auth as A
+
+    monkeypatch.delenv("SS_TRUSTED_PROXIES", raising=False)
+    monkeypatch.setattr(A, "_TRUSTED_CACHE", None)
+    try:
+        assert A._is_trusted_peer("172.18.0.5") is True
+    finally:
+        monkeypatch.setattr(A, "_TRUSTED_CACHE", None)

@@ -48,7 +48,14 @@ export function Quotes() {
                 <tr key={q.code}>
                   <td><Link to={`/stock/${q.code}`}>{q.code}</Link></td>
                   <td>{q.name ?? ""}</td>
-                  <td style={color}>{typeof q.price === "number" ? q.price.toFixed(2) : "—"}</td>
+                  {/* **与涨跌幅列同一判据**（2026-11-29）：原先这里用
+                      `typeof q.price === "number"`，而 0 是 number ——
+                      price=0 时同一行印出「0.00」和「—」两个相反结论：
+                      价格列说这只票现价 0 元，紧邻的涨跌列说"无数据"。
+                      而后端 `num()` 把上游的 "0.000" 解析成 0.0 而不是 None
+                      （`notify/dispatcher.py` 也是用 `if not price` 当没报价），
+                      所以 0 的含义是"没有有效报价"不是"跌到 0 元"。 */}
+                  <td style={color}>{priceOk ? q.price.toFixed(2) : "—"}</td>
                   <td style={color}>{chg === null ? "—" : `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`}</td>
                 </tr>
               );

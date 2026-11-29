@@ -272,9 +272,14 @@ input, select {
 .logfilter input { font: inherit; padding: 4px 8px; }
 .list li.logturn { display: block; cursor: default; }
 .loghead { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.badge.logbadge-ok { background: var(--ok-bg); color: var(--down); font-weight: 600; }
+/* 徽章是 12px 文本，判据 4.5。原先这里用涨跌语义色当文字色：
+   亮色下 `--up`(#d93025) on `--bad-bg`(#fce8e6) = 4.05、
+   `--down`(#188038) on `--ok-bg`(#e6f4ea) = 4.42，都不过 AA；
+   深色反而没事（6.25 / 5.05）—— 所以只在亮色翻车。
+   `--ok-ink`(5.84) / `--bad-ink`(5.55) 本来就是为这个准备的。 */
+.badge.logbadge-ok { background: var(--ok-bg); color: var(--ok-ink); font-weight: 600; }
 .badge.logbadge-quiet { background: var(--row-discounted); color: var(--flat); font-weight: 600; }
-.badge.logbadge-bad { background: var(--bad-bg); color: var(--up); font-weight: 600; }
+.badge.logbadge-bad { background: var(--bad-bg); color: var(--bad-ink); font-weight: 600; }
 .logbody { margin-top: 4px; font-size: 13px; }
 .logbody > div { padding: 1px 0; }
 /* S-A11：手机优先，< 640px 单列 */

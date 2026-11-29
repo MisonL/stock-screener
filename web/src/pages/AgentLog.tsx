@@ -31,7 +31,12 @@ type Summary = {
   budget_exhausted?: boolean;
 };
 
-type AgentLogBody = { summary: Summary; turns: Turn[] };
+type AgentLogBody = {
+  summary: Summary;
+  turns: Turn[];
+  /** 回合列表被截断（后端只回最近 N 条）。2026-11-29 新增。 */
+  turns_truncated?: boolean;
+};
 
 /** 后端契约（`GET /api/push-log?date=YYYYMMDD`）：推送历史明细。
  *

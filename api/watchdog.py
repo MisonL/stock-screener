@@ -323,6 +323,15 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
         if base < window_start - timedelta(minutes=span_min):
             return False                     # 太久以前的事，本轮不据此报警
         base = max(base, window_start)
+    # **基线还要截断到本时段起点**（2026-11-29）：agent 在午休与隔夜
+    # 不唤醒。若 `last_ok_at` 取到昨天 14:59 的最后一次成功，开盘后
+    # 第一条 timeout 就立刻满足"距上次成功 >= 10 分钟" -> 误报 P0，
+    # 而这条误报会写进 push_log（status=accepted），随后把真正的那次
+    # 告警去重压 30 分钟。
+    # 同一文件的 `_last_turn_age` 早就用 `max(ts, _session_start(now))`
+    # 修过同一个坑，这里漏了。
+    if base is not None:
+        base = max(base, _session_start(now))
     if base is not None and (now - base).total_seconds() >= span_min * 60:
         failed_since = conn.execute(
             "SELECT count(*) FROM agent_turn WHERE decision IN ('timeout','error') AND ts >= ?",
@@ -414,5 +423,11 @@ def _alert(conn, clock, dispatcher, kind: str, text: str, now: datetime,
     if recent is not None:
         return False                        # 30 分钟内已成功告警过，不重复
     # 告警直接由 api 发（§7.6.4）：jobs/agent 挂了还要靠它们转发的设计没有意义
-    dispatcher.alert(kind, text, level=level)
-    return True
+    #
+    # **必须看 dispatcher 的返回值**（2026-11-29）：它的契约是
+    # True = 真的发了一条；False = 被维护模式/30 分钟去重跳过、
+    # **发布失败**（ntfy 挂了）或演练。原先无条件 `return True`，
+    # 把"没送达"报告成"已发出" —— 而 check() 的调用方按这个结果
+    # 记录"已经告警过"，于是真正的故障会被下一次去重压掉。
+    # 用 `is not False` 兼容测试里的假 dispatcher（返回 None）。
+    return dispatcher.alert(kind, text, level=level) is not False

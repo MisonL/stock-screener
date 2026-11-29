@@ -1147,3 +1147,53 @@ def test_hook_read_out_of_range_id_is_403_not_500(api):
             return await client.post("/api/hook/signals/99999999999999999999999999/read?t=bad")
 
     assert asyncio.run(run()).status_code == 403
+
+
+def test_turns_are_capped_and_say_so(api, tmp_db):
+    """回合列表要有上限，且截断必须说出来（2026-11-29，P1）。
+
+    `agent_turn` 在空转日会爆炸式增长（watchdog.py 的记录：单日 17998 行）。
+    按实测每回合约 428 字节，一次响应约 7.7MB，而前端每 30 秒拉一次 ——
+    **最需要看日志的那一天，排障页每半分钟拖 7.7MB**，恰好把排障能力压死。
+
+    而"只看到最近 500 条"必须明确说出来，否则会被当成
+    "这一天只有 500 个回合"。
+    """
+    import asyncio
+
+    for _ in range(600):
+        tmp_db.execute(
+            "INSERT INTO agent_turn(ts, wake_kind, context_digest, tool_calls,"
+            " rounds, decision, why, fallback, market) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("2026-10-30T10:00:00+08:00", "heartbeat", "d", "[]", 1,
+             "silent", "", 0, "cn_main"))
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return (await client.get("/api/agent-log?date=20261030")).json()
+
+    body = asyncio.run(run())
+    assert len(body["turns"]) <= 500, f"回合没截断：{len(body['turns'])}"
+    assert body["turns_truncated"] is True, "截断了但没说 —— 会被当成只有这么多回合"
+
+
+def test_alert_reports_undelivered_as_not_sent(api, tmp_db, CFG):
+    """`_alert` 必须看 dispatcher 的返回值（2026-11-29，P2）。
+
+    dispatcher 的契约：True = 真的发了；False = 维护模式/去重跳过/
+    **发布失败**/演练。原先无条件返回 True —— 把"没送达"报告成"已发出"，
+    而 check() 的调用方按这个结果记录"已经告警过"。
+    """
+    from datetime import datetime
+    from api import watchdog
+    from core.clock import FixedClock
+
+    class _FailDispatcher:
+        def alert(self, kind, text, level="P0"):
+            return False            # ntfy 挂了 / 演练
+
+    now = datetime(2026, 10, 30, 10, 0, tzinfo=SH)
+    sent = watchdog._alert(tmp_db, FixedClock(now), _FailDispatcher(),
+                           "llm_down", "x", now)
+    assert sent is False, f"未送达被报告成已发出：{sent!r}"

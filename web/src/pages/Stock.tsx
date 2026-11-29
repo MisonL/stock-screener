@@ -135,7 +135,10 @@ export function Stock({ code, market }: { code: string; market: string }) {
   // 原先 `: 0` 会导致标题显示「sh600519  (0.00%)」—— 一个**具体的错数字**。
   // 「没有数据」和「今天没涨没跌」是完全不同的两件事，而 0.00% 比空白更糟：
   // 读者会据此认为这票平盘。用 null 表示"没有"，由渲染层画「—」。
-  const priceOk = Number.isFinite(quote?.price);
+  // `price !== 0` 也要判（2026-11-29）：price=0 时 (0/prev-1)*100 = -100%，
+  // 标题会印成「0.00 (-100.00%)」—— 一个具体的错数字，还按"跌"上色。
+  // 而完全相同的那条 /api/quote 行在 Quotes 页显示「—」，两页给出互斥结论。
+  const priceOk = Number.isFinite(quote?.price) && quote!.price !== 0;
   const chg = priceOk && Number.isFinite(quote?.prev_close) && quote!.prev_close !== 0
     ? ((quote!.price / quote!.prev_close) - 1) * 100
     : null;

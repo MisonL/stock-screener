@@ -249,4 +249,27 @@ describe("设计令牌对比度（WCAG AA）", () => {
     });
     expect(offenders, `选择器后面粘了注释：${offenders.join(" | ")}`).toEqual([]);
   });
+
+  test("亮色下所有徽章文字都要过 4.5（含 logbadge）", () => {
+    // 2026-11-29：`.badge.logbadge-ok` 用 `--down` 当文字色压在 `--ok-bg` 上
+    // = 4.42，`.logbadge-bad` 用 `--up` 压在 `--bad-bg` 上 = 4.05。
+    // 徽章是 12px 文本，判据 4.5。深色反而没事（6.25 / 5.05），
+    // 所以只有亮色翻车 —— 而原先的深色徽章守卫只查深色。
+    const t = tokens();
+    const pairs: Array<[string, string]> = [
+      ["--ok-ink", "--ok-bg"],
+      ["--bad-ink", "--bad-bg"],
+      ["--badge-ink", "--badge-bg"],
+    ];
+    for (const [fg, bg] of pairs) {
+      const r = ratio(t[fg], t[bg]);
+      expect(r, `亮色 ${fg} on ${bg} = ${r.toFixed(2)}，低于 4.5`).toBeGreaterThanOrEqual(4.5);
+    }
+    // 规则本身不许再拿语义色当徽章文字色
+    for (const cls of [".badge.logbadge-ok", ".badge.logbadge-bad"]) {
+      const line = CSS.split("\n").find((l) => l.startsWith(cls + " "));
+      expect(line, `找不到 ${cls} 的规则`).toBeTruthy();
+      expect(line!, `${cls} 又用上涨跌语义色（对比度不够）`).not.toMatch(/color:\s*var\(--(up|down)\)/);
+    }
+  });
 });

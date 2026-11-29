@@ -44,7 +44,9 @@ export function fmtPrice(price: number | null | undefined): string {
 export function pctOf(row: QuoteRow): number | null {
   const p = row.price;
   const prev = row.prev_close;
-  if (typeof p !== "number" || typeof prev !== "number" || prev === 0) return null;
+  // `p === 0` 也算没有报价（2026-11-29）：指数取到 0 时原先会算出
+  // -100%，并把 "0.00" 印在价格位上。
+  if (typeof p !== "number" || typeof prev !== "number" || prev === 0 || p === 0) return null;
   return (p / prev - 1) * 100;
 }
 

@@ -43,11 +43,32 @@ def _iso_day(day: int) -> str:
     return f"{text[:4]}-{text[4:6]}-{text[6:8]}" if len(text) == 8 else text
 
 
-def turns_for(conn, day: int) -> list[dict]:
+#: 回合列表上限。与 `PUSH_LOG_LIMIT` 同一个理由（那条早就有 LIMIT）：
+#: `agent_turn` 在空转日会爆炸式增长 —— `api/watchdog.py` 的注释记录过
+#: 单日 **17998 行**。按实测每回合约 428 字节，一次响应约 7.7MB，
+#: 而前端 `/agent-log` 每 30 秒、首页每 60 秒各拉一次：
+#: **最需要看日志（空转/死循环）的那一天，排障页每半分钟拖 7.7MB
+#: 并渲染 1.8 万行 DOM**，恰好把排障能力本身压死。
+#:
+#: 取最近 N 条而不是最早的：出问题时人要看的是"最后怎么走偏的"。
+TURNS_LIMIT = 500
+
+
+def turns_for(conn, day: int, limit: int = TURNS_LIMIT) -> tuple[list[dict], bool]:
+    """返回 `(turns, truncated)`。
+
+    `truncated` 为真时前端必须说出来 —— 否则"只看到最近 500 条"会被
+    当成"这一天只有 500 个回合"，正是这个项目反复栽的那类错。
+    """
+    total = conn.execute(
+        "SELECT count(*) FROM agent_turn WHERE substr(ts, 1, 10) = ?",
+        (_iso_day(day),)).fetchone()[0]
     rows = conn.execute(
         "SELECT ts, wake_kind, decision, why, level, tool_calls, rounds, push_seq,"
         " schedule_next, context_digest, context_chars, context_truncated FROM agent_turn"
-        " WHERE substr(ts, 1, 10) = ? ORDER BY id", (_iso_day(day),)).fetchall()
+        " WHERE substr(ts, 1, 10) = ? ORDER BY id DESC LIMIT ?",
+        (_iso_day(day), int(limit))).fetchall()
+    rows = list(reversed(rows))          # 取最近 N 条，但按时间正序展示
     out = []
     for r in rows:
         tools = r[5]
@@ -61,7 +82,7 @@ def turns_for(conn, day: int) -> list[dict]:
                     # 「看了什么」：日志页要显示这一回合读了多少上下文、有没有被裁
                     "context_digest": r[9], "context_chars": r[10],
                     "context_truncated": bool(r[11])})
-    return out
+    return out, total > len(out)
 
 
 #: 推送历史最多返回多少行（一天正常几十条，给足余量但不至于把页面拖垮）
@@ -123,7 +144,11 @@ def register(app, conn_factory, clock, cfg) -> None:
     def agent_log(date: str | None = Query(None)):
         day = _day_param(date, clock)
         conn = conn_factory()
-        return {"summary": _summary(conn, day, cfg), "turns": turns_for(conn, day)}
+        turns, truncated = turns_for(conn, day)
+        return {"summary": _summary(conn, day, cfg), "turns": turns,
+                # 截断必须说出来：否则"只看到最近 500 条"会被当成
+                # "这一天只有 500 个回合"（2026-11-29）。
+                "turns_truncated": truncated}
 
     @app.get("/api/push-log")
     def push_log(date: str | None = Query(None)):

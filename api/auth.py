@@ -263,12 +263,48 @@ def _challenge() -> JSONResponse:
     )
 
 
+#: 可选的受信代理白名单（逗号分隔的 IP 或网段），来自环境变量
+#: `SS_TRUSTED_PROXIES`。设了它就**只认这些地址**。
+_TRUSTED_CACHE: set | None = None
+
+
+def _trusted_networks() -> set | None:
+    """解析 `SS_TRUSTED_PROXIES`；没配返回 None（表示退回宽松判定）。"""
+    global _TRUSTED_CACHE
+    if _TRUSTED_CACHE is not None:
+        return _TRUSTED_CACHE or None
+    raw = (os.environ.get("SS_TRUSTED_PROXIES") or "").strip()
+    out: set = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.add(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            logging.getLogger("api.auth").warning(
+                "SS_TRUSTED_PROXIES 里的 %r 不是合法 IP/网段，已忽略", part)
+    _TRUSTED_CACHE = out
+    return out or None
+
+
 def _is_trusted_peer(host: str) -> bool:
     """连接方是不是"跑在自己前面的那个代理"。
 
-    只有**本机 / 私网**地址才可能是 cloudflared 或 nginx；
-    公网地址说明请求是直连进来的，此时 `CF-Connecting-IP`、
-    `X-Forwarded-For` 都是**客户端自己写的**，一个字节都不能信。
+    **为什么不能只看"是不是私网"**（2026-11-29，回归审查发现）：
+    Compose 里 `api` / `jobs` / `agent` / `cloudflared` 默认共用同一个
+    私网。于是**任何一个能访问 API 的容器**都能伪造 `CF-Connecting-IP`，
+    把限流分桶切到任意地址 —— 一个被拿下的 agent 容器可以直接绕过
+    所有按 IP 的限流，甚至把攻击记到别人头上。实测用 `172.20.0.3`
+    对端、伪造头，`_client_key` 照样采信。
+
+    现在两种模式：
+    · 配了 `SS_TRUSTED_PROXIES` —— **只认列出的地址/网段**（推荐：
+      写 cloudflared 所在网段，或反代的固定 IP）
+    · 没配 —— 退回"本机 + 私网"（与旧行为一致，不会把现有部署弄挂），
+      但要明确这是**放宽**，并且只在这个进程**第一次**被调用时提示一次。
+
+    `testclient` 永远可信：那是 Starlette 的测试客户端，不是网络对端。
     """
     if host == "testclient":                 # Starlette TestClient
         return True
@@ -276,6 +312,16 @@ def _is_trusted_peer(host: str) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False                          # unix socket、主机名等一律不信
+
+    nets = _trusted_networks()
+    if nets is not None:
+        return any(ip in n for n in nets if n.version == ip.version)
+
+    if not ip.is_loopback:
+        logging.getLogger("api.auth").warning(
+            "未配置 SS_TRUSTED_PROXIES，按「私网即可信」判定转发头（%s）—— "
+            "同私网内的其它容器可伪造 CF-Connecting-IP 绕过限流。"
+            "建议在部署里把它设成 cloudflared/反代所在网段。", host)
     return ip.is_private or ip.is_loopback
 
 

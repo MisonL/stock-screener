@@ -581,8 +581,10 @@ async def test_failed_alarm_turn_releases_the_alarm(tmp_path):
                    market="cn_main", target="sh600519", note="回访")
     alarm = due_alarms(env.conn, env.clock.now())[0]
 
-    # 认领 → 跑一个注定失败的回合
-    assert env.main._claim_alarm_for_test(alarm["id"]) if False else True
+    # 认领 → 跑一个注定失败的回合。
+    # 这里原来有一句 `assert ... if False else True`——**恒为 True**，
+    # 而且 `_claim_alarm_for_test` 这个方法根本不存在。它是个占位，删掉。
+    # 真正的断言在下面：回合失败后闹钟必须能退避重试，而不是立刻又到期。
     env.conn.execute("UPDATE agent_schedule SET status='fired' WHERE id=?", (alarm["id"],))
     env.conn.commit()
 

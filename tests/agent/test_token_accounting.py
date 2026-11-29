@@ -237,7 +237,10 @@ def test_nonretryable_carries_usage(tmp_path):
     out = asyncio.run(run_turn(_trigger(), deps, _rendered()))
     assert out.decision.kind == "error"
     # 额度在发请求前已经扣了（不可退），所以即使失败也不会白花
-    assert budget.charged or True   # 假 LLM 不回调 on_attempt，额度由 deduct 保证
+    # 假 LLM 不回调 `on_attempt`，所以 `charged` 必然为空——这条断言原本写成
+    # `assert budget.charged or True`，**永远通过**，等于没有。真正的不变量是
+    # "额度在发请求前就扣过了"，下面这条才是可证伪的。
+    assert budget.deducted, "发请求前没扣额度"
 
 
 def test_budget_deduct_failure_blocks_the_turn(tmp_path):

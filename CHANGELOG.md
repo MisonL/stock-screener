@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+###修复（预算记账写失败会让 agent 永久停摆）
+
+- **P1 一次写锁抖动 = agent 停到有人手工删键**：`_budget_exhausted_now()` 把
+  「记账写库坏了」也算成"预算不可用"，于是 `_once()` 整轮跳过 poll/心跳/闹钟/开盘；
+  而清除标志的路径挂在 `deduct()` 里，`deduct()` 又只在回合内被调用 —— 死锁。
+  `_probe_allowed()` 的自愈探测也在 `deduct()` 内部，同样不可达。
+  现实触发源：push 的 `BEGIN IMMEDIATE` 撞上 EOD 长事务（`busy_timeout` 5s）。
+  同时 watchdog 的 `agent_stalled` / `llm_down` 会因同一标志静音。
+  → 新增 `Budget.probe_recovery()`（零额度写入探活 + 清标志，内部限频），
+  并在 `_once()` 判定之前调用。
+- **测试**：新增 3 条用例（探活成功清标志、撞锁保持 fail-closed、`_once()` 确实调用探活），
+  变异验证：去掉调用点 → 1 红。
+- 顺带把两条**恒真断言**换成可证伪的：`assert budget.charged or True`、
+  `assert ... if False else True`（后者引用的方法根本不存在，已删）。
+  全量 **1619 passed, 3 skipped**。
+
 ## [0.2.166] - 2026-11-29
 
 ###修复（数据源两处"静默成功"，第 10 个审查 worker 报的）

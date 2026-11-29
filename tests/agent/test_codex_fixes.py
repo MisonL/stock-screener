@@ -1922,10 +1922,10 @@ async def test_budget_exhausted_flag_follows_the_db_flag(tmp_path):
             " VALUES (?,?,?,?,?,?)",
             (day_iso, day_iso, "cn_main", "sh600519", "回访", "pending"))
 
-    # 直接把库标志置上（模拟一次写锁抖动），并让 main 读到它
-    conn.execute("INSERT OR REPLACE INTO job_state(name, value)"
-                 " VALUES ('budget.write_failed:agent', '1')")
-    conn.commit()
+    # **用真实路径置标志**（模拟一次写锁抖动）：`_mark_write_failed()` 除了写
+    # 库标志，还会记下探测起点。只写库的话 `_last_probe_at` 是 None，
+    # `_once()` 开头的探活会立刻判定"能写"并把标志清掉——那不是写锁抖动的样子。
+    deps.budget._mark_write_failed()
     await main._once()
     assert main.budget_exhausted is True, "前提不成立：应当进入预算不可用"
 

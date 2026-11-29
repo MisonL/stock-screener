@@ -853,6 +853,15 @@ class AgentMain:
         # 语义干净，也不会留下半截状态。
         # **预算判定必须在 poll 之前**（第五轮评审指出原来在 poll 之后，
         # 用的是上一轮的值——重启后第一轮就是 False，门控失效）。
+        # **记账坏了要先探活，再决定整轮跳过**（v0.2.167，多代理审查发现）：
+        # `_budget_unavailable()` 为真时整轮跳过 → `deduct()` 不被调用 →
+        # 清除标志的路径不可达 → 一次写锁抖动就永久停摆，只有手工删键能救。
+        # 这里主动探一次（内部按 WRITE_FAILED_PROBE_S 限频），恢复了就照常跑。
+        if self._budget_unavailable():
+            try:
+                self.deps.budget.probe_recovery()
+            except Exception:                              # noqa: BLE001 —— 探活不能拖垮主循环
+                logging.getLogger("agent").warning("预算记账探活异常", exc_info=True)
         self.budget_exhausted = self._budget_exhausted_now()
         if self.budget_exhausted:
             polled = []

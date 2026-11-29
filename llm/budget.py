@@ -131,6 +131,42 @@ class Budget:
         self._last_probe_at = now
         return True
 
+    def probe_recovery(self) -> bool:
+        """**记账标志置位期间，由外部定期探一次**（v0.2.167）。
+
+        为什么需要它：清除标志挂在 `_try_deduct()` 成功扣减上，而
+        `agent/main.py::_once()` 一旦读到 `budget_exhausted=True` 就**整轮跳过**
+        ——poll / 心跳 / 闹钟 / 开盘全不跑，于是 `deduct()` 永远不会被调用，
+        探测也就永远到不了。一次写锁抖动（push 的 `BEGIN IMMEDIATE` 撞上 EOD
+        长事务）就能让 agent 停到有人手工 `DELETE` 那个键为止，
+        而 watchdog 的 `agent_stalled` / `llm_down` 也会因同一标志静音。
+
+        这里用**一次零额度写入**探活：写进去了就说明记账恢复，顺手清标志。
+        返回是否已恢复；`_probe_allowed()` 负责限频，不会变成撞锁风暴。
+        """
+        if not self._write_failed():
+            return True
+        if not self._probe_allowed():
+            return False
+        try:
+            with self.conn:
+                cur = self.conn.execute(
+                    "UPDATE llm_budget SET tokens_in = tokens_in + 0, tokens_out = tokens_out + 0"
+                    " WHERE day = ? AND pool = ?", (self.day, self.pool))
+                if not cur.rowcount:
+                    # 当天行还没建（首启/跨日）：建一行同样算"写得进去"
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO llm_budget(day, pool, tokens_in, tokens_out)"
+                        " VALUES (?,?,0,0)", (self.day, self.pool))
+                self.conn.execute("DELETE FROM job_state WHERE name = ?",
+                                  (f"budget.write_failed:{self.pool}",))
+            return True
+        except Exception:                                  # noqa: BLE001 —— 探活失败就是还没恢复
+            import logging
+            logging.getLogger("budget").warning(
+                "预算记账探活失败（池 %s），继续 fail-closed", self.pool)
+            return False
+
     def _mark_write_failed(self) -> None:
         """置本池故障标志。**写不进去也不能抛**：调用方已经在失败路径上。"""
         import logging

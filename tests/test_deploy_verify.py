@@ -1844,3 +1844,25 @@ def test_acquiring_the_lock_actually_starts_the_heartbeat(monkeypatch):
     assert getattr(h, "_hb_stop", None) is not None, \
         "拿到锁了但没启动心跳，远端 180 秒后会自己释放锁"
     deploy._shutdown_lock_proc(h)
+
+
+def test_verify_script_never_glues_a_variable_name_to_chinese():
+    """`$c跑` 会被 bash 当成变量名 `c跑`（2026-11-28 修）。
+
+    中文在 UTF-8 里是合法标识符字节，bash 不会在 `$c` 处断开。
+    在 `set -u` 下直接 `unbound variable` 退出 —— 于是**远端验收永远失败**，
+    而失败原因看起来像"变量没定义"，跟真正的判据（镜像对不对、健康不健康）
+    完全无关。这个 bug 只有在真跑脚本时才会暴露：字符串检查、
+    单元测试都不会红。
+
+    机器上装的中文注释、中文提示语都会踩到，所以写成判据防止回归。
+    """
+    import re
+
+    script = deploy.verify_script("api jobs agent", 5, 0, "sha256:new")
+    bad = []
+    for i, line in enumerate(script.split("\n"), 1):
+        # `$var` 后面紧跟非 ASCII 字符 -> bash 会把它并进变量名
+        for m in re.finditer(r"\$([A-Za-z_][A-Za-z0-9_]*)([^\x00-\x7F])", line):
+            bad.append(f"第 {i} 行：{m.group(0)!r} in {line.strip()[:60]}")
+    assert not bad, "生成脚本里有变量名粘连中文，bash 会当成未定义变量：\n" + "\n".join(bad)

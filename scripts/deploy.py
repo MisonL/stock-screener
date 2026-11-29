@@ -314,7 +314,7 @@ fi
 for c in $SVC; do
  got=$(docker inspect --format '{{{{.Image}}}}' "$c" 2>/dev/null || true)
  if [ "$got" != "$EXPECT" ]; then
- echo "SS_VERIFY=FAIL:$c跑的不是新镜像（期望 $EXPECT，实际 $got）"
+ echo "SS_VERIFY=FAIL:${{c}}跑的不是新镜像（期望 ${{EXPECT}}，实际 ${{got}}）"
  exit 0
  fi
 done
@@ -325,7 +325,7 @@ for c in $SVC; do
  if [ "${{tb:-0}}" -gt 0 ]; then
  detail=$(docker logs --since 4m "$c" 2>&1 \
  | grep -A2 'Traceback (most recent call last)' | head -3 | tr '\\n' ' ')
- echo "SS_VERIFY=FAIL:$c启动异常 $detail"; exit 0
+ echo "SS_VERIFY=FAIL:${{c}}启动异常 $detail"; exit 0
  fi
 done
 echo SS_VERIFY=OK'''

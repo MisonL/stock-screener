@@ -138,6 +138,12 @@ def _run(runner, node: str, script: Path, env_path: Path,
     try:
         proc = runner(cmd, capture_output=True, text=True, timeout=TIMEOUT_S)
     except Exception:                                             # noqa: BLE001
+        # **必须记日志**（2026-11-28）：原先只 `return False`，于是
+        # "子进程起不来"（node 不在 PATH、脚本路径错、权限）和
+        # "脚本跑完但返回非 0"在结果上完全一样 —— 都只是 "failed"，
+        # 日志里没有任何线索。这类故障每 24 小时才发生一次，
+        # 没有栈就基本查不出来。
+        log.exception("续期脚本起不来（cmd=%s）", cmd)
         return False
     return getattr(proc, "returncode", 1) == 0
 

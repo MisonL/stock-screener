@@ -126,9 +126,13 @@ def test_default_out_path_is_state_westock_env(conn, clock):
     assert cmd[cmd.index("--out") + 1] == str(ENV_PATH)
 
 
-def test_second_call_same_day_skips_and_runs_once(conn, clock, runner):
-    assert renew_if_needed(conn, clock, runner) == "renewed"
-    assert renew_if_needed(conn, clock, runner) == "skip"
+def test_second_call_same_day_skips_and_runs_once(conn, clock, runner, tmp_path):
+    # 必须传 `env_path`：默认值是 `/state/westock.env`（生产容器的可写挂载点），
+    # 本地/CI 上没有这个目录，Runner 会 mkdir 失败抛 OSError，
+    # `renew_if_needed` 于是返回 "failed" —— 看起来像逻辑错了，其实是环境依赖。
+    env = tmp_path / "westock.env"
+    assert renew_if_needed(conn, clock, runner, env_path=env) == "renewed"
+    assert renew_if_needed(conn, clock, runner, env_path=env) == "skip"
     assert len(runner.calls) == 1
 
 
@@ -163,23 +167,26 @@ def test_failure_writes_day_key_then_single_retry_then_alert(conn, clock):
     assert len(bad.calls) == 2
 
 
-def test_retry_success_updates_expires_and_does_not_alert(conn, clock):
+def test_retry_success_updates_expires_and_does_not_alert(conn, clock, tmp_path):
+    # 同上：默认 env_path 指向 /state（生产挂载点），必须换到 tmp_path
+    env = tmp_path / "westock.env"
     disp = Disp()
     bad = Runner(ok=False)
-    assert renew_if_needed(conn, clock, bad, dispatcher=disp) == "failed"
+    assert renew_if_needed(conn, clock, bad, dispatcher=disp, env_path=env) == "failed"
     clock.advance(301)
     good = Runner(ok=True, expires_at=str(int(clock.now().timestamp()) + 86400))
-    assert renew_if_needed(conn, clock, good, dispatcher=disp) == "renewed"
+    assert renew_if_needed(conn, clock, good, dispatcher=disp, env_path=env) == "renewed"
     assert _secret(conn, RETRY_KEY) is not None
     assert _secret(conn, "westock_expires_at") == str(good.expires_at)
     assert disp.alerts == []
 
 
-def test_renew_failure_without_dispatcher_does_not_crash(conn, clock):
+def test_renew_failure_without_dispatcher_does_not_crash(conn, clock, tmp_path):
+    env = tmp_path / "westock.env"
     bad = Runner(ok=False)
-    assert renew_if_needed(conn, clock, bad) == "failed"
+    assert renew_if_needed(conn, clock, bad, env_path=env) == "failed"
     clock.advance(301)
-    assert renew_if_needed(conn, clock, bad) == "failed"      # 没有告警通道也要正常返回
+    assert renew_if_needed(conn, clock, bad, env_path=env) == "failed"   # 没告警通道也要正常返回
 
 
 def test_renewed_token_is_read_by_mcp_after_renewal(conn, clock, tmp_path):
@@ -320,7 +327,7 @@ def test_renew_catches_up_on_startup(conn, CFG, tmp_path):
     assert jobs["westock_renew_startup"].trigger.__class__.__name__ == "DateTrigger"
 
 
-def test_renew_decisions_are_logged(conn, clock, runner, caplog):
+def test_renew_decisions_are_logged(conn, clock, runner, caplog, tmp_path):
     """续期的每个决定都要留日志——包括「跳过」以及为什么跳过。
 
     这个模块原本一行日志都没有，只有 `app_secret` 里的标记。结果是
@@ -356,9 +363,10 @@ def test_renew_decisions_are_logged(conn, clock, runner, caplog):
     # 3) 真的续期 → 要有结果日志
     conn.execute("DELETE FROM app_secret WHERE name = ?", (day_key,))
     conn.commit()
+    env = tmp_path / "westock.env"          # 不碰 /state（生产挂载点）
     with caplog.at_level(logging.INFO, logger="westock_renew"):
         caplog.clear()
-        assert renew_if_needed(conn, clock, runner) == "renewed"
+        assert renew_if_needed(conn, clock, runner, env_path=env) == "renewed"
     msgs = [r.message for r in caplog.records if r.name == "westock_renew"]
     assert any("renew" in m.lower() for m in msgs), f"续期成功没有日志：{msgs}"
 

@@ -721,7 +721,12 @@ def test_api_disk_used_pct_matches_df_on_ext4(monkeypatch):
     assert _disk_used_pct("data") is None
 
 
-def test_public_deploy_without_password_refuses_to_start(monkeypatch):
+def test_public_deploy_without_password_refuses_to_start(monkeypatch, tmp_path):
+    # `import api.main` 会在**模块级**构造 app 并连数据库，默认路径是
+    # `/app/data/market.db`（容器内的 bind mount）。本地/CI 没这个目录，
+    # import 直接 OSError —— 看起来像被测逻辑坏了，其实是 import 副作用。
+    # 这两条只想测 `_warn_if_placeholder_config` 这个纯函数，把库指到 tmp 即可。
+    monkeypatch.setenv("SS_DB_PATH", str(tmp_path / "t.db"))
     """**公网部署 + 口令缺失 = 拒绝启动，不能 fail-open。**
 
     `api/auth.py` 的中间件在口令为空时 `return await call_next(request)`
@@ -746,7 +751,8 @@ def test_public_deploy_without_password_refuses_to_start(monkeypatch):
     assert "拒绝启动" in str(exc.value)
 
 
-def test_local_dev_without_password_still_starts(monkeypatch, caplog):
+def test_local_dev_without_password_still_starts(monkeypatch, caplog, tmp_path):
+    monkeypatch.setenv("SS_DB_PATH", str(tmp_path / "t.db"))   # 同上：避开 /app
     """本地开发（public_host 还是占位域）不该被拦——否则跑不起来。"""
     import api.main as api_main
 

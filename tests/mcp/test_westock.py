@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import json as _json          # `post(..., json=…)` 的参数名会遮蔽模块名，函数内要用别名
 from datetime import datetime
+import os
 import shutil
 import subprocess
 import threading
@@ -417,8 +418,17 @@ def _run_script(tmp_path, stub):
            "--client-cache", str(tmp_path / "client.json"),
            "--session-cache", str(tmp_path / "session.json"),
            "--stamp", str(tmp_path / "stamp"), "--min-interval-ms", "0"]
+    # PATH 必须包含**当前这个 node 所在的目录**（2026-11-28）。
+    # 原先硬编码 `/usr/local/bin:/usr/bin:/bin`：`needs_node` 用的是
+    # `shutil.which("node")`（读当前进程的 PATH，找得到 nvm 里的 node），
+    # 而子进程用硬编码 PATH（找不到）—— **判断条件和执行条件不一致**，
+    # 结果是在装了 nvm 的机器上这些用例必然失败，看起来像脚本坏了。
+    _node = shutil.which("node")
     env = {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "PATH": os.pathsep.join(filter(None, [
+            os.path.dirname(_node) if _node else None,
+            "/usr/local/bin", "/usr/bin", "/bin",
+        ])),
         "HOME": str(tmp_path),
         "WB_AUTH_BASE": stub.base,
         "WB_PROXY_BASE": stub.proxy,

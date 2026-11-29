@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import os
+
+import pytest
 import subprocess
 import sys
 import time
@@ -46,15 +48,28 @@ sys.exit(0 if worker.is_alive() else 2)
 """
 
 
+#: 这条测试的 `cwd`/`PYTHONPATH` 写死容器里的 `/app`（镜像的 WORKDIR）。
+#: 在宿主机上跑没有这个目录，`subprocess.run(cwd="/app")` 直接抛
+#: FileNotFoundError —— 那不是"产品坏了"，是"这条测试只能在镜像里跑"。
+#: 2026-11-30：它一直在宿主机上红着，于是真正的「容器秒退」信号会
+#: 被淹在一条永远红的测试里（狼来了）。
+_APP_DIR = Path("/app")
+
+
+@pytest.mark.skipif(
+    not _APP_DIR.is_dir(),
+    reason="进程级冒烟只能在容器里跑（cwd/PYTHONPATH 是镜像的 /app）",
+)
 def test_agent_main_starts_and_writes_heartbeat(tmp_path):
     db = tmp_path / "boot.db"
     env = dict(os.environ)
-    env.update({"PYTHONPATH": "/app", "SS_DB_PATH": str(db), "NTFY_TOKEN": "smoke"})
+    env.update({"PYTHONPATH": str(_APP_DIR), "SS_DB_PATH": str(db),
+                "NTFY_TOKEN": "smoke"})
     # **超时要给足**：`agent.main()` 的启动路径要真的 import 一整套依赖（sqlite、
     # httpx、notify、agent 包……）。实测干净环境约 11 秒，CI 机器负载高时更久。
     # 原先 PROBE 内部只等 20 秒、subprocess 60 秒——机器一忙就假绿变假红，
     # 而这条恰恰是**唯一**能抓住「容器秒退/心跳没起」的测试，不能靠运气通过。
     out = subprocess.run([sys.executable, "-c", PROBE, str(db)], capture_output=True,
-                         text=True, timeout=180, env=env, cwd="/app")
+                         text=True, timeout=180, env=env, cwd=str(_APP_DIR))
     assert out.returncode == 0, f"agent 进程没起来：{out.stdout}{out.stderr[-800:]}"
     assert "budget_exhausted" in out.stdout, "心跳 detail 没有 budget_exhausted（规则 3 抑制读不到）"

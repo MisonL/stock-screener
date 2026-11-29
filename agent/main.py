@@ -1064,6 +1064,15 @@ def main(conn_factory=None, clock=None, every_s: int = 30) -> None:
     import os as _os
 
     _setup_logging()
+    # 交易日历过期不会报错，只会把"工作日的法定假日"当交易日空跑（v0.2.170）
+    try:
+        from core.clock import calendar_stale_reason as _stale
+
+        _why = _stale((clock or SystemClock()).now())
+        if _why:
+            logging.getLogger("agent").warning("交易日历：%s", _why)
+    except Exception:                                  # noqa: BLE001 —— 提醒不能挡住启动
+        pass
 
     from core.db import make_conn_factory as _mcf
     from core.config import load_config as _lc

@@ -185,3 +185,26 @@ def test_all_four_http_exits_read_direct_connection(monkeypatch):
 
     monkeypatch.setattr(H, "_DIRECT_CACHE", True)
     _check_all(False)
+
+
+def test_call_audit_list_is_bounded():
+    """**`Http.calls` 在生产里是无限增长的**（v0.2.170）。
+
+    这个列表只给测试断言间隔用（`gaps()` / `call_count_for`），生产里没人读，
+    却对**每一次**上游请求 append 一份完整 URL 和 headers 副本。jobs 容器长期
+    驻留：池内 3–5s、板块 15s、全市场 30s，一天几万条，跑到下次部署前能攒到
+    几十万条、几十 MB，且永不回收。
+    """
+    import httpx
+
+    from core.http import Http
+
+    h = Http({}, transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"x")))
+    try:
+        for i in range(h._MAX_CALLS + 500):
+            h.get(f"https://hq.sinajs.cn/list=sh60051{i % 10}", scope="pool")
+        assert len(h.calls) <= h._MAX_CALLS, f"审计列表没有上限：{len(h.calls)}"
+        # 裁剪不能把"最近一次"裁掉——测试都靠 calls[-1] 断言
+        assert "sh60051" in h.calls[-1].url
+    finally:
+        h.client.close()

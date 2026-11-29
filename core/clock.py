@@ -149,6 +149,34 @@ builtin_holidays: frozenset[int] = frozenset(
 )
 
 
+#: 内置节假日表覆盖到的最后一天。**过了这天，所有工作日都会被当成交易日。**
+CALENDAR_LAST_HOLIDAY = max(builtin_holidays) if builtin_holidays else 0
+#: 提前多久开始提醒。留够时间走完"等国务院办公厅公布 → 补表 → 发版"。
+CALENDAR_WARN_FROM = 20270701
+
+
+def calendar_stale_reason(now) -> str | None:
+    """内置交易日历是不是快过期了 / 已经过期了；返回原因，否则 `None`。
+
+    **过期不报错、只静默跑错**（v0.2.170）：`is_trading_day()` 的判据是
+    「周一至周五 且 不在 `builtin_holidays` 里」。表只填到 2027 年，
+    2028 年起元旦/春节/清明/劳动节/端午/中秋/国庆这些**工作日里的假**会被
+    当成正常交易日：jobs 照常开盘扫描、跑 EOD、agent 照常跑回合烧预算，
+    推出来的却是「无行情」的空转，而且日志里一个字都不会提。
+
+    调用方在进程启动时打一条 warning 即可，不影响任何判定。
+    """
+    day = getattr(now, "date", lambda: now)()
+    ymd = int(day.strftime("%Y%m%d"))
+    if ymd > CALENDAR_LAST_HOLIDAY:
+        return (f"内置节假日表只到 {CALENDAR_LAST_HOLIDAY}，今天 {ymd} 已经超出："
+                f"工作日的法定假日会被当成交易日（开盘扫描/EOD/回合都会空跑）")
+    if ymd >= CALENDAR_WARN_FROM:
+        return (f"内置节假日表只到 {CALENDAR_LAST_HOLIDAY}，今天 {ymd} 已进入该边界："
+                f"请按新年度的国办发明电补表后再发版")
+    return None
+
+
 @functools.lru_cache(maxsize=1)
 def _default_session() -> tuple[str, str]:
     """`config/markets.yaml` 的时段常量（spec §6.4 的冻结时刻，收盘 14:57 不是 15:00）。

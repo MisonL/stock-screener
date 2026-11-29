@@ -157,8 +157,14 @@ class Http:
         ua: str = BROWSER_UA,
         on_request: Callable[[str], None] | None = None,
     ):
+        self._MAX_CALLS = 5000
         self._limiters = limiters
         self._on_request = on_request
+        # **只保留最近 `_MAX_CALLS` 条**（v0.2.170）：这个列表是给测试断言间隔
+        # 用的（`gaps()` / `call_count_for`），生产里没人读，却对**每一次**上游请求
+        # 都 append 一份完整 URL 和 headers 副本。jobs 容器是长期驻留的：
+        # 池内 3–5s、板块 15s、全市场 30s，一天就是几万条，跑到下次部署前
+        # 能攒到几十万条、几十 MB，且永不回收。
         self.calls: list[HttpCall] = []
         self.client = httpx.Client(
             # §6.2：永不读代理环境变量。**值来自 `strategy.direct_connection`**
@@ -188,6 +194,9 @@ class Http:
             self.calls.append(
                 HttpCall(url=url, family=family, scope=scope, ts_mono=ts_mono, headers=dict(headers or {}))
             )
+            if len(self.calls) > self._MAX_CALLS:
+                # 一次砍掉 20%：避免每 append 一次就 memmove 整个列表
+                del self.calls[: self._MAX_CALLS // 5]
             try:
                 resp = self.client.get(url, headers=headers)
             except httpx.TimeoutException as exc:

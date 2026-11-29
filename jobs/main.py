@@ -912,6 +912,21 @@ def _setup_logging() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _warn_if_calendar_stale() -> None:
+    """**内置交易日历过期不报错、只静默跑错**（v0.2.170）。
+
+    `is_trading_day()` 判据是「周一至周五 且 不在 `builtin_holidays` 里」，
+    而表只填到 2027 年。2028 年起，元旦/春节这些**落在工作日的假**会被当成
+    正常交易日：开盘扫描、EOD、agent 回合全部照跑，推出来的是空转，
+    日志里一个字都不提。启动时吼一声，别让它悄悄发生。
+    """
+    from core.clock import calendar_stale_reason
+
+    reason = calendar_stale_reason(SystemClock().now())
+    if reason:
+        logging.getLogger("jobs").warning("交易日历：%s", reason)
+
+
 def main() -> int:                                  # pragma: no cover - 进程入口
     from core.config import load_config
     from core.db import connect, migrate
@@ -925,6 +940,7 @@ def main() -> int:                                  # pragma: no cover - 进程�
     _install_stack_dump()
     cfg = load_config(Path("config"))
     _warn_if_placeholder_config(cfg)
+    _warn_if_calendar_stale()
     conn = connect()
     migrate(conn)
     clock = SystemClock()

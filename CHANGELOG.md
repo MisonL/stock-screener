@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.2.171] - 2026-11-29
+
 ###改进（LLM 配置错误在启动期就喊出来）
 
 - 仓库默认 `config/llm.yaml` 的 `base_url` 是 `https://api.example.com/v1`

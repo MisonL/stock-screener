@@ -1,0 +1,13 @@
+-- `push_log` 补发计数（v0.2.174）。
+--
+-- 生产实测：`push_log` 里 28 条 `status='failed'` 的通知**永远不会被重试**——
+-- 其中 17 条是 disk_p1/disk_p2（磁盘涨到 85% 那两天的告警），6 条是
+-- `push_channel_down`（通道宕了本身也发不出去）。也就是说：最需要送达的那批
+-- 告警，恰好一条都没到手机上。
+--
+-- 送不出去的原因分两类，必须分开对待：
+--   · 通道永久的"压制"（日上限/去抖）→ 记为 `suppressed`，**不该重试**；
+--   · ntfy 瞬时故障（5xx/连接失败）→ 记为 `failed`，**应该重试**。
+--
+-- 这一列记录已补发次数，用于封顶（默认 3 次），也便于排障时看出"试过几次"。
+ALTER TABLE push_log ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;

@@ -263,6 +263,27 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 except Exception:                      # noqa: BLE001 —— 告警失败不能再抛
                     logging.getLogger("jobs").exception("清理失败的告警也没发出去")
 
+    def push_retry_job():
+        """**补发送失败的通知**（v0.2.174）。
+
+        生产实测 `push_log` 里 28 条 `failed` 永远不会被重试，其中 17 条是磁盘
+        P1/P2、6 条是 `push_channel_down`——最需要送达的告警恰好一条没到手机上。
+        `suppressed`（日上限/去抖主动压制）不在此列：那些重发就是刷屏。
+
+        补发不重跑 LLM，正文就在 `push_log.body` 里，按 `kind` 还原标题即可。
+        与磁盘巡检同频（10 分钟）：ntfy 短暂抽风通常几分钟内就恢复。
+        """
+        if dispatcher is None:
+            return 0
+        from notify.retry import retry_failed
+
+        try:
+            out = retry_failed(conn, dispatcher.ntfy, cfg, clock, secret=dispatcher.secret)
+        except Exception:                              # noqa: BLE001 —— 调度任务不能死
+            log.warning("告警补发失败", exc_info=True)
+            return 0
+        return out.get("recovered", 0)
+
     def disk_job():
         """每 10 分钟查一次宿主机磁盘水位。
 
@@ -412,6 +433,8 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                     id="cleanup", **JOB_DEFAULTS)
     # 磁盘巡检**每 10 分钟**，与交易日/盘中窗口无关（磁盘不看开市）
     sched.add_job(disk_job, "interval", minutes=10, id="disk", **JOB_DEFAULTS)
+    # 告警补发与磁盘巡检同频：ntfy 短暂抽风通常几分钟内恢复，拖久了通知就过期了
+    sched.add_job(push_retry_job, "interval", minutes=10, id="push_retry", **JOB_DEFAULTS)
     # 15:30 归档 `agent_turn`（90 天前移到 archive 表，不删）。**不注册就永远不跑**：
     # 批1 的 cleanup 不管这张表，回合表会无限增长
     sched.add_job(archive_job, CronTrigger(hour=15, minute=30, day_of_week="mon-fri",

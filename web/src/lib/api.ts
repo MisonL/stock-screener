@@ -20,7 +20,13 @@ async function httpError(path: string, resp: Response): Promise<Error> {
   } catch {
     // 不是 JSON（网关错误页、空 body）：保持 detail 为空
   }
-  return new Error(detail ? `${path} → ${resp.status}：${detail}` : `${path} → ${resp.status}`);
+  const err = new Error(
+    detail ? `${path} → ${resp.status}：${detail}` : `${path} → ${resp.status}`,
+  ) as Error & { status?: number };
+  // 挂上状态码：调用方需要区分"目标不存在"(404) 与"真的失败"(5xx)，
+  // 靠解析消息字符串太脆。
+  err.status = resp.status;
+  return err;
 }
 
 export async function getJson<T>(path: string): Promise<T> {
@@ -35,6 +41,16 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+  if (!resp.ok) throw await httpError(path, resp);
+  return (await resp.json()) as T;
+}
+
+/**
+ * DELETE 的封装。写操作与读操作走同一套错误处理 ——
+ * 否则手写的 `fetch` 会把后端 `detail` 丢掉，页面只剩一个 400。
+ */
+export async function deleteJson<T>(path: string): Promise<T> {
+  const resp = await fetch(path, { method: "DELETE", headers: { Accept: "application/json" } });
   if (!resp.ok) throw await httpError(path, resp);
   return (await resp.json()) as T;
 }

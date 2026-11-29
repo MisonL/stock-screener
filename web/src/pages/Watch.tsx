@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { getJson, postJson, usePoll } from "../lib/api";
+import { deleteJson, getJson, postJson, usePoll } from "../lib/api";
 import { colorVar } from "../lib/colors";
 import { Link } from "../components/Link";
 import { ErrorNote, Loading } from "../components/Status";
@@ -98,19 +98,10 @@ export function Watch() {
   // 不必等下一个周期（否则「已删除」和列表不一致会持续 3 秒）。
   const remove = async (c: string) => {
     try {
-      const r = await fetch(`/api/watch/${encodeURIComponent(c)}`, { method: "DELETE" });
-      if (r.status === 404) {
-        // 目标本来就不在 —— 不是"失败"，也不是"已删除"。
-        // 三种结论必须分开说，否则读者不知道要不要再操作一次。
-        setMsg(`${c} 不在自选里（可能已被删除）`);
-        setPendingDel((xs) => (xs.includes(c) ? xs : [...xs, c]));
-        setBump((n) => n + 1);
-        return;
-      }
-      if (!r.ok) {
-        setMsg(`删除 ${c} 失败（HTTP ${r.status}）—— 它可能还在列表里`);
-        return;
-      }
+      // 走 `deleteJson` 而不是手写 fetch（2026-11-29）：手写的那份不读后端
+      // `detail`，页面上只剩「HTTP 400」，读者看不出是同源校验被拒、
+      // 还是这只票有问题。写操作与读操作要用同一套错误处理。
+      await deleteJson(`/api/watch/${encodeURIComponent(c)}`);
       setMsg(`已删除 ${c}`);
       setPendingDel((xs) => (xs.includes(c) ? xs : [...xs, c]));
       // 同时从「本地已加入」里移除（Codex 2026-11-28 P2）：
@@ -121,6 +112,15 @@ export function Watch() {
       wantOk.current = okSeq + 1;      // 等删除之后的那次成功
       setBump((n) => n + 1);
     } catch (err) {
+      const status = (err as Error & { status?: number }).status;
+      if (status === 404) {
+        // 目标本来就不在 —— 不是"失败"，也不是"已删除"。
+        // 三种结论必须分开说，否则读者不知道要不要再操作一次。
+        setMsg(`${c} 不在自选里（可能已被删除）`);
+        setPendingDel((xs) => (xs.includes(c) ? xs : [...xs, c]));
+        setBump((n) => n + 1);
+        return;
+      }
       setMsg(`删除 ${c} 失败：${String(err)} —— 它可能还在列表里`);
     }
   };

@@ -920,11 +920,15 @@ def test_watch_add_rejects_non_ascii_code(api, CFG):
         async with api() as client:
             return await client.post("/api/watch", json={"code": code}, headers=hdr)
 
-    for bad in ("sh6005\n19", "      ", "abc def", "sh600519;drop", "中文代码", "a" * 30):
+    # 裸六位也在这一组：`classify_market` 对 600519 返回 None（"没有前缀
+    # 就没有市场信息，不要猜"），它会被并进上游请求但永远取不到报价，
+    # 于是这只票的所有告警静默 —— 而用户看到的是「已加入」。
+    for bad in ("sh6005\n19", "      ", "abc def", "sh600519;drop", "中文代码",
+                "a" * 30, "600519", "abcdefgh", "sh6005"):
         r = asyncio.run(post(bad))
         assert r.status_code == 422, f"{bad!r} 被接受了（{r.status_code}），会打进快照 URL"
 
-    for good in ("sh600519", "sz000002", "bj430047", "600519"):
+    for good in ("sh600519", "sz000002", "bj430047"):
         assert asyncio.run(post(good)).status_code == 200, f"{good!r} 应该被接受"
 
 

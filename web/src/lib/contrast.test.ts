@@ -237,4 +237,16 @@ describe("设计令牌对比度（WCAG AA）", () => {
       expect(CSS.includes(cls + " {"), `CSS 里没有 ${cls} 的规则`).toBe(true);
     }
   });
+
+  test("注释不许粘在选择器后面（会把选择器变成后代选择器）", () => {
+    // 2026-11-29：`nav /* 注释 */\ntr.discounted` 解析成
+    // `nav tr.discounted` —— 而真正用到它的 `<tr>` 没有 nav 祖先，
+    // 折半底色从来没生效过。
+    const offenders: string[] = [];
+    CSS.split("\n").forEach((ln) => {
+      const m = /^([a-zA-Z][^{}]*?)\s*\/\*/.exec(ln);
+      if (m && !ln.trim().startsWith("/*")) offenders.push(ln.trim());
+    });
+    expect(offenders, `选择器后面粘了注释：${offenders.join(" | ")}`).toEqual([]);
+  });
 });

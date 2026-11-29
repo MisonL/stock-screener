@@ -92,15 +92,22 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
 
     def tick_job():
         now = clock.now()
+        # **先记「调度还活着」**（2026-11-29，P1）：`tick_last_epoch` 是心跳
+        # 线程判"调度是否在跑"的唯一依据，必须**每次调度都写**，包括非交易
+        # 时段。原先它写在下面那个 early-return 之后，于是收盘后
+        # （15:05 至次日 09:15，约 18 小时）这个值冻住不动，心跳线程会把
+        # 一个**完全正常**的进程判成 stale —— 一旦修好上面那个无条件的
+        # 写者，jobs 容器就会每晚误报 unhealthy。
+        #
+        # 判"调度活着"和判"盘中在算"是两件事：前者看这个 epoch，
+        # 后者看 `tick_last_at`（下面仍然只在盘中写）。
+        state["tick_last_epoch"] = time.time()
         if not _in_session(now) or not is_trading_day(now):
             state["loop_last_tick_at"] = None
             state["tick_last_at"] = None
             return
         tick.tick()
         state["tick_last_at"] = now.isoformat()
-        # 心跳线程用 epoch 判"调度是否还在跑"：ISO 字符串还要解析时区，
-        # 而这里每秒钟都在写，用数字最省。
-        state["tick_last_epoch"] = time.time()
         # **loop 标记必须反映快照循环，不是 tick 自己**：tick 每秒都在空转，
         # 用它当标记会让「快照循环已经卡死」在心跳里显示成「一切正常」。
         epoch = getattr(loops, "last_tick_at", 0.0) if loops is not None else 0.0

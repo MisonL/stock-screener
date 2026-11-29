@@ -317,10 +317,39 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         #
         # 一条脏数据换一个永久故障，且两边都看不出来 —— 这就是要在
         # 入口拦住它的理由。
+        # 字符集只是第一层。**第二层必须问市场分类器**（2026-11-29，P1）：
+        #
+        # 只判 `[A-Za-z0-9]{4,20}` 时，`600519`（裸六位，用户最习惯的写法）、
+        # `abcdefgh`（我在上一版注释里点名要拦的那个）、`sh6005`（截断）
+        # 全都能入库并返回 `{"ok": true}`。
+        #
+        # 它们会被 `jobs/snapshot.py` 原样并进上游请求、上游永远不返回该
+        # key 的报价，于是这只票的 pct/vol/near_extreme/ma20 四类告警
+        # **全部静默**，而 /api/quotes 里也没有它，页面价格列显示「—」。
+        # 用户看到的是"已加入"，然后什么都不会发生 —— 比报错难查得多。
+        #
+        # `classify_market` 的 docstring 明确写着「传六位裸代码（600519）
+        # 返回 None——没有前缀就没有市场信息，不要猜」，正是这里该用的判据。
         if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9]{4,20}", code):
             raise HTTPException(
                 status_code=422,
                 detail="code 只能是 4-20 位字母或数字（例如 sh600519）")
+        if classify_market(code) is None:
+            raise HTTPException(
+                status_code=422,
+                detail=("code 无法识别市场：要带交易所前缀，"
+                        "例如 sh600519 / sz000001 / bj430047，"
+                        "不能只写 600519"))
+        # 分类器只判**前缀**，不判长度：`sh6005`（4 位数字）会被
+        # `rest.startswith("600")` 认成 cn_main。但 A 股代码是 6 位，
+        # 截断的 `sh6005` 永远取不到报价 —— 与裸六位同一个下场。
+        # 这里只对 A 股三个交易所（sh/sz/bj）要求 6 位数字；
+        # 板块 `pt` 与港股 `hk` 的位数规则不同，交给分类器。
+        if code[:2].lower() in ("sh", "sz", "bj") and not re.fullmatch(
+                r"[a-z]{2}\d{6}", code):
+            raise HTTPException(
+                status_code=422,
+                detail=f"code 格式不对：{code[:2]} 后面必须是 6 位数字（例如 sh600519）")
 
         note = body.get("note")
         pct = body.get("pct_threshold")

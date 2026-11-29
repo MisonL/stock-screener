@@ -1915,3 +1915,31 @@ def test_every_health_write_goes_through_the_freshness_check():
             if "heartbeat_is_fresh" not in window:
                 offenders.append(f"第 {i + 1} 行：{ln.strip()}")
     assert not offenders, "有地方无条件刷新健康文件，会绕过心跳判据：\n" + "\n".join(offenders)
+
+
+def test_tick_epoch_updates_outside_trading_hours():
+    """非交易时段也必须刷新 `tick_last_epoch`（2026-11-29，P1）。
+
+    `tick_last_epoch` 是心跳判"调度是否在跑"的唯一依据。原先它写在
+    `if not _in_session(now): return` **之后**，于是收盘后（15:05 至
+    次日 09:15，约 18 小时）这个值冻住 —— 一旦另一个无条件写者被修掉，
+    一个**完全正常**的进程会每晚被判成 stale、容器误报 unhealthy。
+
+    判"调度活着"和判"盘中在算"是两件事。
+    """
+    import re
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent.parent / "jobs" / "main.py").read_text(
+        encoding="utf-8")
+    # tick_job 里：`tick_last_epoch = ...` 必须出现在 `_in_session` 判断之前
+    body = src[src.index("    def tick_job():"):src.index("    def heartbeat_job():")]
+    # 必须找**赋值**，不是关键词 —— 函数上方的注释里写着 tick_last_epoch，
+    # 第一版按 `index("tick_last_epoch")` 找，永远落在注释上，注入时不红。
+    m_epoch = re.search(r'^\s*state\["tick_last_epoch"\]\s*=', body, re.M)
+    assert m_epoch, "tick_job 里没有写 tick_last_epoch"
+    i_epoch = m_epoch.start()
+    i_session = body.index("_in_session(now)")
+    assert i_epoch < i_session, (
+        "tick_last_epoch 写在 _in_session 判断之后 —— 非交易时段会整夜冻结，"
+        "心跳线程会把正常进程判成 stale")

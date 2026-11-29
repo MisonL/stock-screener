@@ -183,15 +183,23 @@ nav {
   padding: 0 4px env(safe-area-inset-bottom, 0);
 }
 nav::-webkit-scrollbar { display: none; }
-nav /* A 组已折半的行：底色与卡片区分开（原先只在 JSX 里 inline 设色） */
+/* A 组已折半的行：底色与卡片区分开（原先只在 JSX 里 inline 设色）。
+   ⚠️ 2026-11-29：这段注释原先写在 `nav` 后面，postcss 解析出的选择器是
+   `nav tr.discounted, li.discounted` —— 而 Pool 里的 `<tr className="discounted">`
+   **没有 nav 祖先**，于是折半底色从来没生效过，折半行和普通行长得一模一样，
+   而总分已经是折半后的值，读者会横向直接比。 */
 tr.discounted, li.discounted { background: var(--row-discounted); }
 
-button {
+/* **必须是 `nav button`**（2026-11-29）：原先写成裸 `button`，与文件后半段
+   那条通用 `button`（padding 6px 12px / border 1px / radius 8px）同特异性，
+   后者胜出 —— 手机端导航实测高 35.7px，不是这里写的 44px。
+   桌面端因为 `@media` 里的 `nav button`（0,1,1）特异性更高没受影响，
+   所以这条修复**只在桌面生效、手机端从未生效**，而两处都不报错。
+
+   高度 44px 是 WCAG 2.5.5 AAA 的触控目标下限。表格里的小按钮保持紧凑
+   （24px 已满足 AA 2.5.8）。 */
+nav button {
   flex: 0 0 auto; min-width: 64px;
-  /* 高度 44px（WCAG 2.5.5 AAA 的触控目标下限）。
-     原先 padding 10/8 + 13px 行高 = 38px —— 超过 AA(2.5.8) 的 24px
-     但没到 AAA。导航是触控频率最高的元素，这里补齐；
-     表格里的小按钮保持紧凑（24px 已满足 AA）。 */
   padding: 14px 8px 12px; border: 0; background: transparent;
   font: inherit; font-size: 13px; color: var(--ink-2);
   border-top: 2px solid transparent; cursor: pointer;

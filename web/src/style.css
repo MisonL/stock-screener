@@ -19,12 +19,78 @@
   /* 折半行底色（2026-11-28）：原先写在 JSX 的 inline style 里，
      深色模式下会僵住 —— 颜色必须走令牌，主题才能整体切换。 */
   --row-discounted: #f1f3f4;
+
+  /* ---- 以下为深色模式补的令牌（2026-11-29）----
+     加主题最容易翻车的地方不是"改主色"，而是散落在各处的
+     hover 底色、徽章底色、错误框底色 —— 它们在亮色下几乎看不出存在，
+     切到深色就变成一块块白斑。所以先把它们全部收进令牌，
+     再给一份深色值。**组件里不该再出现字面色值。** */
+  --hover: var(--hover);              /* 行/按钮 hover 底色 */
+  --accent-strong: #0b57d0;      /* 选中态的文字（比 --accent 深一档） */
+  --accent-border: #a8c7fa;      /* 选中态的边框 */
+  --badge-bg: #eef1f5;           /* 普通徽章底 */
+  --badge-ink: #4e5257;          /* 普通徽章字 */
+  --ok-bg: #e6f4ea;              /* 成功徽章底 */
+  --ok-ink: #0f6b2f;             /* 成功徽章字 */
+  --bad-bg: #fce8e6;             /* 失败徽章/错误框底 */
+  --bad-ink: #b3261e;            /* 失败徽章字 */
+  --err-code: #5f1d17;           /* 错误框里的原始错误文本 */
+  --code-bg: #ffffff;            /* `<pre>` 底色：深色下要跟卡片再分开一档 */
   /* 间距与圆角统一走这里，避免每个 class 各写一套数值 */
   --gap: 12px;
   --pad: 14px;
   --radius: 10px;
   --shadow: 0 1px 2px rgba(27, 31, 36, .06), 0 1px 3px rgba(27, 31, 36, .04);
+  /* 声明"本页支持两种配色"（2026-11-29）：浏览器据此决定原生控件
+     （`<select>` 下拉、滚动条、日期选择器、自动填充底色）用哪套配色。
+     不加这一条，深色模式下 `<select>` 的文字会继承浅色的 --ink，
+     而下拉列表底还是浏览器默认的白色 —— 浅字浅底，实测对比度 **1.21**。
+     这类问题在 CSS 里看不出来，只有渲染后才暴露。 */
+  color-scheme: light dark;
 }
+/* ---- 深色模式（2026-11-29）------------------------------------------
+   跟随系统设置（`prefers-color-scheme`），不额外做一个手动开关 ——
+   面板是给自己看的工具，跟随系统就是最少操作的那个选项。
+
+   **只换令牌，不改任何组件规则**：这一轮把散落的 hover / 徽章 /
+   错误框底色全部收进了变量，所以深色只需要这一块。
+   任何组件里再写字面色值，深色就会露出一块白斑 —— 这是加主题时
+   最常见的翻车方式，比"主色不好看"难查得多。
+
+   红涨绿跌的口径不变，只调整明度：深色背景上 `#d93025` 太暗、
+   压在 `#0d1117` 上对比度不足，换成更亮的一档。语义不能变
+   （同一屏红绿含义不一致是最难用的"特性"）。 */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --card: #161b22;
+    --line: #30363d;
+    --line-strong: #484f58;
+    --ink: #e6edf3;
+    --ink-2: #b1bac4;
+    --flat: #8b949e;
+    --up: #f85149;
+    --up-text: #ff7b72;
+    --down: #3fb950;
+    --accent: #58a6ff;
+    --accent-soft: #1f2d3d;
+    --accent-strong: #79c0ff;
+    --accent-border: #1f6feb;
+    --hover: #1c2128;
+    --badge-bg: #21262d;
+    --badge-ink: #b1bac4;
+    --ok-bg: #12261e;
+    --ok-ink: #56d364;
+    --bad-bg: #2d1618;
+    --bad-ink: #ff7b72;
+    --err-code: #ffa198;
+    --row-discounted: #21262d;
+    --code-bg: #0b0f14;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .4), 0 1px 3px rgba(0, 0, 0, .3);
+  }
+
+}
+
 * { box-sizing: border-box; }
 body {
   margin: 0;
@@ -61,9 +127,9 @@ h2:first-child { margin-top: 4px; }
 h3 { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 16px 0 8px; }
 section > p { margin: 6px 0; }
 .statusbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
-.badge { padding: 3px 9px; border-radius: 10px; background: #eef1f5; color: #4e5257; font-size: 12px; }
-.badge.ok { background: #e6f4ea; color: #0f6b2f; }
-.badge.bad { background: #fce8e6; color: #b3261e; }
+.badge { padding: 3px 9px; border-radius: 10px; background: var(--badge-bg); color: var(--badge-ink); font-size: 12px; }
+.badge.ok { background: var(--ok-bg); color: var(--ok-ink); }
+.badge.bad { background: var(--bad-bg); color: var(--bad-ink); }
 .list { list-style: none; padding: 0; margin: 0; }
 .list {
   list-style: none; padding: 0; margin: 0 0 var(--gap);
@@ -80,7 +146,7 @@ section > p { margin: 6px 0; }
 /* 只有真的可点的行才给手型：原来所有 li 都挂了 cursor:pointer，
    但多数行整行点不动（只有代码那三个字是链接），手势在骗人 */
 .list li[onclick], .list li.clickable { cursor: pointer; }
-.list li[onclick]:hover, .list li.clickable:hover { background: #f6f8fa; }
+.list li[onclick]:hover, .list li.clickable:hover { background: var(--hover); }
 .list li:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 table {
   width: 100%; border-collapse: collapse;
@@ -90,15 +156,15 @@ table {
 }
 thead th {
   position: sticky; top: 0; z-index: 1;
-  background: #f6f8fa; color: var(--ink-2);
+  background: var(--hover); color: var(--ink-2);
   font-weight: 600; font-size: 12px;
 }
 th, td { text-align: right; padding: 9px 12px; border-bottom: 1px solid var(--line); }
 th:first-child, td:first-child { text-align: left; }
 tbody tr:last-child td { border-bottom: 0; }
-tbody tr:hover { background: #f6f8fa; }
+tbody tr:hover { background: var(--hover); }
 .muted { color: var(--flat); }
-pre { background: var(--card); padding: 12px; overflow-x: auto; border: 1px solid var(--line); }
+pre { background: var(--code-bg); padding: 12px; overflow-x: auto; border: 1px solid var(--line); }
 /* ---- 导航 -----------------------------------------------------------
    手机：底部横排。**必须能横向滚动** —— 9 个入口挤进 390px 时每个只有
    43px，「观察池」三个字会被压成两行或截断。
@@ -125,7 +191,7 @@ button {
   border-top: 2px solid transparent; cursor: pointer;
   white-space: nowrap;
 }
-nav button:hover { color: var(--ink); background: #f6f8fa; }
+nav button:hover { color: var(--ink); background: var(--hover); }
 nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 nav button.active { color: var(--up-text); border-top-color: var(--up); font-weight: 600; }
 
@@ -144,7 +210,7 @@ nav button.active { color: var(--up-text); border-top-color: var(--up); font-wei
   }
   nav button.active {
     border-left-color: var(--up); color: var(--up-text);
-    background: #f6f8fa; border-radius: 0 8px 8px 0;
+    background: var(--hover); border-radius: 0 8px 8px 0;
   }
   /* 桌面：给侧栏让位，并去掉底部原本留给固定导航的 80px */
   body { padding-left: 168px; }
@@ -157,17 +223,24 @@ a:hover { text-decoration: underline; }
 a:focus-visible, button:focus-visible, select:focus-visible, input:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
+/* 原生控件显式跟随令牌（兜底）：即使浏览器不认 `color-scheme`，
+   `<select>` 的下拉列表也不会变成浅字浅底。 */
+select, input, textarea {
+  background: var(--card); color: var(--ink); border-color: var(--line-strong);
+}
+option { background: var(--card); color: var(--ink); }
+
 button {
   font: inherit; cursor: pointer;
   padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: 8px;
   background: var(--card); color: var(--ink);
   transition: background-color .12s ease, border-color .12s ease;
 }
-button:hover:not(:disabled) { background: #f6f8fa; border-color: #b9c0c8; }
+button:hover:not(:disabled) { background: var(--hover); border-color: var(--line-strong); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 /* 页面内的切换组（周期/复权）用选中态，原来没有样式，点了看不出反应 */
 .statusbar button.active {
-  background: var(--accent-soft); border-color: #a8c7fa; color: #0b57d0; font-weight: 600;
+  background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-strong); font-weight: 600;
 }
 input, select {
   font: inherit; padding: 6px 10px;
@@ -178,9 +251,9 @@ input, select {
 .logfilter input { font: inherit; padding: 4px 8px; }
 .list li.logturn { display: block; cursor: default; }
 .loghead { display: flex; align-items: center; gap: 8px; font-size: 13px; }
-.badge.logbadge-ok { background: #e6f4ea; color: var(--down); font-weight: 600; }
-.badge.logbadge-quiet { background: #f1f3f4; color: var(--flat); font-weight: 600; }
-.badge.logbadge-bad { background: #fce8e6; color: var(--up); font-weight: 600; }
+.badge.logbadge-ok { background: var(--ok-bg); color: var(--down); font-weight: 600; }
+.badge.logbadge-quiet { background: var(--row-discounted); color: var(--flat); font-weight: 600; }
+.badge.logbadge-bad { background: var(--bad-bg); color: var(--up); font-weight: 600; }
 .logbody { margin-top: 4px; font-size: 13px; }
 .logbody > div { padding: 1px 0; }
 /* S-A11：手机优先，< 640px 单列 */
@@ -219,11 +292,11 @@ input, select {
   padding: 10px 12px;
   margin: 6px 0 12px;
   border-left: 3px solid var(--up);
-  background: #fce8e6;
+  background: var(--bad-bg);
   border-radius: 4px;
   font-size: 13px;
 }
-.errbox code { font-size: 12px; color: #5f1d17; word-break: break-all; }
+.errbox code { font-size: 12px; color: var(--err-code); word-break: break-all; }
 .errbox .muted { font-size: 12px; }
 
 .empty { padding: 14px 8px; text-align: center; font-size: 13px; }
@@ -235,7 +308,7 @@ input, select {
 .indexpct { font-size: 12px; font-variant-numeric: tabular-nums; }
 
 /* ---- 列表选中态 ----------------------------------------------------- */
-.list li.selected { background: #e8f0fe; }
+.list li.selected { background: var(--accent-soft); }
 
 /* ---- 图表 ------------------------------------------------------------
    `viewBox` 只定义坐标系，不给 width/height 时浏览器按容器宽度缩放。

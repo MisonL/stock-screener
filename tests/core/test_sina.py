@@ -135,3 +135,67 @@ def test_sector_move_can_actually_fire(sina_sector):
     dets = eval_sector(ring, [dataclasses.replace(row, chg=3.0)], t0, _P())
     assert dets and dets[0].kind == "sector_move", (
         "成分股数够了、涨幅也过阈值，仍然没产出板块异动")
+
+
+# ---- v0.2.166：数据源的两个"静默成功" --------------------------------------
+
+def test_tencent_invalid_timestamp_returns_none_not_raise():
+    """**非法日期不能抛裸 ValueError**。
+
+    腾讯快照第 31 列是 `YYYYMMDDHHMMSS`。原来只挡了"非数字/太短"，
+    挡不住"14 位但日期非法"（`20260230000000` 这种 2 月 30 日）。
+    `strptime` 抛的是**裸 ValueError**，而 `registry._call` 只捕
+    `UpstreamError/Blocked/Timeout/ForbiddenHost` —— 这个异常既不切备源、
+    也不记一次失败，直接穿透到 snapshot/eod 的调用方，整轮作废。
+    新浪的 `_ts` 一直是 `except ValueError: None`，两边口径不一致。
+    """
+    from core.datasource.tencent import _ts
+
+    assert _ts("20260230000000") is None, "2 月 30 日应判为坏时间戳"
+    assert _ts("20261301000000") is None, "13 月应判为坏时间戳"
+    assert _ts("20261130100000") is not None, "合法时间戳不该被误伤"
+
+
+def test_empty_snapshot_result_counts_as_failure():
+    """**"200 但一行都没解析出来"不能算成功**。
+
+    上游被限频/WAF 拦、或正文整体变形时常常回 200 + 无效内容，数据源内部
+    返回 `{}`。原来 `record_success()` 无条件调用，把连续失败计数清零 →
+    `upstream_dead` 永远不触发，面板只是变空。只在**要了代码却一行都没有**
+    时判失败；请求本身为空不算。
+    """
+    from core.datasource.registry import SourceRegistry
+
+    class _Silent:
+        def fetch_snapshot(self, codes, scope="pool"):
+            return {}                      # 要了 N 个，一个都没给
+
+    class _Backup:
+        def fetch_snapshot(self, codes, scope="pool"):
+            return {codes[0]: object()}
+
+    class _Health:
+        def __init__(self):
+            self.failures = 0
+
+        def available(self):
+            return True
+
+        def record_success(self):
+            self.failures = 0
+
+        def record_failure(self):
+            self.failures += 1
+
+    health = _Health()
+    r = SourceRegistry(_Silent(), _Backup(), health=health, mono=lambda: 0.0,
+                       force_fallback=False)
+
+    out, _name = r._call("fetch_snapshot", ["sh600519", "sz000001"])
+    assert health.failures == 1, "空结果没被计为失败，upstream_dead 永远不会触发"
+    assert out, "空结果时没有回退到备源"
+
+    # 请求本身就是空的：不该判失败
+    health.failures = 0
+    r._call("fetch_snapshot", [])
+    assert health.failures == 0, "空请求不该算失败"

@@ -76,6 +76,18 @@ class SourceRegistry:
         # 会被记到 pool 上（或被记账白名单跳过），账面永远看不出 eod 花了几次请求
         return self._call("fetch_snapshot", codes, scope=scope)
 
+    @staticmethod
+    def _degenerate(method: str, args: tuple, result) -> bool:
+        """这次调用是不是「问了要东西、却什么都没拿到」。"""
+        if method != "fetch_snapshot" or not args:
+            return False
+        codes = args[0]
+        try:
+            asked = len(codes or ())
+        except TypeError:
+            return False
+        return asked > 0 and not result
+
     def _call(self, method: str, *args, **kwargs):
         if not self.force_fallback and self.health.available():
             started = self._mono()
@@ -84,10 +96,16 @@ class SourceRegistry:
             except (UpstreamError, UpstreamBlocked, UpstreamTimeout, ForbiddenHost):
                 self.health.record_failure()
             else:
-                if self._mono() - started <= SLOW_S:
+                # **"200 但一行都没解析出来"不能算成功**（v0.2.166，审查发现）：
+                # 上游被限频/WAF 拦、或正文整体变形时常常回 200 + 无效内容，
+                # 数据源内部返回 `{}`。原来这里无条件 `record_success()`，
+                # 把连续失败计数清零 → `upstream_dead` 永远不触发，面板只是变空。
+                # 只在**要了代码却一行都没有**时判失败：请求本身为空（无标的）不算。
+                degenerate = self._degenerate(method, args, result)
+                if self._mono() - started <= SLOW_S and not degenerate:
                     self.health.record_success()
                     return result, _name_of(self.primary)
-                self.health.record_failure()      # 慢响应同样算一次失败
+                self.health.record_failure()      # 慢响应或空结果同样算一次失败
 
         result = getattr(self.fallback, method)(*args, **kwargs)
         return result, _name_of(self.fallback)

@@ -1087,6 +1087,16 @@ def main(conn_factory=None, clock=None, every_s: int = 30) -> None:
     conn = conn_factory()
     cfg = _lc()
 
+    # **LLM 没配好别等到第一次调模型才炸**（v0.2.170）：放在 cfg 之后，
+    # 否则 `_lc` 还没导入，异常会被 except 吞掉——看起来"加了检查"其实从不出声。
+    try:
+        from core.config import llm_config_problems as _llm_problems
+
+        for _why in _llm_problems(cfg):
+            logging.getLogger("agent").warning("LLM 配置：%s", _why)
+    except Exception:                                  # noqa: BLE001 —— 提醒不能挡住启动
+        pass
+
     from mcp.westock import WestockMcp
 
     westock = WestockMcp()                       # env 缺失时降级，工具照常返回 mcp_unavailable

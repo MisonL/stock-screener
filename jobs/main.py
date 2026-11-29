@@ -912,6 +912,14 @@ def _setup_logging() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _warn_if_llm_config(cfg) -> None:
+    """**LLM 没配好别等到第一次调模型才炸**（v0.2.170）。"""
+    from core.config import llm_config_problems
+
+    for why in llm_config_problems(cfg):
+        log.warning("LLM 配置：%s", why)
+
+
 def _warn_if_calendar_stale() -> None:
     """**内置交易日历过期不报错、只静默跑错**（v0.2.170）。
 
@@ -940,6 +948,7 @@ def main() -> int:                                  # pragma: no cover - 进程�
     _install_stack_dump()
     cfg = load_config(Path("config"))
     _warn_if_placeholder_config(cfg)
+    _warn_if_llm_config(cfg)
     _warn_if_calendar_stale()
     conn = connect()
     migrate(conn)

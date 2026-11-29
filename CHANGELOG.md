@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+###改进（LLM 配置错误在启动期就喊出来）
+
+- 仓库默认 `config/llm.yaml` 的 `base_url` 是 `https://api.example.com/v1`
+  （RFC 2606 保留域名），`api_key_env` 只是**变量名**、值在环境里。站点漏配时：
+  进程启动、健康检查、选池、推送全都正常，只有 agent 第一次调模型拿到 DNS 失败
+  或 401，而错误信息是 `UpstreamError` 之类——**看不出「你根本没配 LLM」**。
+- → 新增 `core.config.llm_config_problems()`：检查占位域名、密钥变量为空；
+  jobs 与 agent 启动各打一条 warning。
+- agent 侧那条**故意放在 `load_config()` 之后**：先写成放在函数开头，
+  而 `_lc` 那时还没 import，异常被 `except` 吞掉——"加了检查"其实从不出声，
+  正是这类改动最容易犯的错。
+- 新增 4 条用例，变异验证：不查密钥变量 → 1 红。
+  全量 **1634 passed, 3 skipped**。
+
 ## [0.2.170] - 2026-11-29
 
 ###改进（两处「无界增长 / 静默过期」）

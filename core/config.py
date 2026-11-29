@@ -438,3 +438,34 @@ def is_placeholder_host(host: str | None) -> bool:
     if not h:
         return False
     return any(h == d or h.endswith("." + d) for d in _PLACEHOLDER_HOSTS)
+
+
+def llm_config_problems(cfg) -> list[str]:
+    """启动期就能查出来的 LLM 配置问题（返回人话描述，空列表=没问题）。
+
+    **不查的话要到第一次调模型才炸**（v0.2.170）：仓库默认 `config/llm.yaml` 的
+    `base_url` 是 `https://api.example.com/v1`（RFC 2606 保留域名），
+    而 `api_key_env` 只是个**变量名**，值在环境里。站点漏配时，进程启动、
+    健康检查、选池、推送全都正常，只有 agent 第一次调模型拿到 DNS 失败 / 401，
+    而那时错误信息是 `UpstreamError` 之类，看不出「你根本没配 LLM」。
+
+    这里只看两件最能说明问题的事：占位域名、密钥变量为空。
+    """
+    import os
+    from urllib.parse import urlparse
+
+    out: list[str] = []
+    llm = getattr(cfg, "llm", None)
+    base = (getattr(llm, "base_url", "") or "").strip()
+    if base:
+        host = urlparse(base).hostname
+        if is_placeholder_host(host):
+            out.append(
+                f"llm.base_url 仍是占位值 {base}：agent 第一次调模型就会失败"
+                f"（改 config/llm.yaml 或设 LLM_BASE_URL）")
+    env_name = (getattr(llm, "api_key_env", "") or "").strip()
+    if env_name and not (os.environ.get(env_name) or "").strip():
+        out.append(
+            f"llm.api_key_env 指向 `{env_name}`，但环境变量为空/未设置："
+            f"所有回合都会 401（检查 deploy/web.env 或 compose 的 environment）")
+    return out

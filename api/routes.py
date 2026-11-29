@@ -143,7 +143,32 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception):     # pragma: no cover - 兜底
-        return JSONResponse({"detail": str(exc)}, status_code=500)
+        """兜底异常处理：**日志留全栈，响应只给一个可追溯的编号**（2026-11-28）。
+
+        原实现 `{"detail": str(exc)}` 有两个问题：
+
+        1. **信息泄漏**：`str(exc)` 常常带绝对路径、表名、SQL 片段
+           （`sqlite3.OperationalError: no such column: pool.foo`）。面板是
+           公网可达的，这些不该给到浏览器。
+        2. **没有日志**：500 只在浏览器里出现过，服务端一个字都没留 ——
+           运维只能听用户说"出错了"，无从检索。这与看门狗那个 `except: pass`
+           是同一种病：**故障发生了，但没人能看见**。
+
+        改法：生成一个短 id，把它和完整栈写进日志，响应里只回这个 id +
+        一句通用说明。用户报 id，运维 grep 得到全栈。
+        """
+        rid = secrets.token_hex(4)
+        # ⚠️ 必须**显式传 `exc_info=exc`**，不能用 `logging.exception()`：
+        # 后者只在"当前线程有活动异常"时才取得到栈。FastAPI 的兜底 handler
+        # 在异常已被捕获之后调用，那个上下文不一定还在 —— 实测日志里只有
+        # `NoneType: None`，等于**没有堆栈**，比不记还误导（看起来记了）。
+        logging.getLogger("api").error(
+            "未处理异常 [req=%s] %s %s", rid, request.method, request.url.path,
+            exc_info=exc)
+        return JSONResponse(
+            {"detail": f"服务内部错误（编号 {rid}）—— 请把编号告诉维护者，日志里有完整堆栈"},
+            status_code=500,
+        )
 
     # ---- 行情 ------------------------------------------------------------
 

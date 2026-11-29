@@ -838,3 +838,56 @@ def test_settings_reports_corrupt_config_instead_of_empty(api, tmp_path, monkeyp
     r = asyncio.run(run())
     assert r.status_code == 500, f"坏掉的配置返回了 {r.status_code}，页面会显示成空配置"
     assert "解析失败" in r.json()["detail"]
+
+
+def test_unhandled_exception_hides_internals_but_logs_a_trace(api, tmp_db, caplog):
+    """兜底异常：响应脱敏 + 日志留全栈（2026-11-28）。
+
+    原实现 `{"detail": str(exc)}` 有两个问题：
+      1. 信息泄漏 —— `str(exc)` 常带绝对路径、表名、SQL 片段；
+      2. **没有日志** —— 500 只在浏览器出现过，服务端一个字都没留，
+         运维只能听用户说"出错了"，无从检索。
+
+    与看门狗那个 `except: pass` 是同一种病：**故障发生了，但没人能看见**。
+    """
+    import asyncio
+    import logging
+
+    # 让 latest_pool_date 抛一个带敏感内容的异常
+    import api.routes as R
+
+    async def run():
+        app = api()._transport.app
+        # 直接换掉路由函数的依赖：用 monkeypatch 风格临时替换
+        return app
+
+    app = asyncio.run(run())
+    # 通过一个必然抛错的请求触发：非法的 limit 已被 FastAPI 拦住，
+    # 所以这里直接调用 handler 本身来验证行为（不依赖具体路由）。
+    handler = None
+    for h in app.exception_handlers.values():
+        if h.__name__ == "_unhandled":
+            handler = h
+            break
+    assert handler is not None, "没有注册兜底异常处理器"
+
+    class FakeReq:
+        method = "GET"
+        url = type("U", (), {"path": "/api/boom"})()
+
+    with caplog.at_level(logging.ERROR, logger="api"):
+        resp = asyncio.run(handler(FakeReq(), RuntimeError("/app/data/market.db is locked")))
+
+    body = resp.body.decode()
+    assert resp.status_code == 500
+    # 对外：不泄露路径/原始消息
+    assert "market.db" not in body, f"响应里泄露了内部细节：{body}"
+    assert "服务内部错误" in body
+    # 编号必须出现在响应里，运维才能对照
+    import re
+    m = re.search(r"req=|编号 ([0-9a-f]{8})", body)
+    assert m or re.search(r"[0-9a-f]{8}", body), f"响应里没有可追溯的编号：{body}"
+    # 对内：日志里有完整堆栈
+    assert any("未处理异常" in r.message for r in caplog.records), "500 没有写日志"
+    assert any("market.db" in str(r.exc_info) for r in caplog.records if r.exc_info), (
+        "日志里没有原始异常（运维查不到根因）")

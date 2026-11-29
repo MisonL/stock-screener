@@ -451,11 +451,17 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         """`/auth` 要么来自 127.0.0.1（SSH 端口转发），要么带一次性 token（经隧道进来）。"""
         client_ip = request.client.host if request.client else ""
         if client_ip in ("127.0.0.1", "::1"):
+            app.state.auth_pending = {"state": "confirmed"}
+            # **登录成功必须把状态推进到 confirmed**（v0.2.175）：原来
+            # `/api/auth/start` 置 waiting 之后**没有任何地方再改它**，
+            # 于是 `/api/auth/status` 的 `ok = (state == "confirmed")` 恒为 False——
+            # 谁按这个接口轮询都只会一直等下去，拿到的是一个永远不成立的承诺。
             return HTMLResponse(_auth_html(_issue_session()))
         # 用后即焚（pop）：一次性链接被截图/日志泄露后不能再用第二次
         if token:
             exp = app.state.auth_tokens.pop(token, 0)
             if exp > time.time():
+                app.state.auth_pending = {"state": "confirmed"}
                 return HTMLResponse(_auth_html(_issue_session()))
         raise HTTPException(status_code=403, detail="需要本机访问或一次性的 /auth 链接")
 

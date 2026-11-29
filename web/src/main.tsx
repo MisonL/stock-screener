@@ -7,7 +7,6 @@ import { Home } from "./pages/Home";
 import { Quotes } from "./pages/Quotes";
 import { Sector } from "./pages/Sector";
 import { Settings } from "./pages/Settings";
-import { Auth } from "./pages/Auth";
 import { Stock } from "./pages/Stock";
 import { Pool } from "./pages/Pool";
 import { Watch } from "./pages/Watch";
@@ -88,7 +87,6 @@ export function App() {
         {route === "/agent-log" && <AgentLog />}
         {route === "/chat" && <Chat market={shownMarket} />}
         {route === "/settings" && <Settings />}
-        {route === "/auth" && <Auth />}
         {route.startsWith("/stock/") && (
           <Stock code={route.slice("/stock/".length)} market={shownMarket} />
         )}

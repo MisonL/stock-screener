@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+###修复（登录状态机永远到不了 `confirmed`，登录页会一直转圈）
+
+- `/api/auth/start` 把 `auth_pending` 置成 `waiting` 之后，**没有任何地方再改它**，
+  而 `/api/auth/status` 的返回是 `ok = (state == "confirmed")`——谁按这个接口轮询
+  都只会一直等下去，拿到一个**永远不成立的承诺**。
+- 真正在用的是后端登录页（`/auth` 返回的 HTML），它正是靠这个接口判断"已登录"。
+  → 登录成功（本机拿到 session，或一次性 token 校验通过）时把状态推进到 `confirmed`。
+- **顺带删掉一块死代码**：前端 SPA 里也有个 `/auth` 页面（`pages/Auth.tsx`），
+  但后端 `@app.get("/auth")` 把同路径**完全遮蔽**，那个页面从来不会渲染；
+  而且它拿一次性 token 去当 session 轮询，注定 403。
+  删掉 `Auth.tsx` 与路由，`npm run build` 通过（167.81 kB）。
+- 新增 3 条用例（起点是 waiting / 登录后 ok:true / 无 session 一律 403），
+  变异验证：不推进状态 → 1 红。全量 **1649 passed, 3 skipped**。
+
 ## [0.2.174] - 2026-11-29
 
 ###修复（发不出去的告警永远不会重试 → 补发）

@@ -32,8 +32,16 @@ export function Quotes() {
           </thead>
           <tbody>
             {rows.map((q) => {
-              // `prev_close` 缺失时**不说「0.00%」**：那是「没算过」，不是「没涨没跌」。
-              const chg = q.prev_close ? (q.price / q.prev_close - 1) * 100 : null;
+              // **两侧都要判**（2026-11-29）：原先只判 `prev_close`，
+              // 于是 price 为 null -> 0/prev-1 = **-100%**、price 键缺失 ->
+              // **NaN%**、price 为 0（停牌/无效报价）-> -100%。三者在界面上
+              // 都是一个具体的数字并按"跌"着绿，而同一行的价格列显示"—"，
+              // 自相矛盾。同仓 Stock.tsx 早就用 `Number.isFinite` 双侧判过 ——
+              // `/api/quotes` 的行是逐字段透传，这种组合确实会返回。
+              const priceOk = Number.isFinite(q.price) && q.price !== 0;
+              const chg = priceOk && Number.isFinite(q.prev_close) && q.prev_close !== 0
+                ? (q.price / q.prev_close - 1) * 100
+                : null;
               const color = chg === null ? undefined : { color: colorVar(chg) };
               return (
                 <tr key={q.code}>

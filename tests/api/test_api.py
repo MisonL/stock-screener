@@ -897,3 +897,99 @@ def test_unhandled_exception_hides_internals_but_logs_a_trace(api, tmp_db, caplo
     assert any("未处理异常" in r.message for r in caplog.records), "500 没有写日志"
     assert any("market.db" in str(r.exc_info) for r in caplog.records if r.exc_info), (
         "日志里没有原始异常（运维查不到根因）")
+
+
+def test_watch_add_rejects_non_ascii_code(api, CFG):
+    """含换行/空白的 code 必须 422（2026-11-29，P1）。
+
+    原判据只有 `len(code) < 6`，于是 `"sh6005\n19"`、六个空格、
+    `"abcdefgh"` 都能入库。watch_stock 的 code 会被 `jobs/snapshot.py`
+    **原样拼进上游请求 URL**，含换行的值让 httpx 抛 `InvalidURL` ——
+    它不是 `httpx.HTTPError` 子类，`core/http.py` 接不住，最终是
+    每轮 pool 快照全部失败、60 秒后发 P0。
+
+    而写这条数据的请求当时拿到的是 `{"ok": true}`。
+    一条脏数据换一个永久故障，两边都看不出来。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def post(code):
+        async with api() as client:
+            return await client.post("/api/watch", json={"code": code}, headers=hdr)
+
+    for bad in ("sh6005\n19", "      ", "abc def", "sh600519;drop", "中文代码", "a" * 30):
+        r = asyncio.run(post(bad))
+        assert r.status_code == 422, f"{bad!r} 被接受了（{r.status_code}），会打进快照 URL"
+
+    for good in ("sh600519", "sz000002", "bj430047", "600519"):
+        assert asyncio.run(post(good)).status_code == 200, f"{good!r} 应该被接受"
+
+
+def test_watch_add_rejects_malformed_body_as_422_not_500(api, CFG):
+    """畸形请求体是 422，不是 500（2026-11-29）。
+
+    原先直接 `await request.json()`：非法 JSON / 空 body / 数组都会抛到
+    全局兜底 -> 500「服务内部错误」+ 一条未处理异常堆栈。
+    输入错误被呈现成服务坏了。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}", "Content-Type": "application/json"}
+
+    async def run():
+        async with api() as client:
+            return [await client.post("/api/watch", content=body, headers=hdr)
+                    for body in (b"not json", b"", b"[1,2]", b'"hello"')]
+
+    for r in asyncio.run(run()):
+        assert r.status_code == 422, f"畸形 body 返回了 {r.status_code}（应为 422）"
+
+
+def test_watch_add_is_idempotent_and_keeps_existing_config(api, CFG, tmp_db):
+    """重复加入同一只票不能清掉它的 note / pct_threshold（2026-11-29）。
+
+    原先 `INSERT OR REPLACE`：请求体没带的列被写成 NULL，source 被改成
+    'manual'。pct_threshold 是这只票的告警阈值，清掉后回到按市场默认值，
+    界面与接口都不提示。重复加入本应幂等。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    tmp_db.execute(
+        "INSERT INTO watch_stock(code, note, pct_threshold, source, added_at)"
+        " VALUES ('sh600519', '重要', 0.03, 'westock', '2026-01-01T00:00:00+08:00')")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.post("/api/watch", json={"code": "sh600519"}, headers=hdr)
+
+    assert asyncio.run(run()).status_code == 200
+    row = tmp_db.execute(
+        "SELECT note, pct_threshold, source FROM watch_stock WHERE code='sh600519'").fetchone()
+    assert row[0] == "重要", f"重复加入清掉了 note：{row[0]!r}"
+    assert row[1] == 0.03, f"重复加入清掉了阈值：{row[1]!r}"
+
+
+def test_watch_add_rejects_non_positive_threshold(api, CFG):
+    """阈值为 0 或负数必须拒（2026-11-29）。
+
+    `watch_rules` 的判据是 `abs(chg) >= pct_threshold`：阈值 <= 0 时对
+    任何有效行情都成立 —— 这只票每个 tick 都产生信号，不是"更灵敏"，
+    是永远触发。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def run():
+        async with api() as client:
+            return [await client.post("/api/watch",
+                                      json={"code": "sh600519", "pct_threshold": v}, headers=hdr)
+                    for v in (0, -5, -0.01)]
+
+    for v, r in zip((0, -5, -0.01), asyncio.run(run())):
+        assert r.status_code == 422, f"阈值 {v} 被接受了，会让这只票恒触发"

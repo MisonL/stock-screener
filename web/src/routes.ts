@@ -7,16 +7,30 @@ export type Route = (typeof routes)[number];
 /** 当前 URL → 前端路由。`popstate` 与首屏共用这一份，避免两套判断漂移。 */
 export function currentRoute(): string {
   const path = window.location.pathname;
-  if (path.startsWith("/stock/")) return path;
+  // **前缀必须落在路径段边界上**（2026-11-29，审查发现）。
+  //
+  // 原先直接 `path.startsWith("/pool")`，于是任何"以已知路由名开头"的
+  // 未知路径都被改写成那个路由：`/poolish`→`/pool`、`/settings2`→`/settings`、
+  // `/agent-logs`→`/agent-log`、`/chatty`→`/chat`。
+  // 表现与刚修过的"`/log` 静默显示首页"一模一样 —— 拼错或过期的 URL
+  // 渲染成另一个页面，而 `isKnownRoute` 已为真，NotFound 永远不触发。
+  // 判据与后端 `_server_prefixes` 的写法保持一致：等值，或后面紧跟 "/"。
+  const at = (base: string) => path === base || path.startsWith(base + "/");
+
+  // `/stock/{code}` 还要校验代码段非空且不含额外层级：
+  // `/stock/` 会得到空 code、`/stock/sh600519/` 会拼出 `/api/quote/sh600519/`，
+  // 后端对 `/api/*` 一律不回落（返回 404「不是前端路由」），用户看到的是
+  // 一张"报价 —、K 线加载失败"的残页，而不是"这个页面不存在"。
+  if (path.startsWith("/stock/")) {
+    const code = path.slice("/stock/".length);
+    if (/^[A-Za-z0-9]+$/.test(code)) return path;
+    return path;                       // 交给 NotFound（isKnownRoute 会判假）
+  }
   if (path === "/auth") return "/auth";
-  if (path.startsWith("/sector")) return "/sector";
-  if (path.startsWith("/settings")) return "/settings";
-  if (path.startsWith("/quotes")) return "/quotes";
-  if (path.startsWith("/pool")) return "/pool";
-  if (path.startsWith("/signals")) return "/signals";
-  if (path.startsWith("/agent-log")) return "/agent-log";
-  if (path.startsWith("/chat")) return "/chat";
-  if (path.startsWith("/watch")) return "/watch";
+  for (const base of ["/sector", "/settings", "/quotes", "/pool",
+                      "/signals", "/agent-log", "/chat", "/watch"]) {
+    if (at(base)) return base;
+  }
   // 未知路径**原样返回**，交给上层渲染「页面不存在」。
   //
   // 原先这里写的是 `return "/"` —— 未知路径在**这一层**就被归一化成了首页。

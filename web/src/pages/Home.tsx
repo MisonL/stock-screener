@@ -44,7 +44,21 @@ function countText(v: unknown): string {
   return Number.isFinite(v) ? String(v) : "—";
 }
 
-export function StaleBadge({ name, staleS }: { name: string; staleS: number | null }) {
+export function StaleBadge({ name, staleS, pending = false }: {
+  name: string;
+  /** 心跳距今秒数；`null` 表示后端明确说"没有心跳记录"。 */
+  staleS: number | null;
+  /** 请求还没回来。**与"后端说没有"是两件事**，不许混成一个结论。 */
+  pending?: boolean;
+}) {
+  // 「还没取到」和「确实没有心跳」必须分开（2026-11-29，审查发现）：
+  // 原先 `staleS === null` 一律判成故障，于是首屏请求还在路上时，
+  // 状态栏先闪一条红色「jobs 无心跳」—— 那是一个**具体结论**，
+  // 而事实只是"没返回"。`/api/status` 持续 500 时更糟：页面一直
+  // 显示「jobs 无心跳」，读者会把接口故障误读成 jobs 进程挂了。
+  if (pending) {
+    return <span className="badge">jobs —</span>;
+  }
   // > 15 分钟标红（§8.1 状态栏）
   const stale = staleS === null || staleS > 900;
   return (
@@ -132,7 +146,8 @@ export function agentActivityOf(status: Status | null): {
 }
 
 export function Home({ market }: { market: Market }) {
-  const { data: status } = usePoll<Status>("/api/status", 10_000);
+  const { data: status, error: statusError, state: statusState } =
+    usePoll<Status>("/api/status", 10_000);
   const { data: pool, error: poolError, state: poolState } =
     usePoll<{ rows: PoolRow[] }>(`/api/pool?market=${market}`, 3_000);
   // 顶层没有再从日志 summary 兜底（Task 13：不臆造字段名，读不到按 false）
@@ -147,7 +162,12 @@ export function Home({ market }: { market: Market }) {
     <section>
       <h2>今日活动</h2>
       <div className="statusbar">
-        <StaleBadge name="jobs" staleS={status?.services.jobs?.stale_s ?? null} />
+        <StaleBadge name="jobs" staleS={status?.services.jobs?.stale_s ?? null}
+                    /* 判据是「**有没有数据**」，不是「是不是 loading」：
+                       失败时 state 是 error，但 status 仍是 null —— 那时
+                       同样没有任何心跳信息可依据。按 loading 判会让接口
+                       500 时继续显示「jobs 无心跳」（实测就是这样）。 */
+                    pending={status === null} />
         <AgentActivity
           staleMin={activity.staleMin}
           hasTurn={activity.hasTurn}
@@ -155,6 +175,12 @@ export function Home({ market }: { market: Market }) {
           inSession={status?.in_session ?? false}
           pending={status === null}
         />
+        {statusError && statusState === "error" && (
+          <span className="badge bad" role="alert">状态取数失败</span>
+        )}
+        {statusError && statusState === "ok" && (
+          <span className="badge bad" role="status">状态刷新失败（显示的是旧值）</span>
+        )}
         {status && !status.notify_ok && <span className="badge bad">推送通道异常</span>}
         {status?.maintenance && <span className="badge">维护模式</span>}
         {/* ⚠️ 取数失败时**不许**落到 0（2026-11-28）：

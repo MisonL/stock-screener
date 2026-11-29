@@ -25,7 +25,7 @@
      hover 底色、徽章底色、错误框底色 —— 它们在亮色下几乎看不出存在，
      切到深色就变成一块块白斑。所以先把它们全部收进令牌，
      再给一份深色值。**组件里不该再出现字面色值。** */
-  --hover: var(--hover);              /* 行/按钮 hover 底色 */
+  --hover: #f6f8fa;              /* 行/按钮 hover 底色 */
   --accent-strong: #0b57d0;      /* 选中态的文字（比 --accent 深一档） */
   --accent-border: #a8c7fa;      /* 选中态的边框 */
   --badge-bg: #eef1f5;           /* 普通徽章底 */
@@ -164,6 +164,12 @@ th:first-child, td:first-child { text-align: left; }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: var(--hover); }
 .muted { color: var(--flat); }
+.bad { color: var(--bad-ink); font-weight: 600; }
+/* 未通过校验的回答要**看得出被降级**（2026-11-29）：文案写着「已灰显」，
+   而 CSS 里从来没有这个类 —— 界面在向用户断言"已标注"，实际没有任何
+   视觉标注。对一个以数字可信度为核心的盯盘工具，这是假的降级信号。 */
+.chat-ungrounded { color: var(--flat); }
+.chat-ungrounded .num-unverified { text-decoration: line-through; }
 pre { background: var(--code-bg); padding: 12px; overflow-x: auto; border: 1px solid var(--line); }
 /* ---- 导航 -----------------------------------------------------------
    手机：底部横排。**必须能横向滚动** —— 9 个入口挤进 390px 时每个只有

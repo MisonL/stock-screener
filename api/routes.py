@@ -16,6 +16,7 @@ import json
 
 import logging
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager, closing
 import time
@@ -292,23 +293,64 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     @app.post("/api/watch")
     async def watch_add(request: Request):
         _same_origin(request)
-        body = await request.json()
-        code = (body or {}).get("code")
-        if not code or not isinstance(code, str) or len(code) < 6:
-            raise HTTPException(status_code=422, detail="code 不合法")
-        note = (body or {}).get("note")
-        pct = (body or {}).get("pct_threshold")
+        try:
+            body = await request.json()
+        except Exception:                       # noqa: BLE001
+            # 畸形请求体是**调用方的错**，不该记成服务故障（2026-11-29）：
+            # 原先直接 `await request.json()`，非法 JSON / 空 body / 数组
+            # 都会抛到全局兜底 -> 500「服务内部错误」+ 一条未处理异常堆栈。
+            # 输入错误被呈现成服务坏了，而且每次都能在日志里造一条 500。
+            raise HTTPException(status_code=422, detail="请求体必须是 JSON 对象") from None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="请求体必须是 JSON 对象")
+
+        code = body.get("code")
+        # **只允许 ASCII 字母数字**（2026-11-29，P1）。
+        #
+        # 原判据是 `len(code) < 6`，于是 `"sh6005\n19"`、六个空格、
+        # `"abcdefgh"` 都能入库。而 watch_stock 的 code 会被
+        # `jobs/snapshot.py` **原样拼进上游请求 URL**（逗号分隔）。
+        # 含换行的 code 让 httpx 构造 URL 时抛 `InvalidURL` —— 它不是
+        # `httpx.HTTPError` 的子类，`core/http.py` 的 `except httpx.HTTPError`
+        # 接不住，最终是每轮 pool 快照全部失败、60 秒后发 P0；而写这条
+        # 数据的请求当时拿到的是 `{"ok": true}`。
+        #
+        # 一条脏数据换一个永久故障，且两边都看不出来 —— 这就是要在
+        # 入口拦住它的理由。
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9]{4,20}", code):
+            raise HTTPException(
+                status_code=422,
+                detail="code 只能是 4-20 位字母或数字（例如 sh600519）")
+
+        note = body.get("note")
+        pct = body.get("pct_threshold")
         if note is not None and not isinstance(note, str):
             raise HTTPException(status_code=422, detail="note 必须是字符串")
         # `True` 也是 int 的子类：不单独拒掉，bool 会被存成 1.0 当阈值用
         if pct is not None and (isinstance(pct, bool) or not isinstance(pct, (int, float))
                                 or pct != pct or pct in (float("inf"), float("-inf"))):
             raise HTTPException(status_code=422, detail="pct_threshold 必须是有限数字")
+        # **阈值必须为正**（2026-11-29）：`watch_rules` 的判据是
+        # `abs(chg) >= pct_threshold`，阈值传 0 或负数时对任何有效行情都成立
+        # —— 这只票每个 tick 都产生信号，不是"更灵敏"，是永远触发。
+        if pct is not None and not (0 < pct <= 100):
+            raise HTTPException(status_code=422,
+                                detail="pct_threshold 必须在 (0, 100] 之间（单位：百分比）")
+
         conn = conn_factory()
         with conn:
+            # **不能整行 REPLACE**（2026-11-29）：`INSERT OR REPLACE` 会把
+            # 请求体里没带的列写成 NULL。重复加入一只已有的票（本该幂等）
+            # 会静默清掉既有的 note 与 pct_threshold —— 后者是这只票的
+            # 告警阈值，清掉后回到按市场默认值，界面和接口都不提示。
+            # 改成 upsert：只更新**本次给了**的字段。
             conn.execute(
-                "INSERT OR REPLACE INTO watch_stock(code, added_at, note, pct_threshold, source)"
-                " VALUES (?, ?, ?, ?, 'manual')",
+                "INSERT INTO watch_stock(code, added_at, note, pct_threshold, source)"
+                " VALUES (?, ?, ?, ?, 'manual')"
+                " ON CONFLICT(code) DO UPDATE SET"
+                "   note = COALESCE(excluded.note, watch_stock.note),"
+                "   pct_threshold = COALESCE(excluded.pct_threshold, watch_stock.pct_threshold),"
+                "   added_at = excluded.added_at",
                 (code, clock.now().isoformat(), note, pct))
         return {"ok": True, "code": code}
 

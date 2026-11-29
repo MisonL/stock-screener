@@ -77,7 +77,18 @@ DEFAULT_USER = "admin"
 
 # **只放行不通外网的端点**：docker healthcheck 不带凭据，挡了会被判 unhealthy
 # 并触发无限重启；`/auth` 本身是登录入口，挡了就没法登录。
-OPEN_PATHS = ("/healthz", "/auth")
+# `/api/auth/status` 也必须放行（2026-11-29，P1）。
+#
+# `/auth` 页面的内联脚本通过它轮询"扫完了没有"。它不在放行名单时，被
+# 全局中间件先于路由拦成 401 —— 页面里的 `j.ok` 恒为 undefined，**永远
+# 显示「等待确认…」**。而这个入口正是"不用输 Basic 口令"的那条路，
+# 只在配置了 SS_WEB_PASS 时才有意义：配了口令它必挂，不配则根本不校验。
+#
+# 放行是安全的：路由自己用一次性 session token 校验
+# （`_valid_session`），不带 token / 带错 token 都拿不到任何信息。
+# 附带修掉一个副作用：轮询每 1.2s 一次，原先每次都记一次匿名 401，
+# 约 4 分钟就把该 IP 顶到 ANON_MAX=200 被锁。
+OPEN_PATHS = ("/healthz", "/auth", "/api/auth")
 
 #: 自带签名保护的路径**前缀**：它们的鉴权由路由自己用 `verify()` 完成，
 #: 全局口令中间件必须放行，否则 ntfy 的按钮请求（不携带任何浏览器凭据）会被 401。

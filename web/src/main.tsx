@@ -32,8 +32,12 @@ const KNOWN_ROUTES = [
   "/agent-log", "/chat", "/settings", "/auth",
 ];
 
+// 个股路径必须带**非空代码段**（2026-11-29）：`/stock/`（空 code）和
+// `/stock/sh600519/`（多一层）都会被 Stock 拼成 404 的 API 地址，
+// 用户看到的是"报价 —、K 线加载失败（不是前端路由）"的残页，
+// 而不是"这个页面不存在"。这里与 routes.ts 用同一条正则，别让它漂。
 const isKnownRoute = (route: string) =>
-  KNOWN_ROUTES.includes(route) || route.startsWith("/stock/");
+  KNOWN_ROUTES.includes(route) || /^\/stock\/[A-Za-z0-9]+$/.test(route);
 
 export function App() {
   const [route, setRoute] = useState<string>(() => currentRoute());

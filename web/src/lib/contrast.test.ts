@@ -1,6 +1,7 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 
 /**
  * 设计令牌的对比度必须过 WCAG AA。
@@ -13,6 +14,7 @@ import { join } from "node:path";
  * 组件里的临时颜色改一次就该被重新审，而令牌是全站契约。
  */
 
+const SRC = join(dirname(fileURLToPath(import.meta.url)), "..");
 const CSS = readFileSync(join(__dirname, "..", "style.css"), "utf8");
 
 function parseTokens(block: string): Record<string, string> {
@@ -165,5 +167,74 @@ describe("设计令牌对比度（WCAG AA）", () => {
       .join("\n");
     const hits = [...componentOnly.matchAll(/#[0-9a-fA-F]{3,8}\b/g)].map((m) => m[0]);
     expect(hits, `组件里还有字面色值，深色模式会露白斑：${hits.join(", ")}`).toEqual([]);
+  });
+
+  test("令牌不许自引用（var(--x) 里不能再写 --x）", () => {
+    // 2026-11-29 真实回归：批量把 `#f6f8fa` 换成 `var(--hover)` 时，
+    // 令牌定义行 `--hover: #f6f8fa` 也被换成 `--hover: var(--hover)`，
+    // 变成循环依赖 -> 按规范该自定义属性 guaranteed-invalid ->
+    // 亮色模式下所有 `background: var(--hover)` 静默失效（按钮 hover 时
+    // 底色整块消失）。深色块另有定义所以深色正常，**两套主题行为不一致，
+    // 而 CSS 文本看着完全合理**。只有算 computed 值才暴露。
+    //
+    // 这条守卫只扫文本，代价极低，能挡住同类误替换。
+    const scan = (block: string, name: string) => {
+      const selfRefs: string[] = [];
+      for (const m of block.matchAll(/^\s*(--[a-z0-9-]+)\s*:\s*([^;]+);/gm)) {
+        const key = m[1];
+        if (new RegExp(`var\\(\\s*${key}\\s*\\)`).test(m[2])) selfRefs.push(key);
+      }
+      expect(selfRefs, `${name} 有自引用令牌（会静默失效）：${selfRefs.join(", ")}`).toEqual([]);
+    };
+    const lightBlock = CSS.match(/:root\s*\{([\s\S]*?)\n\}/);
+    expect(lightBlock, "找不到 :root").not.toBeNull();
+    scan(lightBlock![1], "亮色");
+    const darkBlock = CSS.match(/@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root\s*\{([\s\S]*?)\n\s*\}/);
+    expect(darkBlock, "找不到深色块").not.toBeNull();
+    scan(darkBlock![1], "深色");
+  });
+
+  test("不许引用未定义的令牌（var(--x) 里 --x 必须存在）", () => {
+    // 2026-11-29 审查发现 `Chat.tsx` 用了 `var(--bad)`，而 CSS 里只有
+    // `--bad-bg` / `--bad-ink`。未定义 + 无 fallback 的 var() 会让该声明
+    // invalid-at-computed-value，颜色回落到继承值 —— 视觉上与正文一模一样，
+    // 错误提示看起来不像错误。CSS 本身完全合法，只有算 computed 才暴露。
+    const defs = new Set(
+      [...CSS.matchAll(/^\s*(--[a-z0-9-]+)\s*:/gm)].map((m) => m[1]),
+    );
+    // **必须连 TSX 一起扫**（第一版只扫 CSS，注入 `var(--bad)` 时没红）：
+    // 未定义令牌的用法恰恰都在 JSX 的 inline style 里（`Chat.tsx`）。
+    const files: string[] = [];
+    const walk = (dir: string) => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, e.name);
+        if (e.isDirectory()) { if (e.name !== "node_modules") walk(full); }
+        else if (/\.tsx?$/.test(e.name) && !/\.test\.tsx?$/.test(e.name)) files.push(full);
+      }
+    };
+    walk(SRC);
+    const missing: string[] = [];
+    for (const f of files) {
+      // 去掉注释再扫：`colors.ts` 的说明里写着 `var(--x)` 作示例，
+      // 不去注释会误报（第一版就是这么红的）。
+      const text = readFileSync(f, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/^\s*\/\/.*$/gm, "");
+      for (const m of text.matchAll(/var\(\s*(--[a-z0-9-]+)\s*\)/g)) {
+        if (!defs.has(m[1])) missing.push(`${m[1]} @ ${f.split("/src/")[1]}`);
+      }
+    }
+    for (const m of CSS.matchAll(/var\(\s*(--[a-z0-9-]+)\s*\)/g)) {
+      if (!defs.has(m[1])) missing.push(`${m[1]} @ style.css`);
+    }
+    expect([...new Set(missing)], `引用了未定义的令牌：${missing.join(", ")}`).toEqual([]);
+  });
+
+  test("错误/降级类必须有样式（否则失败与正常长得一样）", () => {
+    // `className="bad"`（4 处错误提示）与 `chat-ungrounded`（声称"已灰显"）
+    // 曾经在 CSS 里完全没有对应规则 —— 元素拿到的是继承的正文色。
+    for (const cls of [".bad", ".chat-ungrounded"]) {
+      expect(CSS.includes(cls + " {"), `CSS 里没有 ${cls} 的规则`).toBe(true);
+    }
   });
 });

@@ -70,7 +70,7 @@ export function Chat({ market }: { market: string }) {
         ))}
         {lines.length === 0 && <li className="muted">问点什么，比如「600519 现在什么情况」。</li>}
       </ul>
-      {error && <p style={{ color: "var(--bad)" }}>{error}</p>}
+      {error && <p style={{ color: "var(--bad-ink)" }}>{error}</p>}
       <div style={{ display: "flex", gap: 8 }}>
         <input
           aria-label="问题"

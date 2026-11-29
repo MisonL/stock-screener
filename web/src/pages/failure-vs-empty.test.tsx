@@ -7,6 +7,7 @@ import { Sector } from "./Sector";
 import { Watch } from "./Watch";
 import { Pool } from "./Pool";
 import { Home } from "./Home";
+import { Quotes } from "./Quotes";
 import { Settings } from "./Settings";
 
 /**
@@ -742,5 +743,101 @@ describe("请求乱序与形状异常", () => {
     await waitFor(() => expect(document.body.textContent).toContain("10.50"));
     expect(document.body.textContent).toContain("(—)");
     expect(document.body.textContent).not.toContain("0.00%");
+  });
+});
+
+describe("行情页：没有报价不许印成 -100% / NaN%", () => {
+  // 2026-11-29 审查发现：`q.prev_close ? (q.price/q.prev_close-1)*100 : null`
+  // 只判了分母。price 为 null -> 0/prev-1 = -100%；price 键缺失 -> NaN%；
+  // price 为 0 -> -100%。三种都印成一个具体数字并按"跌"着绿，
+  // 而同一行的价格列显示"—"，自相矛盾。
+  //
+  // `/api/quotes` 的行是逐字段透传，这些组合确实会返回。
+
+  const QROW = [
+    { code: "sh600519", name: "贵州茅台", price: 10, prev_close: 10 },
+    { code: "sz000001", name: "平安银行", price: null, prev_close: 10 },
+    { code: "sh600000", name: "浦发银行", price: 0, prev_close: 10 },
+    { code: "sh601318", name: "中国平安", prev_close: 10 },      // 完全无 price
+    { code: "sh600036", name: "招商银行", price: 10, prev_close: null },
+  ];
+
+  function mockByPath(map: Record<string, unknown>) {
+    return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input).split("?")[0];
+      const body = map[path];
+      if (body === undefined) return new Response("{}", { status: 200,
+        headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify(body), { status: 200,
+        headers: { "Content-Type": "application/json" } });
+    });
+  }
+
+  test("price 缺失 / 为 0 时涨跌幅显示 —，不是 -100% 或 NaN%", async () => {
+    mockByPath({ "/api/quotes": { as_of: "t", rows: QROW } });
+    render(<Quotes />);
+    await waitFor(() => expect(document.body.textContent).toContain("sh600519"));
+    const txt = document.body.textContent ?? "";
+    expect(txt).not.toContain("-100.00%");
+    expect(txt).not.toContain("NaN");
+    expect(txt).not.toContain("Infinity");
+    // 正常行仍然要算出来（别把好的也一起关掉）
+    expect(txt).toContain("+0.00%");
+  });
+
+  test("自选股同样不许把缺报价印成 -100%", async () => {
+    mockByPath({
+      "/api/watch": { rows: [{ code: "sh600519", note: null,
+                               pct_threshold: null, added_at: "" }] },
+      "/api/quotes": { as_of: "t", rows: [{ code: "sh600519", name: "x",
+                                            price: null, prev_close: 10 }] },
+    });
+    render(<Watch />);
+    await waitFor(() => expect(document.body.textContent).toContain("sh600519"));
+    const txt = document.body.textContent ?? "";
+    expect(txt).not.toContain("-100.00%");
+    expect(txt).not.toContain("NaN%");
+  });
+});
+
+describe("首页状态栏：还没取到 ≠ 没有心跳", () => {
+  // 2026-11-29 审查发现：`StaleBadge` 把 `staleS === null` 一律判成故障，
+  // 于是首屏 `/api/status` 还在路上时先闪一条红色「jobs 无心跳」——
+  // 那是一个具体结论，而事实只是"没返回"。`/api/status` 持续 500 时
+  // 更糟：页面一直这么写，读者会把接口故障误读成 jobs 进程挂了。
+
+  test("请求还没回来时只说「—」，不说「无心跳」", () => {
+    // fetch 永不 resolve
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+    render(<Home market="cn_main" />);
+    const txt = document.body.textContent ?? "";
+    expect(txt).not.toContain("无心跳");
+    expect(txt).toContain("jobs —");
+  });
+
+  test("后端明确说没有心跳时才说「无心跳」", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input).split("?")[0];
+      const body = path === "/api/status"
+        ? { services: { jobs: { stale_s: null } }, counts: {}, in_session: false,
+            notify_ok: true, maintenance: false }
+        : { rows: [], summary: {} };
+      return new Response(JSON.stringify(body), { status: 200,
+        headers: { "Content-Type": "application/json" } });
+    });
+    render(<Home market="cn_main" />);
+    await waitFor(() => expect(document.body.textContent).toContain("jobs 无心跳"));
+  });
+
+  test("/api/status 失败时不能说成「jobs 无心跳」", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/status") return new Response("boom", { status: 500 });
+      return new Response(JSON.stringify({ rows: [], summary: {} }), { status: 200,
+        headers: { "Content-Type": "application/json" } });
+    });
+    render(<Home market="cn_main" />);
+    await waitFor(() => expect(document.body.textContent).toContain("状态取数失败"));
+    expect(document.body.textContent).not.toContain("jobs 无心跳");
   });
 });

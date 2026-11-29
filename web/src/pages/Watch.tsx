@@ -163,7 +163,11 @@ export function Watch() {
       <ul className="list">
         {rows.map((w) => {
           const q = priceOf(w.code);
-          const chg = q && q.prev_close ? (q.price / q.prev_close - 1) * 100 : null;
+          // 同上：price 缺失/为 0 时不能算 -100%，那是"没有报价"不是"跌停"。
+          const chg = q && Number.isFinite(q.price) && q.price !== 0
+            && Number.isFinite(q.prev_close) && q.prev_close !== 0
+            ? (q.price / q.prev_close - 1) * 100
+            : null;
           return (
             <li key={w.code}>
               <Link to={`/stock/${w.code}`}>{w.code}</Link>

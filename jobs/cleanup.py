@@ -160,6 +160,22 @@ def cleanup(conn, clock, dispatcher=None, data_dir: str = "/app/data") -> dict[s
     # 而没人会主动去看这张表。生产实测 13 条缺口跨 7 个交易日（约 2 条/天），
     # 最老的已经 9 天——这几只票的指标/复权/回测都是带洞的，而系统一个字都不提。
     if _has_table(conn, "gap_pending"):
+        # **先清掉「停牌日」造成的假缺口**（v0.2.173）：那几天票根本没成交，
+        # 上游不会给 bar，永远补不上。生产实测 13 条里有 10 条是这种——不清的话
+        # 下面这条告警会为一批永远补不出来的行天天喊，喊两天就没人看了。
+        if _has_table(conn, "suspension_calendar"):
+            bad = conn.execute(
+                "SELECT p.code FROM gap_pending p WHERE EXISTS ("
+                " SELECT 1 FROM suspension_calendar s WHERE s.code = p.code"
+                " AND s.start_date <= p.missing_through"
+                " AND (s.end_date IS NULL OR s.end_date >= p.missing_through))"
+            ).fetchall()
+            if bad:
+                with conn:
+                    conn.executemany("DELETE FROM gap_pending WHERE code = ?",
+                                     [(r[0],) for r in bad])
+                out["gap_suspended_cleared"] = len(bad)
+
         stuck = conn.execute(
             "SELECT count(*), min(first_seen) FROM gap_pending").fetchone()
         out["gap_pending"] = int(stuck[0] or 0)

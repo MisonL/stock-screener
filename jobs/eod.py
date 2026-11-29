@@ -799,6 +799,25 @@ def _snapshot(reg, codes: list[str]) -> tuple[dict, dict]:
     return quotes, source_of
 
 
+def _suspended_on(conn, code: str, day) -> bool:
+    """这只票在 `day` 是否处于停牌区间。
+
+    **停牌日不是缺口**（v0.2.173，生产实测发现）：那天它根本没有成交，上游也就
+    不会给 bar。把它记成"缺口"的后果是：`gap_pending` 永远清不掉、
+    `backfill` 每天去补一只补不出来的票、`fetch_log` 里堆满 `gap_backfill error`。
+    生产实测 13 条缺口里 **10 条是停牌日**（如 sh688798 缺 11-23，停牌区间
+    11-10~11-23），真正该补的只有 3 条。
+    """
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM suspension_calendar WHERE code = ?"
+            " AND start_date <= ? AND (end_date IS NULL OR end_date >= ?) LIMIT 1",
+            (code, int(day or 0), int(day or 0))).fetchone()
+    except Exception:                                  # noqa: BLE001 —— 判不了就按"不是停牌"走
+        return False
+    return row is not None
+
+
 def _defer_gap(conn, code: str, missing_through: int, now: datetime) -> bool:
     """把推迟的缺口**落库**，否则下次运行无从得知（内存计数随进程消失）。
 
@@ -814,6 +833,8 @@ def _defer_gap(conn, code: str, missing_through: int, now: datetime) -> bool:
     # **先查再写**：UPSERT 的 `rowcount`/`lastrowid` 在 DO UPDATE 分支上不可靠
     # （实测恒报「有变更」），而两遍循环会重复命同一只票，必须按「是否新增」计数，
     # 否则 `gaps_deferred` 与 `gap_pending` 条数对不上。
+    if _suspended_on(conn, code, missing_through):
+        return False                    # 停牌日没有 bar 是正常的，不是缺口
     existed = conn.execute("SELECT 1 FROM gap_pending WHERE code = ?", (code,)).fetchone()
     if existed:
         conn.execute(
@@ -841,7 +862,9 @@ def _clear_gap(conn, code: str) -> None:
         has_bar = conn.execute(
             "SELECT 1 FROM daily_bars WHERE code = ? AND date = ? LIMIT 1",
             (code, through)).fetchone()
-        if has_bar is None:
+        # **停牌日等同于"已满足"**：那天本来就不该有 bar。不这样判的话，
+        # 停牌造的假缺口会永远留着（生产实测 10/13 条都是这种）。
+        if has_bar is None and not _suspended_on(conn, code, through):
             return                      # 旧洞还在，保留 marker 给 backfill
     conn.execute("DELETE FROM gap_pending WHERE code = ?", (code,))
 

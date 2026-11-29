@@ -82,3 +82,61 @@ def test_no_alert_for_one_fresh_gap(tmp_path):
     alerts = _Alerts()
     cleanup(c, FixedClock(NOW), dispatcher=alerts, data_dir=str(tmp_path))
     assert "gap_backlog" not in [k for k, _, _ in alerts.sent], alerts.sent
+
+
+# ---- v0.2.173：停牌日不是缺口 -------------------------------------------
+
+def test_suspended_day_gaps_are_cleared_not_alarmed(tmp_path):
+    """**生产实测 13 条缺口里 10 条是停牌日**——那几天票根本没成交，上游不会给 bar。
+
+    不清的话：`gap_pending` 永远清不掉、`backfill` 每天去补一只补不出来的票、
+    我新加的 `gap_backlog` 告警会为一批永远补不出来的行天天喊，喊两天就没人看了。
+    """
+    c = _conn(tmp_path)
+    first_seen = (NOW - timedelta(days=9)).isoformat()
+    with c:
+        # 5 条停牌日缺口 + 1 条真缺口
+        for i in range(5):
+            c.execute("INSERT INTO gap_pending(code, missing_through, first_seen, attempts)"
+                      " VALUES (?,20261123,?,0)", (f"sh60000{i}", first_seen))
+            c.execute("INSERT INTO suspension_calendar(code, start_date, end_date)"
+                      " VALUES (?, 20261120, 20261123)", (f"sh60000{i}",))
+        c.execute("INSERT INTO gap_pending(code, missing_through, first_seen, attempts)"
+                  " VALUES ('sz000001', 20261123, ?, 0)", (first_seen,))
+
+    alerts = _Alerts()
+    out = cleanup(c, FixedClock(NOW), dispatcher=alerts, data_dir=str(tmp_path))
+
+    left = {r[0] for r in c.execute("SELECT code FROM gap_pending")}
+    assert left == {"sz000001"}, f"停牌日的假缺口没清掉：{left}"
+    assert out.get("gap_suspended_cleared") == 5
+    assert out.get("gap_pending") == 1
+    # 剩下的这条**是真缺口且已经 9 天**，所以该报——而且只该报 1 条，
+    # 不能把已经清掉的 5 条停牌日也算进去（那才是噪音）。
+    backlog = [m for k, m, _ in alerts.sent if k == "gap_backlog"]
+    assert len(backlog) == 1, f"告警条数不对：{alerts.sent}"
+    assert "1 条" in backlog[0], f"把停牌日也数进去了：{backlog[0]}"
+
+
+def test_eod_does_not_record_suspended_day_as_gap(tmp_path):
+    """EOD 侧同样要判：停牌日直接不记缺口，从源头断掉。"""
+    from jobs.eod import _suspended_on
+
+    c = _conn(tmp_path)
+    with c:
+        c.execute("INSERT INTO suspension_calendar(code, start_date, end_date)"
+                  " VALUES ('sh688798', 20261110, 20261123)")
+    assert _suspended_on(c, "sh688798", 20261123) is True
+    assert _suspended_on(c, "sh688798", 20261124) is False, "停牌结束日之后不该判停牌"
+    assert _suspended_on(c, "sh600519", 20261123) is False
+
+
+def test_ongoing_suspension_has_no_end_date(tmp_path):
+    """`end_date IS NULL` = 还在停牌，这种也不能记缺口。"""
+    from jobs.eod import _suspended_on
+
+    c = _conn(tmp_path)
+    with c:
+        c.execute("INSERT INTO suspension_calendar(code, start_date, end_date)"
+                  " VALUES ('sh688496', 20260911, NULL)")
+    assert _suspended_on(c, "sh688496", 20261120) is True

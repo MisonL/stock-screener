@@ -630,8 +630,22 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         # status 也属于 /api/auth/*：没有有效 session 一律 403，别再用 200+waiting 糊弄。
         if not _valid_session(token):
             raise HTTPException(status_code=403, detail="需要有效的登录 session")
-        state = (app.state.auth_pending or {}).get("state", "idle")
-        return {"state": state, "ok": state == "confirmed"}
+        #
+        # **走到了这里就是已登录**（2026-11-29）。
+        #
+        # 原先返回 `ok = (state == "confirmed")`，而 `auth_pending.state`
+        # 全仓只有 `auth_start` 写 `"waiting"` 一处 —— **没有任何代码写
+        # "confirmed"**。于是 `/auth` 页面的脚本每 1.2 秒轮询一次、`j.ok`
+        # 恒为 false，永远显示「等待确认…」，而这个人其实早就登录成功了
+        # （session 都发下去了）。
+        #
+        # 「一次性链接登录」本来就没有异步确认环节：`/auth?token=X` 校验
+        # 通过后直接 `_issue_session()`，那一步就是确认。所以 status 的
+        # 正确语义是"你的 session 还有效吗"，而不是"某个后台流程批不批"。
+        #
+        # 如果将来真的做扫码登录（发起 -> 手机上确认 -> 另一端批准），
+        # 那时才需要 `auth_pending` 这一层；现在留着它只会让页面永远转圈。
+        return {"state": "confirmed", "ok": True}
 
     # ---- 心跳 ------------------------------------------------------------
 

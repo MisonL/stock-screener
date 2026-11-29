@@ -470,3 +470,33 @@ def test_auth_status_is_reachable_without_basic(api, tmp_db, passwd):
     # 关键判据是**不能出现 ok=true**。
     body = r.json()
     assert body.get("ok") is not True, f"坏 token 拿到了已登录：{body}"
+
+
+def test_auth_status_reports_logged_in_for_a_valid_session(api, tmp_db):
+    """**有效 session 就是已登录**（2026-11-29，P1）。
+
+    原先返回 `ok = (state == "confirmed")`，而 `auth_pending.state` 全仓
+    只有 `auth_start` 写 `"waiting"` 一处 —— **没有任何代码写 "confirmed"**。
+    于是 `/auth` 页面每 1.2 秒轮询一次、`j.ok` 恒为 false，
+    永远显示「等待确认…」，而这个人其实早就登录成功了（session 都发下去了）。
+
+    「一次性链接登录」本来就没有异步确认环节：`/auth?token=X` 校验通过后
+    直接发 session，那一步就是确认。
+    """
+    import asyncio
+    from datetime import datetime
+    from core.clock import FixedClock
+
+    # 直接发一个 session（与 /auth 页面的路径一致）
+    session = "sess-" + "a" * 32
+    api.app.state.auth_sessions[session] = 9e18      # 远未来
+
+    async def run():
+        async with api() as client:
+            return await client.get(f"/api/auth/status?token={session}")
+
+    r = asyncio.run(run())
+    assert r.status_code == 200, f"有效 session 被判成未登录：{r.status_code}"
+    body = r.json()
+    assert body["ok"] is True, (
+        f"有效 session 的 ok 仍为 {body['ok']!r} —— 登录页会永远显示「等待确认…」")

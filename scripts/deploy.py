@@ -689,11 +689,21 @@ DISK_RECLAIM_PCT = 95.0
 #: 现在 jobs 有了 `stop_grace_period: 180s`（能等 EOD/备份做完），
 #: 但备份本身要 8 分钟，超过 180s 仍会被杀。所以在源头挡住：
 #: 真要在这个窗口部署，显式加 `--force-window`。
+#: **必须与 `jobs/main.py` 的 CronTrigger 一致**，包括 `day_of_week`。
+#:
+#: 原来这三条只有时间、不看星期：`eod`(15:05) / `archive`(15:30) / `cleanup`(16:00)
+#: 全是 `day_of_week="mon-fri"`，周末根本不会跑，闸却照样拦——周日想发个版得
+#: 人工看一圈 cron 再 `--force-window`。那种"明明没任务却被挡住"的闸，用久了
+#: 就会被人无条件加 `--force-window`，等于把闸废掉。
+#:
+#: 只有 `backup`（23:30）是 CronTrigger 没带 day_of_week，**每天跑**，
+#: 所以那个窗口周末也照样生效。
 DEPLOY_BLOCK_WINDOWS = (
-    # (起, 止, 原因)
-    ((15, 0), (15, 40), "EOD 写库（约 3 分钟）+ archive 归档（15:30）"),
-    ((23, 25), (23, 50), "每日备份（23:30 起，约 8 分钟，含 integrity_check）"),
-    ((8, 35), (9, 10), "开盘前补跑 EOD / 除权刷新 / 自检（08:40~09:00）"),
+    # (起, 止, 原因, 只在工作日)
+    ((15, 0), (15, 40), "EOD 写库（约 3 分钟）+ archive 归档（15:30）", True),
+    ((15, 58), (16, 8), "每日清理（16:00，写 6 张表 + PRAGMA optimize）", True),
+    ((23, 25), (23, 50), "每日备份（23:30 起，约 8 分钟，含 integrity_check）", False),
+    ((8, 35), (9, 10), "开盘前补跑 EOD / 除权刷新 / 自检（08:40~09:00）", True),
 )
 
 
@@ -947,7 +957,11 @@ def in_blocked_window(now: datetime) -> str | None:
     调用方请用 `_sh_now()`，不要用 `datetime.now()`。
     """
     hm = (now.hour, now.minute)
-    for start, end, reason in DEPLOY_BLOCK_WINDOWS:
+    # 周六周日：`jobs` 里除每日备份外全部是 `day_of_week="mon-fri"`，盘也休市。
+    weekend = now.weekday() >= 5
+    for start, end, reason, weekdays_only in DEPLOY_BLOCK_WINDOWS:
+        if weekend and weekdays_only:
+            continue                       # 这个任务今天根本不跑，别拦
         # 支持跨零点（这里暂时没有，但写对边界更安全）
         if start <= end:
             if start <= hm < end:

@@ -856,6 +856,19 @@ class AgentMain:
         attach_industry(self.deps.conn, out)
         return out
 
+    def _is_trading_day(self, now) -> bool:
+        """今天是不是交易日。**读不到就当作"不是"**：宁可少跑一次收尾，
+        也不要在周末白烧一轮预算、或往非交易日推消息。
+
+        口径必须与上面的 `should_wake` 一致（`int` 的 `YYYYMMDD`），
+        传 `date` 对象会被 `TradingCalendar` 当成别的东西。
+        """
+        try:
+            ymd = int(now.astimezone(SH).strftime("%Y%m%d"))
+            return bool(TradingCalendar(self.deps.conn).is_trading_day(ymd))
+        except Exception:                              # noqa: BLE001 —— 判不了就是"不是"
+            return False
+
     def _close_done(self) -> bool:
         """今天收尾做完了没。**只读**，不再顺手把标记写上（v0.2.163）。
 
@@ -1093,7 +1106,12 @@ class AgentMain:
             with closing(self.deps.conn_factory()) as conn_tmp:
                 awake = should_wake(conn_tmp, now)
             if not awake:
-                if now.hour >= 15 and not self._close_done():
+                # **非交易日不做收盘收尾**（v0.2.180，生产审查）：判据原来只有
+                # `now.hour >= 15`，于是周六周日也在跑 `close_sweep()` 并写下
+                # `agent_close.<日>`——生产里 20261121/22/28/29 四个周末日全有标记，
+                # 每次都在白烧一轮（`eod` 那边自己是按交易日跳过的，这里漏了）。
+                # 一旦某个周末模型真的开口，就会在非交易日推送分析。
+                if now.hour >= 15 and self._is_trading_day(now) and not self._close_done():
                     if self.close_sweep():
                         self._mark_close_done()
                 time.sleep(SLEEP_OUT_OF_SESSION_S)

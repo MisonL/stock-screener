@@ -251,7 +251,9 @@ DISK_CRIT_PCT = 95.0
 #: `disk_p2` 却推了 **17 条**，每条都是同一句"磁盘水位 82%（75% 以上，
 #: 建议清理）"。这种推送比不推送更糟——它训练用户忽略告警，
 #: 真正该升到 P1/P0 的那条会被当成噪音划掉。
-DISK_RENOTIFY_PCT = 3.0
+# 已不再使用：同档位内一律不重发（见 `_alert_disk`）。保留一行说明，
+# 免得下一个读代码的人以为"水位变化超过它就会二次告警"。
+# DISK_RENOTIFY_PCT = 3.0
 
 
 def _disk_state(conn) -> tuple[str | None, float | None]:
@@ -313,12 +315,14 @@ def _alert_disk(dispatcher, used: float | None, conn=None) -> None:
                              " ('disk_alert.kind', 'disk_alert.pct')")
         return
 
-    # **同档位且水位没明显变化就闭嘴**：30 分钟去重只看 kind + 时间，
-    # 不看内容，于是稳态 82% 一天推 17 条一模一样的。
+    # **只在跨档时告警**（v0.2.177，生产审查发现）：原来同档位内水位每涨
+    # 3% 就再推一条，8 天推了 113 条（占全部推送 20.6%），最危险的 92%
+    # P1 恰好被淹没在同批噪音里——用户必然开始忽略磁盘告警。
+    # 告警的意义是"要采取行动"，不是"汇报当前水位"：档位没变就闭嘴。
+    # 降到安全线以下时上面已经删了状态，再次越线会立刻告警。
     if conn is not None:
         last_kind, last_pct = _disk_state(conn)
-        if last_kind == kind and last_pct is not None \
-                and abs(used - last_pct) < DISK_RENOTIFY_PCT:
+        if last_kind == kind:
             log.debug("磁盘仍处 %s 档（%.1f%%，上次 %.1f%%），不重复告警",
                       kind, used, last_pct)
             return

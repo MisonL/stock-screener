@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 import { MARKETS, MARKET_LABEL, marketForRoute, marketFromCode, resolveMarket, setMarket, type Market } from "./lib/market";
@@ -41,6 +41,17 @@ const isKnownRoute = (route: string) =>
 
 export function App() {
   const [route, setRoute] = useState<string>(() => currentRoute());
+  const navRef = useRef<HTMLElement | null>(null);
+  // 当前页滚进导航视野（2026-11-29）：窄屏下导航条横向可滚，
+  // 但激活项可能在屏幕外——用户看不到自己在哪一页。
+  useEffect(() => {
+    const el = navRef.current?.querySelector<HTMLElement>("button.active");
+    // `?.` 调方法也要判存在：jsdom 里没有 `scrollIntoView`，
+    // 直接调会让所有渲染 App 的测试抛 TypeError（实测 3 条当场红）。
+    if (typeof el?.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", inline: "center" });
+    }
+  }, [route]);
   const [market, setCurrent] = useState<Market>(() =>
     // 首屏就走同一份「?m= > storage > 默认」；个股页额外用代码推断市场（§8.1）
     marketForRoute(currentRoute(), new URL(window.location.href), window.localStorage),
@@ -119,7 +130,11 @@ export function App() {
         </ErrorBoundary>
       </main>
 
-      <nav>
+      {/* `overflow-x: auto` 只保证"能滚到"，不保证"当前页在视野里"：
+          390px 下第 4 项之后就在屏幕外，用户点进去看到的是自己没选中的
+          那几个。路由变化时把激活项滚进来（不改变页面滚动位置 ——
+          `block: "nearest"` + `inline: "center"`）。 */}
+      <nav ref={navRef}>
         {NAV.map((item) => (
           <button key={item.path} onClick={() => go(item.path)}
                   className={route === item.path ? "active" : ""}>

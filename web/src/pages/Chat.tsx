@@ -55,7 +55,14 @@ export function Chat({ market }: { market: string }) {
       <ul className="list">
         {lines.map((l, i) => (
           <li key={i} className={l.role === "assistant" ? "chat-a" : "chat-q"}>
-            <div className={l.answer?.grounded.failed ? "chat-ungrounded" : undefined}>
+            <div /* **`ungrounded` 也要灰显**（2026-11-29）：`llm/grounding.py` 的两个标志
+               分工不同 —— `ungrounded` = 有数字没出处（模型直接吐了一个数），
+               `failed` = 有对不上的（重写一次后仍有）。原先只看 `failed`，
+               于是"模型编了一个没有出处的数字"这种最需要提醒的情况，
+               气泡和正常回答长得一模一样，用户会把编造的数字当成已校验。
+               `failed` 是更严重的那一档，两者都该降级显示。 */
+            className={(l.answer?.grounded.failed || l.answer?.grounded.ungrounded)
+              ? "chat-ungrounded" : undefined}>
               {l.text}
             </div>
             {l.answer && (
@@ -63,7 +70,12 @@ export function Chat({ market }: { market: string }) {
                 {l.answer.fallback ? "已降级为直接查询 · " : ""}
                 {l.answer.market}
                 {l.answer.as_of ? ` · 数据 ${l.answer.as_of.slice(11, 19)}` : ""}
-                {l.answer.grounded.failed ? " · 部分数字未通过校验（已灰显）" : ""}
+                {/* 文案不许声称"单独标注"（2026-11-29）：服务端只给出
+                    `failed` / `ungrounded` 两个整体标志，不标记具体数字，
+                    前端也不做解析。能说的只有"这段里的数字有问题"。 */}
+                {l.answer.grounded.failed
+                  ? " · 部分数字未通过校验（整段已灰显，未逐项标注）"
+                  : ""}
               </div>
             )}
           </li>
@@ -76,7 +88,18 @@ export function Chat({ market }: { market: string }) {
           aria-label="问题"
           value={text}
           onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && send()}
+          // **输入法组合中的回车不是发送**（2026-11-29）：中文输入法用回车
+          // 确认候选词时 keydown 同样是 Enter，`e.isComposing` 为真。
+          // 原先直接 send() —— 用户打"sh"按回车确认候选词，就把半截拼音
+          // 当问题发出去了，输入框同时被清空。对中文用户这是常态不是边界。
+          onKeyDown={(e) => {
+            if (e.key !== "Enter") return;
+            // `nativeEvent.isComposing` 兼容 React 合成事件；
+            // 老浏览器没有该属性时按"不是组合中"处理。
+            const composing = e.nativeEvent?.isComposing ?? false;
+            if (composing) return;
+            void send();
+          }}
           placeholder="600519 现在什么情况"
           style={{ flex: 1 }}
         />

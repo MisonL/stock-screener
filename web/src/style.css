@@ -176,7 +176,15 @@ tbody tr:hover { background: var(--hover); }
    而 CSS 里从来没有这个类 —— 界面在向用户断言"已标注"，实际没有任何
    视觉标注。对一个以数字可信度为核心的盯盘工具，这是假的降级信号。 */
 .chat-ungrounded { color: var(--flat); }
-.chat-ungrounded .num-unverified { text-decoration: line-through; }
+/* ⚠️ `.num-unverified` 那条划掉规则删掉了（2026-11-29）：服务端**从不生成**
+   任何标记 —— `llm/grounding.py` 的 enforce() 只做 re-prompt，返回的
+   text 是模型原文；`Chat.tsx` 又是 `{l.text}` 纯文本节点。也就是说
+   "把未溯源的数字单独划掉"这件事从来没有数据支撑，那条 CSS 是死规则。
+   现在的真实效果是：整段变灰。
+   所以文案也跟着改 —— 不能声称"已单独标注"。 */
+.chat-q, .chat-a { display: block; padding: 8px 10px; border-radius: 8px; }
+.chat-q { background: var(--code-bg); margin: 6px 0 2px; }
+.chat-a { margin: 2px 0 10px; }
 pre { background: var(--code-bg); padding: 12px; overflow-x: auto; border: 1px solid var(--line); }
 /* ---- 导航 -----------------------------------------------------------
    手机：底部横排。**必须能横向滚动** —— 9 个入口挤进 390px 时每个只有

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import os
 import secrets
@@ -228,6 +229,12 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         return {"rows": [{"code": r[0], "added_at": r[1], "note": r[2],
                           "pct_threshold": r[3]} for r in rows]}
 
+    #: 规范代码：`sh`/`sz`/`bj` + 6 位数字。**与 `agent/review.py::_CODE_RE` 同口径。**
+    _CODE_RE = re.compile(r"^(?:sh|sz|bj)\d{6}$")
+
+    def _valid_code(code) -> bool:
+        return isinstance(code, str) and bool(_CODE_RE.match(code))
+
     def _same_origin(request: Request) -> None:
         # 只认 https 精确 Origin：裸 host 与 http:// 都是「同源校验被绕过」，
         # 拿 http:// 或 host 放行等于把 CSRF 防护交给网络层。
@@ -241,7 +248,11 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         _same_origin(request)
         body = await request.json()
         code = (body or {}).get("code")
-        if not code or not isinstance(code, str) or len(code) < 6:
+        # **必须校验成规范代码**（v0.2.169）：原来只判 `len(code) >= 6`，
+        # 而 `code` 会被拼进上游请求（`hq.sinajs.cn/list=<codes>`，逗号分隔）。
+        # 传 `sh600519&x=1` 或 `a,b` 就等于往上游查询串里注入——既不报错，
+        # 又把脏数据写进 `watch_stock`，之后每次心跳都带着它去请求。
+        if not _valid_code(code):
             raise HTTPException(status_code=422, detail="code 不合法")
         note = (body or {}).get("note")
         pct = (body or {}).get("pct_threshold")
@@ -262,6 +273,10 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     @app.delete("/api/watch/{code}")
     def watch_remove(code: str, request: Request):
         _same_origin(request)
+        # 删除路径同样要校验：路径参数完全由调用方控制，虽然只用于 `WHERE code = ?`
+        # （参数化，不会注入 SQL），但不校验就等于允许往库里塞任意字符串。
+        if not _valid_code(code):
+            raise HTTPException(status_code=422, detail="code 不合法")
         conn = conn_factory()
         with conn:
             n = conn.execute("DELETE FROM watch_stock WHERE code = ?", (code,)).rowcount

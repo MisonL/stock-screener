@@ -1,7 +1,9 @@
 import yaml
 
 REQUIRED = {"api", "jobs", "agent", "ntfy", "cloudflared"}
-MEM = {"api": "512m", "jobs": "1g", "agent": "512m", "ntfy": "64m", "cloudflared": "64m"}
+# ntfy 从 64m 提到 256m：生产实测常驻 44MiB/64MiB=69%，而它是唯一推送出口，
+# 再涨一点就 OOM、所有告警（含 P0）都发不出去（v0.2.177）。
+MEM = {"api": "512m", "jobs": "1g", "agent": "512m", "ntfy": "256m", "cloudflared": "64m"}
 
 
 def test_compose_rules():

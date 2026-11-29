@@ -177,7 +177,10 @@ services:
       - ./deploy/ntfy/server.yml:/etc/ntfy/server.yml:ro
     expose:
       - "2586"
-    mem_limit: 64m
+    # **64m 太紧**（v0.2.177，生产实测）：ntfy 常驻已 44MiB / 64MiB = 69%，
+    # 而它是**唯一推送出口**——再涨 20MiB 就 OOM，那时所有告警（含 P0）
+    # 都发不出去。前面没有任何降级/备用通道，11-24 已经演示过一次整链路不可用。
+    mem_limit: 256m
     # ntfy 只做推送转发。
     cpus: 0.1
     restart: unless-stopped

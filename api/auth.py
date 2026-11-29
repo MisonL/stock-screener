@@ -294,8 +294,10 @@ def _sweep(now: float) -> None:
     仍在窗口内（或仍在封锁中）的条目必须保留——否则清扫等于帮攻击者重置计数。
     """
     global _last_sweep
+    # **`_anon` 必须一起判**（v0.2.177 审查）：它同样是"每个来源 IP 一条"，
+    # 少了这一项，匿名面被海量 IP 撑大时早退条件仍然成立 → 永远不清 → 无界增长。
     if (now - _last_sweep < SWEEP_EVERY_S and len(_fails) <= MAX_TRACKED
-            and len(_hook_hits) <= MAX_TRACKED):
+            and len(_hook_hits) <= MAX_TRACKED and len(_anon) <= MAX_TRACKED):
         return
     _last_sweep = now
     # **`_hook_hits` 必须一起扫**：它同样是"只出现一次的 key"模式
@@ -327,6 +329,17 @@ def _sweep(now: float) -> None:
             key=lambda kv: kv[1][0])[:overflow]
         for k, _v in victims:
             _hook_hits.pop(k, None)
+
+    # `_anon` 与 `_hook_hits` 同一形态：公网扫描器/匿名首屏会给每个来源建一条。
+    # 它原来**完全没有容量上限**（审查实测 12000 条，`_sweep` 一条都不削）。
+    if len(_anon) > MAX_TRACKED:
+        target = int(MAX_TRACKED * 0.8)
+        overflow = len(_anon) - target
+        victims = sorted(
+            ((k, v) for k, v in _anon.items() if v[2] <= now),
+            key=lambda kv: kv[1][0])[:overflow]
+        for k, _v in victims:
+            _anon.pop(k, None)
 
     if len(_fails) > MAX_TRACKED:
         over = len(_fails) - MAX_TRACKED

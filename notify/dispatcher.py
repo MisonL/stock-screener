@@ -12,6 +12,10 @@
 """
 from __future__ import annotations
 
+import logging
+
+log = logging.getLogger(__name__)
+
 import json
 import sqlite3
 from datetime import datetime, timedelta
@@ -82,7 +86,13 @@ class Dispatcher:
         """每秒 job 调：到点的合并缓冲在这里发出（也是唯一 flush 点）。"""
         # **先丢跨日的，再 flush**：反过来的话，隔夜的缓冲会被判定「窗口早就到了」
         # 而立刻发出去，正是要避免的陈旧推送
-        self._drop_stale()
+        dropped = self._drop_stale()
+        if dropped:
+            # **丢弃必须留痕**（v0.2.177 审查）：`_drop_stale` 早就算好了条数，
+            # 但 tick 把它扔了——15:00–15:05 入队的板块合并批/池子上溢汇总会
+            # 静默消失，事后查 push_log、/api/status、收盘摘要全都看不到它们。
+            log.warning("合并缓冲跨日丢弃 %d 条（收盘后入队，次日不再发）", dropped)
+            self.dropped_stale = getattr(self, "dropped_stale", 0) + dropped
         self._flush_due()
 
     def _drop_stale(self) -> None:

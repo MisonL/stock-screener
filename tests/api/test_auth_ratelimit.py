@@ -336,3 +336,49 @@ def test_without_whitelist_falls_back_to_private(monkeypatch):
         assert A._is_trusted_peer("172.18.0.5") is True
     finally:
         monkeypatch.setattr(A, "_TRUSTED_CACHE", None)
+
+
+def test_anon_bucket_has_a_hard_capacity(monkeypatch):
+    """匿名 401 的桶必须有硬容量（2026-11-29）。
+
+    它原先只靠"窗口过期就删"，而匿名 401 是**每个来源 IP 一条**、
+    公网扫描下会无界增长。而且它不参与 sweep 的短路判断，
+    等于连周期清理都绕过了。
+    """
+    import api.auth as A
+
+    monkeypatch.setattr(A, "MAX_TRACKED", 100)
+    A._anon.clear()
+    A._last_sweep = 0.0
+    now = 1e9
+    # **必须在窗口内**：窗口外的条目会被 sweep 的第一个循环直接删掉，
+    # 根本走不到削峰那一行 —— 第一版就是这么写的，注入时不红。
+    for i in range(500):                      # 500 个不同来源，窗口内、未封锁
+        A._anon[f"10.0.{i // 250}.{i % 250}"] = (now - 1, 1, 0.0)
+    A._sweep(now)
+    assert len(A._anon) <= 100, f"匿名桶涨到 {len(A._anon)} 条，没有硬容量"
+    A._anon.clear()
+
+
+def test_fails_bucket_evicts_to_low_watermark(monkeypatch):
+    """`_fails` 到顶后必须一次削到 80%，否则每个新 key 都全表遍历。
+
+    只削到 `MAX_TRACKED` 的话容量会稳定卡在 MAX_TRACKED+1：
+    每次新来源都重新触发一次全表遍历 + 排序 —— 攻击者用海量 IP 时
+    反而把限流器本身变成放大器。
+    `_hook_hits` 早就这么改了，`_fails` 漏了。
+    """
+    import api.auth as A
+
+    monkeypatch.setattr(A, "MAX_TRACKED", 100)
+    A._fails.clear()
+    A._last_sweep = 0.0
+    now = 1e9
+    # 窗口内、未封锁：第一个循环不会删它们，只能靠削峰
+    for i in range(200):
+        A._fails[f"k{i}"] = (now - 1, 1, 0.0)
+    A._sweep(now)
+    assert len(A._fails) <= 80, (
+        f"削峰后仍剩 {len(A._fails)} 条（应 <= 80% of MAX_TRACKED）—— "
+        "下一个新 key 会再次触发全表遍历")
+    A._fails.clear()

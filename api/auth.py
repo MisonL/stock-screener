@@ -373,7 +373,7 @@ def _sweep(now: float) -> None:
     """
     global _last_sweep
     if (now - _last_sweep < SWEEP_EVERY_S and len(_fails) <= MAX_TRACKED
-            and len(_hook_hits) <= MAX_TRACKED):
+            and len(_hook_hits) <= MAX_TRACKED and len(_anon) <= MAX_TRACKED):
         return
     _last_sweep = now
     # **`_hook_hits` 必须一起扫**：它同样是"只出现一次的 key"模式
@@ -406,8 +406,30 @@ def _sweep(now: float) -> None:
         for k, _v in victims:
             _hook_hits.pop(k, None)
 
+    # **`_anon` 也要有硬容量**（2026-11-29，回归审查）。它原先只靠
+    # "窗口过期就删"，而匿名 401 是**每个来源 IP 一条**、公网扫描下
+    # 会无界增长 —— 而且它根本不参与上面那个 `return` 的短路判断，
+    # 所以哪怕扫了也拦不住。
+    if len(_anon) > MAX_TRACKED:
+        target = int(MAX_TRACKED * 0.8)
+        over = len(_anon) - target
+        victims = sorted(
+            ((k, v) for k, v in _anon.items() if v[2] <= now),
+            key=lambda kv: kv[1][0],
+        )[:over]
+        for k, _v in victims:
+            _anon.pop(k, None)
+
     if len(_fails) > MAX_TRACKED:
-        over = len(_fails) - MAX_TRACKED
+        # **必须削到 80%，不能只削到 MAX_TRACKED**（2026-11-29，回归审查）。
+        # 只削掉溢出的那 1 条的话，容量会稳定卡在 MAX_TRACKED+1 ——
+        # 于是**每一个新来源都重新触发一次全表遍历 + 排序**，
+        # 正好是这条路要避免的 O(N) 每请求开销（攻击者用海量 IP 时
+        # 反而把限流器本身变成放大器）。
+        # `_hook_hits` 早就这么改了（削到 80%，再涨回来要 2000 个新 key），
+        # `_fails` 漏了。
+        target = int(MAX_TRACKED * 0.8)
+        over = len(_fails) - target
         evictable = sorted(
             (k for k, (_ws, _c, blocked) in _fails.items() if blocked <= now),
             key=lambda k: _fails[k][0],

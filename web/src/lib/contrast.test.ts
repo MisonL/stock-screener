@@ -228,6 +228,22 @@ describe("设计令牌对比度（WCAG AA）", () => {
       if (!defs.has(m[1])) missing.push(`${m[1]} @ style.css`);
     }
     expect([...new Set(missing)], `引用了未定义的令牌：${missing.join(", ")}`).toEqual([]);
+
+    // **反过来也要扫**：TSX 里不许出现字面色值（2026-11-29）。
+    // K 线的 SVG 属性写死了 `#666`/`#999`/`#ccc`：深色下 #666 压在
+    // #161b22 上只有 3.3，而那是一个**读数**（箱体上下沿的数值）。
+    // 这些不会走 CSS 令牌，只有扫源码才拦得住。
+    const hexOffenders: string[] = [];
+    for (const f of files) {
+      const text = readFileSync(f, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/^\s*\/\/.*$/gm, "");
+      for (const m of text.matchAll(/(?:stroke|fill|color|background)\s*[:=]\s*"?#[0-9a-fA-F]{3,8}/g)) {
+        hexOffenders.push(`${m[0]} @ ${f.split("/src/")[1]}`);
+      }
+    }
+    expect(hexOffenders, `TSX 里有字面色值（不会跟随主题）：${hexOffenders.join(", ")}`)
+      .toEqual([]);
   });
 
   test("错误/降级类必须有样式（否则失败与正常长得一样）", () => {

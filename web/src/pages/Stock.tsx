@@ -48,8 +48,8 @@ export function KLineChart({ bars, overlays }: { bars: KBar[]; overlays: { value
           以前这里直接 `o.value.toFixed(2)`，一个 undefined 就把整页画崩了。 */}
       {lines.map((o) => (
         <g key={o.label}>
-          <line x1={PAD} x2={W} y1={y(o.value)} y2={y(o.value)} stroke="#999" strokeDasharray="4 4" />
-          <text x={W - 60} y={y(o.value) - 4} fontSize="11" fill="#666">{o.label} {o.value.toFixed(2)}</text>
+          <line x1={PAD} x2={W} y1={y(o.value)} y2={y(o.value)} stroke="var(--line-strong)" strokeDasharray="4 4" />
+          <text x={W - 60} y={y(o.value) - 4} fontSize="11" fill="var(--ink-2)">{o.label} {o.value.toFixed(2)}</text>
         </g>
       ))}
 
@@ -73,7 +73,7 @@ export function KLineChart({ bars, overlays }: { bars: KBar[]; overlays: { value
               y={volY(b.volume)} width={bodyW} height={VOL_TOP + VOL_H - volY(b.volume)}
               fill={`var(${changeColor(b.close >= b.open ? 1 : -1)})`} opacity="0.6" />
       ))}
-      <line x1={PAD} x2={W} y1={VOL_TOP + VOL_H} y2={VOL_TOP + VOL_H} stroke="#ccc" />
+      <line x1={PAD} x2={W} y1={VOL_TOP + VOL_H} y2={VOL_TOP + VOL_H} stroke="var(--line)" />
     </svg>
   );
 }

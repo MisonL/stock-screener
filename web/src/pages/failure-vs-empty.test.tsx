@@ -1000,3 +1000,44 @@ describe("日志页：回合被截断必须说出来", () => {
     expect(document.body.textContent).toContain("只显示最近");
   });
 });
+
+describe("涨跌停价的 -1 哨兵", () => {
+  // 2026-11-30：北交所/退市整理股上，腾讯对涨跌停价返回 -1 表示"不知道"
+  // （后端自己的 limit_unknown 判据就是 limit_up <= 0）。而页面原先只判
+  // `up != null`，于是在标题下印出「涨停 -1.00 ｜ 跌停 -1.00」——
+  // 一个具体到分的价格，而且是负的。
+
+  const stub = (quote: Record<string, unknown>) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      const body = url.startsWith("/api/kline/") ? { bars: [] }
+        : url.startsWith("/api/pool") ? { trade_date: 20261030, rows: [] }
+        : { code: "sh600519", price: 10, prev_close: 9.5, ...quote };
+      return new Response(JSON.stringify(body), { status: 200,
+        headers: { "Content-Type": "application/json" } });
+    });
+  };
+
+  test("up/down 都是 -1 时不印涨跌停", async () => {
+    stub({ code: "sh600519", market: "cn_main", price: 10, up: -1, down: -1 });
+    render(<Stock code="sh600519" market="cn_main" />);
+    await waitFor(() => expect(document.body.textContent).toContain("10.00"));
+    expect(document.body.textContent).not.toContain("-1.00");
+    expect(document.body.textContent).not.toContain("涨停");
+  });
+
+  test("只有 up 没有 down 时也不印半截句子", async () => {
+    stub({ code: "sh600519", market: "cn_main", price: 10, up: 11, down: null });
+    render(<Stock code="sh600519" market="cn_main" />);
+    await waitFor(() => expect(document.body.textContent).toContain("10.00"));
+    expect(document.body.textContent).not.toContain("跌停");
+  });
+
+  test("两个都是真价格时正常印", async () => {
+    stub({ code: "sh600519", market: "cn_main", price: 10, up: 11, down: 9 });
+    render(<Stock code="sh600519" market="cn_main" />);
+    await waitFor(() => expect(document.body.textContent).toContain("涨停"));
+    expect(document.body.textContent).toContain("11.00");
+    expect(document.body.textContent).toContain("9.00");
+  });
+});

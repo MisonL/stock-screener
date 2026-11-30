@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useRef, useState } from "react";
+import { StrictMode, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 import { MARKETS, MARKET_LABEL, marketForRoute, marketFromCode, resolveMarket, setMarket, type Market } from "./lib/market";
@@ -82,6 +82,19 @@ export function App() {
   // 指数栏也要把失败**说出来**（2026-11-28）：原先只取 `data`，
   // `/api/quotes` 挂掉时指数栏静默变空，读者以为"这个市场没有指数"。
   const { data: quotes, error: quotesErr } = usePoll<{ rows: QuoteRow[] }>("/api/quotes", 30_000);
+  // **只列真正启用的市场**（2026-11-30）：`MARKETS` 是硬编码的六个，而
+  // `config/markets.yaml` 里 cn_bse/hk/us 都是 `false`。于是下拉里躺着
+  // 三个选中后必定空白的市场 —— 而空态还会说「选股任务可能还没跑」，
+  // 把一个**配置上就没开**的市场说成"可能还没跑"，等于让用户去等一个
+  // 永远不会来的东西。
+  // `/api/status` 本来就带着 markets.yaml 的内容，直接用它。
+  const { data: status } = usePoll<{ markets?: Record<string, unknown> }>("/api/status", 300_000);
+  const markets = useMemo<Market[]>(() => {
+    const raw = status?.markets;
+    if (!raw || typeof raw !== "object") return MARKETS;   // 还没取到/形状不对：保持原样，不要突然少几项
+    const on = MARKETS.filter((m) => raw[m] === true);
+    return on.length > 0 ? on : MARKETS;                   // 全关是异常配置，别把下拉清空
+  }, [status]);
 
   const choose = (m: Market) => {
     setCurrent(m);
@@ -101,7 +114,7 @@ export function App() {
         <label>
           市场{" "}
           <select value={shownMarket} onChange={(e) => choose(e.target.value as Market)}>
-            {MARKETS.map((m) => <option key={m} value={m}>{MARKET_LABEL[m]}</option>)}
+            {markets.map((m) => <option key={m} value={m}>{MARKET_LABEL[m]}</option>)}
           </select>
         </label>
       </header>

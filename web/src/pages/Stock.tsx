@@ -139,6 +139,9 @@ export function Stock({ code, market }: { code: string; market: string }) {
   // 标题会印成「0.00 (-100.00%)」—— 一个具体的错数字，还按"跌"上色。
   // 而完全相同的那条 /api/quote 行在 Quotes 页显示「—」，两页给出互斥结论。
   const priceOk = Number.isFinite(quote?.price) && quote!.price !== 0;
+  // 涨跌停价：`> 0` 才是真价格。`-1` 是上游的"不知道"，0 是缺失。
+  const priceOf = (v: number | null | undefined) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
   const chg = priceOk && Number.isFinite(quote?.prev_close) && quote!.prev_close !== 0
     ? ((quote!.price / quote!.prev_close) - 1) * 100
     : null;
@@ -197,9 +200,15 @@ export function Stock({ code, market }: { code: string; market: string }) {
         </p>
       )}
 
-      {/* 港美股不显示涨跌停价：那边没有这个概念，显示出来只是错误信息 */}
-      {isCn && quote?.up != null && (
-        <p>涨停 {quote.up.toFixed(2)} ｜ 跌停 {quote.down?.toFixed(2)}</p>
+      {/* 港美股不显示涨跌停价：那边没有这个概念，显示出来只是错误信息。
+
+          **`-1` 是腾讯的"不知道"哨兵，不是价格**（2026-11-30）。
+          判据原先只有 `up != null`，于是北交所/退市整理股（后端自己的
+          `limit_unknown` 判据就是 `limit_up <= 0`）会在标题下印出
+          「涨停 -1.00 ｜ 跌停 -1.00」—— 一个具体到分的价格，而且是负的。
+          两个都要判：只判 up 时，down 缺失会渲染出「跌停 」这种半截句子。 */}
+      {isCn && priceOf(quote?.up) != null && priceOf(quote?.down) != null && (
+        <p>涨停 {priceOf(quote?.up)!.toFixed(2)} ｜ 跌停 {priceOf(quote?.down)!.toFixed(2)}</p>
       )}
     </section>
   );

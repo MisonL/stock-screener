@@ -720,8 +720,19 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
 
     # 跨日缺口：从「最后一次成功的 eod」之后逐日补跑（最多 5 天，避免一次开机跑一整天）
     cal = TradingCalendar(conn)
-    done = _last_eod_date(conn)
-    closed = [d for d in sorted(cal.days) if d < _ymd(today) and (done is None or d > done)]
+    # **按「有没有 marker」选候选，而不是「大于最后一个 marker」**
+    # （2026-11-30，P1）。后者有个空洞：若 marker 是 10-28 和 10-30、
+    # 缺 10-29，则 `done = 1030`，候选变成「大于 1030」——**10-29 永远不再补**，
+    # 而它缺的那根 bar 会让次日 EOD 的 `prev_day` 直接跨过去。
+    #
+    # 换成集合差：所有没有 marker 的交易日都是候选（下面仍只取最后 5 天）。
+    _done_markers = {
+        int(str(r[0]).split(".", 1)[1])
+        for r in conn.execute("SELECT name FROM job_state WHERE name LIKE 'eod.%'")
+        if str(r[0]).split(".", 1)[1].isdigit()
+    }
+    closed = [d for d in sorted(cal.days)
+              if d < _ymd(today) and d not in _done_markers]
 
     # **当天也要补**：cron 的 misfire_grace_time 只有 5 分钟，进程只要恰好在
     # 15:05–15:10 之间不在（部署、重启、崩溃），当天 EOD 就永远不跑——

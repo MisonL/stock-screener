@@ -504,6 +504,43 @@ class AgentMain:
         except Exception:                                  # noqa: BLE001
             return True
 
+    def budget_gap_note(self) -> str:
+        """「预扣口径已满 / 真实只用了多少」的一句话诊断。
+
+        **这是本项目最贵的一条设计取舍**：`Budget.deduct()` 扣的是保守预扣
+        （字符×0.7 + `max_tokens`）且**不退不补**，所以额度总会比真实花费先用完。
+        设计上接受这个代价（"从机制上排除花超"），但**差距有多大必须让人看见**——
+        否则现象只有一个：「下午 agent 忽然不说话」，而没人知道真实才用了一半。
+
+        生产 2026-11-30 实测：预扣 5,499,142 / 5,500,000 = 100%，真实 3,221,507 = 58.6%，
+        agent 从 14:22 起就没再产出回合，而当天真实额度还剩 41%。
+        """
+        try:
+            limit_in = max(1, int(self.deps.budget.limit_in))
+            limit_out = max(1, int(self.deps.budget.limit_out))
+            used_in, used_out = self.deps.budget._used()      # noqa: SLF001
+        except Exception:                                     # noqa: BLE001
+            return ""
+        real = self._real_used()
+        reserved = max(used_in / limit_in, used_out / limit_out)
+        if real is None:
+            return f"预扣已用 {reserved:.0%}（无真实用量可对照）"
+        real_pct = max(real[0] / limit_in, real[1] / limit_out)
+        note = f"预扣已用 {reserved:.0%}、真实只用 {real_pct:.0%}"
+        if reserved >= 0.9 and real_pct < 0.75:
+            # 按这个倍率反推：要让**真实**跑满当前上限，配置上限该设多大。
+            # 两个维度分别算——把它们加在一起再乘倍率会把建议值放大约 13%。
+            ratio = (reserved / real_pct) if real_pct > 0 else 0
+            if ratio:
+                def _ceil_thousand(x: float) -> int:
+                    return int(x / 1000 + 0.999) * 1000
+                note += (f"。**预扣与真实差 {ratio:.1f} 倍**，额度提前耗尽；"
+                         f"如要真实跑满全天，可把 llm.budget.agent 从 "
+                         f"[{limit_in}, {limit_out}] 上调到约 "
+                         f"[{_ceil_thousand(limit_in * ratio)}, "
+                         f"{_ceil_thousand(limit_out * ratio)}]")
+        return note
+
     def _budget_exhausted_now(self) -> bool:
         """**预算现在跑不动了吗**——从 `llm_budget` 直接推导，可跨进程重建。
 
@@ -957,6 +994,14 @@ class AgentMain:
         self._maybe_probe_budget()
         self.budget_exhausted = self._budget_exhausted_now()
         if self.budget_exhausted:
+            # **额度一耗尽就把差距说清楚**（v0.2.186）：否则现象只有"下午忽然不
+            # 说话"，而没人知道真实可能才用了一半。每天只喊一次，避免 2 秒一轮刷屏。
+            today = self.clock.today()
+            if getattr(self, "_gap_noted_day", None) != today:
+                self._gap_noted_day = today
+                note = self.budget_gap_note()
+                if note:
+                    logging.getLogger("agent").warning("预算额度耗尽：%s", note)
             polled = []
         else:
             try:

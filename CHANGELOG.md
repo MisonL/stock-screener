@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.2.182] - 2026-11-30
+
 ###修复（盘中实测暴露的三处）
 
 - **开口的回合没有 why**：`record()` 只取 `result.why / why_silent / title`，

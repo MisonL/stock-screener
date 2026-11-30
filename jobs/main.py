@@ -739,7 +739,21 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
         close_time = cal.close_time(today_ymd) or str(cfg.markets.session.close_time)
         from jobs.eod import _minutes, CLOSE_BUFFER_MIN
 
-        if _minutes(clock.now().time()) >= _minutes(close_time) + CLOSE_BUFFER_MIN:
+        # **门槛必须对齐 EOD cron 的时刻，不能只对齐"收盘+缓冲"**
+        # （2026-11-30，P0）。`config/markets.yaml` 的 `close_time` 是
+        # "14:57"（集合竞价开始），`CLOSE_BUFFER_MIN=5` 得出 **15:02**，
+        # 而 `eod_job` 的 cron 是 **15:05** —— 中间 3 分钟是空档。
+        #
+        # 容器若在 15:02–15:05 之间重启（部署、崩溃重启），这里就会认为
+        # "今天已经过了 EOD 时间"，拿**盘中快照**跑完 EOD 并写 marker；
+        # 15:05 的 cron 看到 marker 已存在就跳过。当天因此永久落在
+        # 一个未定盘的 bar 上，而选股池是用它算的。
+        #
+        # 判据改成 `max(收盘+缓冲, eod cron 时刻)`：cron 之前一律不补，
+        # 让 15:05 那次正常跑。
+        _eod_cron_min = _minutes(_EOD_CRON_HM)
+        if _minutes(clock.now().time()) >= max(
+                _minutes(close_time) + CLOSE_BUFFER_MIN, _eod_cron_min):
             marker = conn.execute("SELECT 1 FROM job_state WHERE name = ?",
                                     (f"eod.{today_ymd}",)).fetchone()
             if marker is None:
@@ -789,16 +803,27 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
         try:
             # 用钉在该日的时钟：run_eod 只认 clock.today()，快照日期闸保证不会写错日
             report = runner(cfg, reg, eod_conn, _DayClock(clock, day))
-        except Exception as exc:               # noqa: BLE001 —— 补跑失败停在这里并留痕
+        except Exception as exc:               # noqa: BLE001 —— 补跑失败要留痕
             out["eod_failed"].append({"date": day, "error": repr(exc)})
-            break
+            # **同样不能 break**：某一天的上游异常不该让当天也放弃。
+            log.warning("EOD 补跑 %s 失败：%r，继续补后续日期", day, exc)
+            continue
         if getattr(report, "skipped", False):
-            # **跳过就停**：`skipped` 的成因是「快照日期不是该日」（节假日/上游还停在
-            # 上个交易日），后续日期必然同样跳过。继续 `continue` 会把 5 天各跑一遍，
-            # 每次重启都会白发一批重复的快照请求（`job_state` 为空时必然如此）。
-            # 不写 marker 是对的（那天确实没跑成），但没必要把后面几天也试一遍。
+            # **不能 break**（2026-11-30，P0）。原先的注释说"后续日期必然
+            # 同样跳过"，那个理由不成立：`skipped` 的成因不只有"快照停在
+            # 上个交易日"，还有"宇宙未回填"（eod.py 的 `if not codes`）。
+            # 这两种都不保证后面几天也跳过。
+            #
+            # 实测：10-28 因故没跑、10-29 也缺、10-30 收盘后进程才起来 →
+            # 候选是 [1028, 1029, 1030]，1028 一 skipped 就 break，
+            # **当天（1030）的 bar 一条都没写**，而没有任何日志或告警。
+            # 循环是按日期升序的，"最旧的那天坏了"不该连累最新那天。
+            #
+            # 不写 marker 是对的（那天确实没跑成），但必须**留痕**：
+            # 用户看到的是"今天没有池子"，而这里知道是因为哪一天卡住了。
             out["eod_skipped"].append(day)
-            break
+            log.warning("EOD 补跑跳过 %s（快照日期不符/宇宙未回填），继续补后续日期", day)
+            continue
         # marker 走共享连接，由共享写锁保护
         with write_lock, conn:
             conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
@@ -1080,6 +1105,13 @@ def make_refresh_hooks(mcp, cfg, conn):
 #: 而 healthcheck 的 `start_period` 只有 300 秒。这段时间里 tick 可能还没跑，
 #: 无条件 touch，避免把"正在恢复"误判成"挂了"。
 BOOT_GRACE_S = 900
+#: EOD 定时任务的触发时刻（`eod_job` 的 cron 是 15:05），HH:MM。
+#: 启动补跑的时间门必须与它对齐：只对齐"收盘+缓冲"会在两者之间的空档
+#: 用盘中快照跑完 EOD（2026-11-30 修的 P0）。
+#: 存成字符串是为了用 `_minutes()` 比较 —— 这里 `time` 已被 `import time`
+#: 占住（模块名），`time(15,5)` 会炸。
+_EOD_CRON_HM = "15:05"
+
 #: 超过这个秒数没有 tick，就认为调度已经停了。
 TICK_STALE_S = 120
 #: 进程启动时刻（模块级，import 时定一次）。

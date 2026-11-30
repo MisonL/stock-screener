@@ -275,8 +275,12 @@ def test_startup_recovery_stops_on_eod_failure(env):
         raise RuntimeError("eod boom")
 
     out = startup_recovery(env.cfg, env.conn, env.clock, reg=None, run_eod=boom)
-    assert len(calls) == 1
-    assert out["eod_failed"] and "boom" in out["eod_failed"][0]["error"]
+    # **不能 break**（2026-11-30，P0）：某一天的上游异常不该让当天也放弃。
+    # 原先 `break`，于是"最旧那天坏了"会连累最新那天 —— 实测 10-28 跳过、
+    # 10-30 收盘后重启时，当天的 bar 一条都没写，且无任何日志。
+    assert len(calls) >= 1, "至少要尝试一天"
+    assert out["eod_failed"], "失败了却没记录"
+    assert "boom" in out["eod_failed"][0]["error"]
     assert not out["eod_ran"]
     assert env.conn.execute(
         "SELECT count(*) FROM job_state WHERE name LIKE 'eod.%'").fetchone()[0] == 0
@@ -420,9 +424,16 @@ def test_startup_recovery_skips_when_no_eod_marker_and_calendar_huge(env):
     out = jobs_main.startup_recovery(
         env.cfg, env.conn, env.clock, reg=None, run_eod=_fake_eod,
         refresh_actions=lambda: 1, refresh_suspensions=lambda: 1)
-    # 只有一次「试跑」，跑完就按 skipped 停下，不继续把 5 天全试一遍
-    assert len(calls) == 1, f"skipped 之后还在补跑：{calls}"
+    # **skipped 不再 break**（2026-11-30，P0）：
+    # 原先的注释说"后续日期必然同样跳过"，但 `skipped` 还有另一个成因
+    # （宇宙未回填），不保证后面也跳。实测 10-28 跳过 + 10-30 收盘后重启
+    # 时，当天的 bar 一条都没写，且没有任何日志。
+    #
+    # 代价是每次重启最多多试几天（候选已限制在最后 5 天）——
+    # 用几十个快照请求换"当天不漏"，这个交换是值得的。
+    assert len(calls) > 1, f"skipped 之后仍然 break 了，后续日期不会再补：{calls}"
     assert out.get("eod_skipped")
+    assert not out.get("eod_ran"), "全是 skipped 时不该有 ran"
 
 
 def test_self_check_llm_reads_env_not_missing_file(env, monkeypatch):
@@ -1943,3 +1954,82 @@ def test_tick_epoch_updates_outside_trading_hours():
     assert i_epoch < i_session, (
         "tick_last_epoch 写在 _in_session 判断之后 —— 非交易时段会整夜冻结，"
         "心跳线程会把正常进程判成 stale")
+
+
+def test_startup_recovery_does_not_run_eod_before_the_cron_time(env, monkeypatch):
+    """收盘后重启不许在 EOD cron 之前用盘中快照出池（2026-11-30，P0）。
+
+    `config/markets.yaml` 的 `close_time` 是 "14:57"（集合竞价开始），
+    `CLOSE_BUFFER_MIN=5` 得出 **15:02**，而 `eod_job` 的 cron 是 **15:05**
+    —— 中间 3 分钟是空档。
+
+    容器若在 15:02–15:05 之间重启，原先会认为"今天已过 EOD 时间"，
+    拿**盘中快照**跑完 EOD 并写 marker；15:05 的 cron 看到 marker 就跳过。
+    当天永久落在一个未定盘的 bar 上，而选股池是用它算的。
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from jobs import main as jobs_main
+
+    calls = []
+
+    def _fake_eod(cfg, reg, conn, clock):
+        from jobs.eod import EodReport
+
+        calls.append(clock.today())
+        return EodReport(skipped=False)
+
+    SH = ZoneInfo("Asia/Shanghai")
+
+    class _Clock:
+        def __init__(self, hm):
+            self._hm = hm
+
+        def today(self):
+            return 20261130
+
+        def now(self):
+            h, m = self._hm.split(":")
+            return datetime(2026, 11, 30, int(h), int(m), tzinfo=SH)
+
+    for hm, should_run in (("15:03", False), ("15:04", False), ("15:05", True)):
+        calls.clear()
+        raw = env.conn
+        # 清掉 marker，模拟"今天还没跑"
+        with raw:
+            raw.execute("DELETE FROM job_state WHERE name LIKE 'eod.%'")
+        jobs_main.startup_recovery(
+            env.cfg, raw, _Clock(hm), reg=None, run_eod=_fake_eod,
+            refresh_actions=lambda: 1, refresh_suspensions=lambda: 1)
+        ran_today = 20261130 in calls
+        assert ran_today is should_run, (
+            f"{hm} 时{'没有' if not should_run else ''}补跑 EOD —— "
+            f"实际 calls={calls}（15:02–15:05 是空档，不该用盘中快照出池）")
+
+
+def test_eod_skipped_does_not_abort_later_days(env, monkeypatch):
+    """一天 skipped 不许让后面的天（含当天）全部放弃（2026-11-30，P0）。
+
+    补跑循环按日期升序。原先最旧那天一 skipped 就 `break`，
+    于是"10-28 因故没跑、10-30 收盘后进程才起来"时，**当天的 bar 一条都没写**，
+    而且没有任何日志或告警 —— 用户看到的是"今天没有池子"。
+    """
+    from jobs import main as jobs_main
+    from jobs.eod import EodReport
+
+    seen = []
+
+    def _fake_eod(cfg, reg, conn, clock):
+        seen.append(clock.today())
+        # 最旧那天跳过，后面正常
+        return EodReport(skipped=(len(seen) == 1))
+
+    out = jobs_main.startup_recovery(
+        env.cfg, env.conn, env.clock, reg=None, run_eod=_fake_eod,
+        refresh_actions=lambda: 1, refresh_suspensions=lambda: 1)
+    if len(out["eod_days"]) > 1:
+        assert len(seen) == len(out["eod_days"]), (
+            f"skipped 之后提前停了：候选 {out['eod_days']}，只试了 {seen}")
+        assert out["eod_ran"], "后续日期补成了却没有记录"
+        assert out["eod_skipped"], "跳过的日期没记录"

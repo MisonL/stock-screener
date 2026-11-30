@@ -98,8 +98,7 @@ describe("推送日志：失败不许一直显示「加载中…」", () => {
 
 describe("自选股：删除失败不许报「已删除」", () => {
   test("DELETE 返回 500 时明确说失败", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const path = String(input);
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
       if (init?.method === "DELETE") {
         return new Response("boom", { status: 500 });
       }

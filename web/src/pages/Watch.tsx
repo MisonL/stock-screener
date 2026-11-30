@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { deleteJson, getJson, postJson, usePoll } from "../lib/api";
+import { deleteJson, postJson, usePoll } from "../lib/api";
 import { colorVar } from "../lib/colors";
 import { Link } from "../components/Link";
 import { ErrorNote, Loading, StaleNote } from "../components/Status";

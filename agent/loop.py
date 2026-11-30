@@ -548,8 +548,17 @@ async def _finalize(decision: TurnDecision, rounds: int, tool_calls: list[dict],
         # 半路提醒…）由 jobs 的模板通道负责第一段，agent 这边**没有第一段可追加**——
         # 一律走 second_segment 的话，B 事件的开口决定会被静默丢弃。
         ev = trigger.events[0] if trigger.events else None
-        code = ev.target if ev is not None and getattr(ev, "scope", None) == "stock" else None
-        target = getattr(ev, "target", None) if ev is not None else None
+        if ev is not None:
+            code = ev.target if getattr(ev, "scope", None) == "stock" else None
+            target = getattr(ev, "target", None)
+        else:
+            # **闹钟/心跳回合没有事件，但唤醒自带标的**（v0.2.186，审查发现）：
+            # 这里原来只看 `trigger.events`，而闹钟回合的 `events` 恒为空，
+            # 于是 `target`/`code` 永远是 None —— 所有"回访某只票"的便签都退化成
+            # 无标的市场便签：标题里没有股票名、`_note_seq` 拼成
+            # `note-market-cn_main-*`，**同票去重也完全失效**（不同票被当成同一条）。
+            target = getattr(trigger, "target", None) or None
+            code = target if _is_stock_target(target) else None
         push = deps.pusher
         if trigger.wake_kind == "event" and trigger.channel == "A":
             base.push_seq = await asyncio.to_thread(
@@ -567,6 +576,23 @@ async def _finalize(decision: TurnDecision, rounds: int, tool_calls: list[dict],
                 critical=_is_critical(ev, deps.cfg))
     base.level = decision.level
     return base
+
+
+def _is_stock_target(target) -> bool:
+    """这个标的是不是**个股**（而不是指数/板块）。
+
+    `_note_seq` 对指数（`sh*`/`sz*` 但市场判为 INDEX）与板块（`pt*`）
+    各有自己的分支，把它们当股票传会让 `push_log.code` 写进一个指数代码，
+    下游按股票聚合的地方（复盘、个股页）就全乱了。
+    """
+    if not target:
+        return False
+    try:
+        from core.market import INDEX, SECTOR, classify_market
+        kind = classify_market(str(target))
+    except Exception:                                  # noqa: BLE001 —— 判不了就当不是个股
+        return False
+    return kind is not None and kind not in (INDEX, SECTOR)
 
 
 def _is_critical(ev, cfg) -> bool:

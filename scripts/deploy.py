@@ -80,14 +80,18 @@ PRESERVE_ON_TARGET = (
 #: 它们决定"会不会真的调 LLM、一天能烧多少"。仓库改了默认值、
 #: 站点还拿着旧值，就是本文件 `PRESERVE_ON_TARGET` 注释里那个反向故障。
 _DRIFT_KEYS = (
-    ("config/agent.yaml", "shadow_mode"),
-    ("config/llm.yaml", "agent:"),
+    # 点分路径，由 `config_drift_report` 解析后**逐键比值**（v0.2.186）。
+    # 原来只能写"键名字符串"、用 `grep -q` 判断存在与否——`budget: [300000, ...]`
+    # 和 `budget: [1500000, ...]` 都算"存在"，漂移检测因此完全空转。
+    ("config/agent.yaml", "attention.shadow_mode"),
     # v0.2.105：这三处从"死配置"变成了真生效，站点若还是旧值，
     # 行为会和仓库默认值不同 —— 必须让运维看见。
     # `max_tokens`：站点 800、仓库 1000（重写路径会被悄悄截断）。
-    ("config/llm.yaml", "max_tokens"),
+    ("config/llm.yaml", "llm.max_tokens"),
     # `p1_score`：站点 60、仓库 0（60 会把低分突破降级成 P2）。
     ("config/notify.yaml", "p1_score"),
+    # 预算：v0.2.71→v0.2.72 那次事故的原点，原来**根本不在清单里**。
+    ("config/llm.yaml", "llm.budget.agent"),
     # `own_history_trim` **不加进来**：它现在是"应该不存在"的键，
     # 而 `_DRIFT_KEYS` 的判据是"键存在与否"，加进去会变成
     # 「删干净了反而报漂移」（实测就是这么报的）。
@@ -95,19 +99,90 @@ _DRIFT_KEYS = (
 
 
 def config_drift_script(target: str) -> str:
-    """生成远端"打印保留配置与仓库默认值差异"的脚本。
+    """生成远端"把保留配置原文吐回来"的脚本。
 
-    **只提示、不覆盖**：站点配置属于运维。但沉默会让人以为新默认值已经生效——
-    v0.2.71→v0.2.72 就是这样：仓库把预算改成 1500000，站点仍是 300000，
-    升级后正式模式打开、预算没跟上，当天 10:42 就打满。
+    **只读不写**：站点配置属于运维，程序绝不覆盖。
+
+    v0.2.186 之前这里只 `grep -q "<key>"`——**只判断键存不存在，从不比较值**。
+    于是它自己注释里承诺的那件事（"仓库改了默认值、站点还拿着旧值"）恰恰
+    检测不到：`budget: [300000, 50000]` 和 `budget: [1500000, 700000]` 都算
+    "键存在"，一声不吭。v0.2.71→v0.2.72 那次事故（仓库把预算改成 1500000、
+    站点仍是 300000、当天 10:42 打满）如果重演，这个检查依然会静默通过。
+    现在把文件原文取回本地，用 YAML 解析后**逐键比值**。
     """
     lines = ["set -e", f"cd {target}"]
-    for rel, key in _DRIFT_KEYS:
-        # 仓库版本先备份成 .new，再与站点版本对比；一致就不吭声
+    seen = []
+    for rel, _key in _DRIFT_KEYS:
+        if rel in seen:
+            continue
+        seen.append(rel)
+        # `cat` 而不是 `grep`：值的比较需要完整结构（列表/嵌套），
+        # 只取一行会把 `budget: [a, b]` 这种写法和多行写法看成不同东西。
         lines.append(f'if test -f "{rel}"; then')
-        lines.append(f'  if ! grep -q "{key}" "{rel}" ; then echo "[配置漂移] {rel} 里没有 {key}"; fi')
+        lines.append(f'  echo "@@FILE {rel}"; cat "{rel}"')
         lines.append("fi")
     return "\n".join(lines)
+
+
+def _dig(data, path: str):
+    """按点分路径取值；取不到返回 `_MISSING`。"""
+    cur = data
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return _MISSING
+        cur = cur[part]
+    return cur
+
+
+_MISSING = object()
+
+
+def config_drift_report(raw: str) -> str:
+    """把远端吐回来的配置原文与仓库默认值逐键比较，返回要打印的提示。
+
+    **失败一律不抛**：这是提示，不是门禁。解析不了的键就跳过并说一句，
+    绝不能让一个提示模块把已经成功的部署翻成失败。
+    """
+    import yaml
+
+    files: dict[str, str] = {}
+    cur_name = None
+    buf: list[str] = []
+    for line in raw.splitlines():
+        if line.startswith("@@FILE "):
+            if cur_name is not None:
+                files[cur_name] = "\n".join(buf)
+            cur_name = line[len("@@FILE "):].strip()
+            buf = []
+        elif cur_name is not None:
+            buf.append(line)
+    if cur_name is not None:
+        files[cur_name] = "\n".join(buf)
+
+    out: list[str] = []
+    for rel, path in _DRIFT_KEYS:
+        if rel not in files:
+            out.append(f"[配置漂移] {rel}：站点上不存在，新默认值不会生效")
+            continue
+        try:
+            site = yaml.safe_load(files[rel]) or {}
+        except Exception as exc:                       # noqa: BLE001 —— 提示模块不抛
+            out.append(f"[配置漂移] {rel}：站点文件解析失败（{exc}），无法核对")
+            continue
+        try:
+            repo_raw = (ROOT / rel).read_text(encoding="utf-8")
+            repo = yaml.safe_load(repo_raw) or {}
+        except Exception:                              # noqa: BLE001
+            continue
+        want, got = _dig(repo, path), _dig(site, path)
+        if want is _MISSING and got is _MISSING:
+            continue
+        if want != got:
+            shown_want = "<仓库无此键>" if want is _MISSING else repr(want)
+            shown_got = "<站点无此键>" if got is _MISSING else repr(got)
+            out.append(f"[配置漂移] {rel} · {path}：仓库默认 {shown_want}"
+                       f"，站点实际 {shown_got}（站点值优先，如需跟进请手工同步）")
+    return "\n".join(out)
 
 
 def _git(*args: str, capture: bool = True) -> str:
@@ -309,7 +384,18 @@ for c in $SVC; do
  #而一次都没执行，pending会停在0——等于「没等过就判通过」。
  st=$(docker ps -a --format '{{{{.Names}}}}|{{{{.Status}}}}' | grep -E "^$c\\|" | head -1)
  case "$st" in
- *health:*) echo "SS_VERIFY=FAIL:健康检查未通过 $st"; exit 0 ;;
+ # **`health: starting` 不是失败**（v0.2.186，审查发现）：它只表示"还在
+ # start_period 里、首次 healthcheck 尚未通过"。jobs 的 start_period 是
+ # 300 秒（DB 迁移 + 首次快照），而默认预算 settle20 + wait90 = 110 秒
+ # ——按原来的写法，一个**完全健康、只是还没跑完冷启动**的新版本会被判
+ # FAIL 并自动回滚。那是最坏的一种"部署成功却退回旧版本"。
+ #
+ # 这里区分成两件事：
+ #   · `(unhealthy)` / Restarting / Exited → 真失败，照旧 FAIL（走回滚）
+ #   · `(health: starting)` → 还没结论，报 UNKNOWN（**不自动回滚**，
+ #     由人看一眼；回滚一个正在启动的版本风险更高）
+ *unhealthy*) echo "SS_VERIFY=FAIL:健康检查未通过 $st"; exit 0 ;;
+ *health:*) echo "SS_VERIFY=UNKNOWN:仍在启动（$st），未取得结论前的等待已用尽"; exit 0 ;;
  esac
 done
 
@@ -1067,8 +1153,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="允许脏工作区（内容仍只取 HEAD）")
     ap.add_argument("--services", default="api jobs agent",
                     help="要 --force-recreate 的服务")
-    ap.add_argument("--verify-wait", type=int, default=90,
- help="部署后最多等多少秒让容器稳定")
+    # **默认必须覆盖 jobs 的 `start_period`**（v0.2.186，审查发现）：
+    # jobs 冷启动（DB 迁移 + 首次快照）最长 5 分钟，而原来默认 90 秒 +
+    # settle 20 秒 = 110 秒——一个健康的版本会在"首次 healthcheck 还没跑"时
+    # 就被判失败。现在 320 秒 > 300 秒，留 20 秒余量。
+    ap.add_argument("--verify-wait", type=int, default=320,
+ help="部署后最多等多少秒让容器稳定（要覆盖 jobs 的 start_period=300s）")
     ap.add_argument("--settle", type=int, default=20,
         help="验收前先无条件观察多少秒（让启动期异常暴露）")
     ap.add_argument("--skip-backup", action="store_true",
@@ -1256,7 +1346,20 @@ def _deploy_body(args, expected_version: str = "", sha: str = "",
                 print("**已中止部署**：不可逆迁移前没有备份，先修好备份再上线")
                 return 1
             print("--skip-backup已指定，继续（风险自担）")
-    snapshot_image(args.host, args.dir)
+    # **回滚点的状态必须处理**（v0.2.186，审查发现）：原来 `snapshot_image()`
+    # 的返回值被直接丢掉。建不起回滚点（`NONE`，比如首次部署、或上次的
+    # `.last_good_image` 指向已被 prune 的镜像而同名 latest 也不在）时，
+    # 程序一声不吭地继续，直到验收失败要回滚，才抛出"**回退失败**"——
+    # 那时既没有回滚点、也已经没有时间补救。
+    snapshot = snapshot_image(args.host, args.dir)
+    if snapshot == "MARKER":
+        print("回滚点：已用上次验收通过的镜像（.last_good_image）")
+    elif snapshot == "LATEST":
+        print("回滚点：已用当前 latest（注意：最近一次部署若未验收通过，它可能是坏版本）")
+    else:
+        print(f"**没有回滚点**（snapshot={snapshot}）：本次验收失败将无法自动回退。"
+              "数据侧仍有升级前备份可用；如需可回滚，请先确认远端存在 "
+              "stock-screener:latest 或可用的 .last_good_image。")
     # **构建前再查一次窗口**（Codex 两轮都点这条）：入口那次检查可能是在
     # 23:24 通过的，而构建要几分钟——真正 `up -d --force-recreate` 时已在
     # 备份窗口内，jobs 被重启，正在拷的 1.3GB 备份被杀（2026-11-24 事故重演）。
@@ -1300,7 +1403,9 @@ def _deploy_body(args, expected_version: str = "", sha: str = "",
     drift = _capture(["ssh", "-o", "BatchMode=yes", args.host,
                       "bash -c " + _sh_quote(config_drift_script(args.dir))])
     if drift and CAPTURE_FAILED not in drift:
-        print(drift.rstrip())
+        report = config_drift_report(drift)
+        if report:
+            print(report.rstrip())
     elif CAPTURE_FAILED in drift:
         print(f"（配置漂移提示取不到：{drift.split(CAPTURE_FAILED, 1)[1].strip()[:120]}，"
               "不影响本次部署）")

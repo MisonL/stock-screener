@@ -89,14 +89,86 @@ def test_critical_extra_lets_the_most_important_note_through():
         "极端行情放行必须仍然有上限，否则等于关掉了日上限")
 
 
-def test_burst_throttle_exists_and_skips_critical():
-    """突发节流必须在，且不能拦极端行情。"""
-    import inspect
-    from agent.push import AgentPusher
+def test_burst_throttle_actually_drops_a_second_note(tmp_path):
+    """**突发节流必须真的生效**（v0.2.186，审查发现）。
 
-    src = inspect.getsource(AgentPusher.agent_note)
-    assert "agent_note_min_gap_s" in src, "没有突发节流：66 秒 5 条会重演"
-    assert "if not critical:" in src, "节流把极端行情也拦了"
+    原来这条只做源码文本匹配（`"agent_note_min_gap_s" in src`），
+    把 `elapsed < gap` 改成 `elapsed < 0`（节流永不自效）全量仍然绿——
+    这正是仓库自己在 `test_backup_lock.py` 里批判过的「文本匹配放过语义变异」。
+
+    现在真跑两次：第一条发出去，紧接着第二条（间隔小于 `gap`）必须被丢弃并计数。
+    """
+    from datetime import datetime as _dt
+
+    from agent.push import AgentPusher
+    from core.clock import FixedClock
+    from core.db import connect as _connect, migrate as _migrate
+    from tests.helpers import SH as _SH
+
+    conn = _connect(tmp_path / "burst.db")
+    _migrate(conn)
+    t0 = _dt(2026, 11, 27, 13, 1, 24, tzinfo=_SH)      # 11-27 那次 66 秒 5 条的起点
+    cfg = _cfg_with_gap(45)
+
+    class _Ntfy:
+        def publish(self, msg):
+            return "ntfy-test-id"
+
+    d = SimpleNamespace(kind="speak", body="普通提醒", why="", level=None)
+
+    class G:
+        text = "普通提醒"
+        ok = True
+        violations = []
+        rewritten = None
+
+    p = AgentPusher(conn, _Ntfy(), cfg, FixedClock(t0))
+    assert p.agent_note(d, G(), None, None, critical=False) is not None, "第一条应该发出去"
+
+    # 10 秒后第二条：间隔 < 45s，必须被节流
+    p2 = AgentPusher(conn, _Ntfy(), cfg, FixedClock(t0.replace(second=34)))
+    assert p2.agent_note(d, G(), None, None, critical=False) is None, (
+        "10 秒后第二条没有被节流——66 秒 5 条的刷屏会重演")
+    row = conn.execute(
+        "SELECT value FROM job_state WHERE name LIKE 'push.dropped.%间隔%'").fetchone()
+    assert row is not None and int(row[0]) >= 1, "节流丢弃没有留下计数"
+
+    # 极端行情不受节流限制
+    p3 = AgentPusher(conn, _Ntfy(), cfg, FixedClock(t0.replace(second=36)))
+    assert p3.agent_note(d, G(), None, None, critical=True) is not None, (
+        "节流把极端行情也拦了——额度本该留给真行情")
+
+
+def test_burst_throttle_releases_after_the_gap(tmp_path):
+    """过了 `gap` 秒就该重新放行：节流不能变成永久静音。"""
+    from datetime import datetime as _dt
+
+    from agent.push import AgentPusher
+    from core.clock import FixedClock
+    from core.db import connect as _connect, migrate as _migrate
+    from tests.helpers import SH as _SH
+
+    conn = _connect(tmp_path / "gap.db")
+    _migrate(conn)
+    t0 = _dt(2026, 11, 27, 13, 1, 0, tzinfo=_SH)
+    cfg = _cfg_with_gap(45)
+
+    class _Ntfy:
+        def publish(self, msg):
+            return "ntfy-test-id"
+
+    d = SimpleNamespace(kind="speak", body="普通提醒", why="", level=None)
+
+    class G:
+        text = "普通提醒"
+        ok = True
+        violations = []
+        rewritten = None
+
+    AgentPusher(conn, _Ntfy(), cfg, FixedClock(t0)).agent_note(d, G(), None, None, critical=False)
+    later = FixedClock(t0.replace(minute=2))            # 60 秒后 > 45 秒
+    assert AgentPusher(conn, _Ntfy(), cfg, later).agent_note(
+        d, G(), None, None, critical=False) is not None, "过了间隔仍被拦：节流变成了永久静音"
 
 
 def test_dropped_notes_leave_a_countable_trace():
@@ -114,6 +186,30 @@ def test_dropped_notes_leave_a_countable_trace():
 
 
 # ---- 行为级：真的跑一遍 agent_note ------------------------------------
+
+class _AgentProxy:
+    """只覆盖 `agent` 段的只读代理。配置对象是 FrozenDict 派生的，不能直接赋值。"""
+
+    def __init__(self, agent, **over):
+        self._agent = agent
+        self._over = over
+
+    def __getattr__(self, name):
+        if name in self._over:
+            return self._over[name]
+        return getattr(self._agent, name)
+
+
+def _cfg_with_gap(gap: int):
+    """真配置做底，只把 `agent_note_min_gap_s` 换掉。"""
+    real = load_config(Path("config"))
+    return SimpleNamespace(
+        notify=real.notify, strategy=real.strategy, llm=real.llm,
+        retry=real.retry, markets=real.markets,
+        enabled_markets=real.enabled_markets,
+        agent=_AgentProxy(real.agent, agent_note_min_gap_s=gap))
+
+
 
 def _harness(tmp_path, *, cap=2, extra=1, gap=45, minute=13, hour=22):
     """建库 + 造一条已满的通道 B 额度，返回 (pusher, conn, clock)。"""

@@ -571,19 +571,52 @@ class AgentMain:
             return enabled, PACE_TOLERANCE_DEFAULT, PACE_FLOOR_DEFAULT
         return enabled, tol, floor
 
+    def _real_used(self) -> tuple[int, int] | None:
+        """当天 agent 的**真实**用量（`token_audit`），读不到返回 None。
+
+        `llm_budget` 记的是**保守预扣**（系数 0.7 token/字符，对实测最大值
+        0.530 留 32% 余量），与真实花费差得很远——生产实测预扣是真实的 3.59 倍。
+        """
+        try:
+            day = self.clock.now().strftime("%Y-%m-%d")
+            row = self.deps.conn.execute(
+                "SELECT sum(coalesce(real_in,0)), sum(coalesce(real_out,0))"
+                " FROM token_audit WHERE pool = 'agent' AND substr(ts,1,10) = ?",
+                (day,)).fetchone()
+        except Exception:                               # noqa: BLE001 —— 读不到就走预扣口径
+            return None
+        if row is None or (not row[0] and not row[1]):
+            return None                                 # 今天还没有审计行
+        return int(row[0] or 0), int(row[1] or 0)
+
     def _pace_used(self) -> float:
         """当天 agent 预算已用比例（输入/输出两维取**较大**者）。
 
         取较大者而不是平均：任一维打满都会让 `deduct()` 直接失败，
         平均会把"输出先爆"的情况抹平。
+
+        **按真实用量算，不是按预扣值**（v0.2.186，审查发现）：原来是拿
+        `llm_budget` 的保守预扣值去比时间进度，而预扣对真实花费的倍率是 3.59 倍。
+        生产 2026-11-30 实测：10:19 配速就把心跳**和全部闹钟**掐了，
+        而当天真实输出只用了 14%——上午就哑火，下午真出事时反而没额度。
+        这正是 `_paced_out` 当初想根治的"上午烧光、下午哑火"，被口径本身重新打开了。
+
+        审计表没有当天行时（首日部署、写入失败）**退回预扣口径**：
+        宁可保守一点少说话，也不能因为读不到审计就放开预算。
         """
         try:
             budget = self.deps.budget
-            used_in, used_out = budget._used()          # noqa: SLF001 —— 同包内部读
             limit_in = max(1, int(budget.limit_in))
             limit_out = max(1, int(budget.limit_out))
         except Exception:                               # noqa: BLE001
             return 0.0                                  # 读不到就别拦
+        real = self._real_used()
+        if real is not None:
+            return max(real[0] / limit_in, real[1] / limit_out)
+        try:
+            used_in, used_out = budget._used()          # noqa: SLF001 —— 同包内部读
+        except Exception:                               # noqa: BLE001
+            return 0.0
         return max(used_in / limit_in, used_out / limit_out)
 
     def _paced_out(self, now) -> bool:

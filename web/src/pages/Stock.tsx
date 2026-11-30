@@ -3,6 +3,7 @@ import { getJson, usePoll } from "../lib/api";
 import { aggregate, type KBar, type Period } from "../lib/aggregate";
 import { changeColor } from "../lib/colors";
 import { boxOverlay, posInBox, type PoolRow } from "../lib/boxOverlay";
+import { ErrorNote } from "../components/Status";
 
 type Quote = { code: string; price: number; prev_close: number; volume: number; up?: number; down?: number };
 
@@ -22,8 +23,13 @@ const PAD = 40;
  * 几十~上千根 bar 用 SVG 画，不引图表库——体积与离线可用性都更好。
  * 颜色沿用全局红涨绿跌（§8.1），实体按 `close >= open` 上色。
  */
-export function KLineChart({ bars, overlays }: { bars: KBar[]; overlays: { value: number; label: string }[] }) {
-  if (bars.length < 2) return <p className="muted">没有足够的 K 线</p>;
+export function KLineChart({ bars, overlays, emptyHint }: {
+  bars: KBar[];
+  overlays: { value: number; label: string }[];
+  /** 还在加载时显示它，而不是直接断言"没有足够的 K 线"。 */
+  emptyHint?: string;
+}) {
+  if (bars.length < 2) return <p className="muted">{emptyHint ?? "没有足够的 K 线"}</p>;
 
   // **无效的 overlay 必须在算坐标轴之前就滤掉**：
   // `Math.max(..., undefined)` 是 NaN，top/bottom 一起变 NaN，
@@ -84,6 +90,8 @@ export function Stock({ code, market }: { code: string; market: string }) {
   const [daily, setDaily] = useState<KBar[]>([]);
   const [pool, setPool] = useState<PoolRow | null>(null);
   const [klineError, setKlineError] = useState<string | null>(null);
+  // 加载中：`bars` 为空但请求还没回来时，不该显示"没有足够的 K 线"
+  const [loading, setLoading] = useState(true);
 
   // **请求要能被取消**：切周期（日→周）时旧的慢响应晚回来，会把周线覆盖成日线，
   // 而图表按 `period=week` 聚合日线 → 蜡烛数量、箱体位置全错，且没有任何报错。
@@ -92,6 +100,7 @@ export function Stock({ code, market }: { code: string; market: string }) {
     let cancelled = false;
     setDaily([]);
     setKlineError(null);
+    setLoading(true);
     getJson<{ bars: KBar[] }>(`/api/kline/${code}?days=${PERIOD_DAYS[period]}&adjust=${adjust}`)
       .then((r) => {
         if (!cancelled) setDaily(r.bars ?? []);
@@ -101,6 +110,9 @@ export function Stock({ code, market }: { code: string; market: string }) {
           setDaily([]);
           setKlineError(String(err));
         }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
       });
     getJson<{ rows: PoolRow[] }>("/api/pool").then((r) => {
       if (!cancelled) setPool(r.rows.find((x) => x.code === code) ?? null);
@@ -140,7 +152,16 @@ export function Stock({ code, market }: { code: string; market: string }) {
         </button>
       </div>
 
-      <KLineChart bars={bars} overlays={pool ? boxOverlay(pool, bars) : []} />
+      {/* **失败必须显示成失败**（v0.2.186，审查发现）：`klineError` 原来只写不读，
+          请求一失败就 `setDaily([])`，页面显示"没有足够的 K 线"——把「取不到」
+          伪装成「这只票没有 K 线」。同页的 quote/pool 都做了错误态，唯独 K 线漏了。 */}
+      {klineError ? (
+        <ErrorNote error={klineError} what="K 线" />
+      ) : (
+        <KLineChart bars={bars}
+                    overlays={pool ? boxOverlay(pool, bars) : []}
+                    emptyHint={loading ? "加载中…" : undefined} />
+      )}
 
       {pool && (
         <p className="muted">

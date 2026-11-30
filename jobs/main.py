@@ -1032,6 +1032,32 @@ def _warn_if_calendar_stale() -> None:
         logging.getLogger("jobs").warning("交易日历：%s", reason)
 
 
+class _DeferredLock:
+    """**延迟绑定**的锁转发器：`with` 时才去取真正的锁。
+
+    记账钩子在 `Http` 构造时就要给定，而 `SnapshotLoops`（锁的持有者）
+    在那之后才创建。传 `None` 会让记账绕过锁——生产已经因此丢过一整轮
+    `members` 记账。这个转发器在锁还没就绪时退化成"不加锁"，
+    就绪后与直接传锁完全等价。
+    """
+
+    def __init__(self, box: list):
+        self._box = box
+
+    def __enter__(self):
+        lock = self._box[0] if self._box else None
+        self._lock = lock
+        if lock is not None:
+            lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            lock.release()
+        return False
+
+
 def main() -> int:                                  # pragma: no cover - 进程入口
     from core.config import load_config
     from core.db import connect, migrate
@@ -1053,8 +1079,15 @@ def main() -> int:                                  # pragma: no cover - 进程�
     from jobs.snapshot import make_recorder
 
     # 唯一出口带记账钩子：eod / members / backfill / auction 的 scope 才不会再恒为 0
+    #
+    # **锁要延迟绑定**：`loops` 在 `http` 之后才创建，而记账必须与其它共享连接访问
+    # 走同一把锁（否则这条 INSERT 会搭上别的线程的半条事务，回滚时一起消失——
+    # 生产 2026-11-30 08:50 的 members 记账就是这么全丢的）。
+    # 用一个转发器拿到"稍后才存在的锁"，`SnapshotLoops` 建好后填进去。
+    _lock_box: list = []
+
     http = Http({"tencent": RateLimiter(0.3), "sina": RateLimiter(0.3)},
-                on_request=make_recorder(conn, clock))
+                on_request=make_recorder(conn, clock, lock=_DeferredLock(_lock_box)))
     reg = SourceRegistry(TencentSource(http), SinaSource(http))
 
     detector = EventDetector(conn, clock, cfg)
@@ -1067,6 +1100,9 @@ def main() -> int:                                  # pragma: no cover - 进程�
         # 不接这行，「数据源连续失败 60 秒发 P0」永远不触发（告警只写在纸面上）
         on_alert=lambda kind, text, level="P0": dispatcher.alert(kind, text, level),
         lock=tick.lock)
+
+    # 锁就绪后交给记账钩子（上面那个转发器从此指向真锁）
+    _lock_box[:] = [loops.lock]
 
     # 09:00 自选股导入读的是 `/state/westock.env`（D13 的可写挂载）
     _westock = _make_westock()

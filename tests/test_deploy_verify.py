@@ -398,16 +398,26 @@ def test_real_script_fails_when_unhealthy(tmp_path):
  assert "不健康" in got, got
     
 
-def test_real_script_fails_while_health_is_still_starting(tmp_path):
-    """**`health: starting`不能判通过**。
+def test_real_script_does_not_fail_while_health_is_still_starting(tmp_path):
+    """**`health: starting` 不能判 FAIL**（v0.2.186，审查发现）。
 
-    第三轮评审复现：如果等健康的循环因为 deadline已过而一次都没执行，
-    `pending`会停在0，等于「没等过就判通过」。现在结尾会**直接再查一次**状态。
+    这条用例原来是反的——它断言"仍在启动就判失败"，于是把一个**只是还没跑完
+    冷启动**的健康版本判成失败并自动回滚。jobs 的 `start_period` 是 300 秒
+    （DB 迁移 + 首次快照），而默认预算 settle20 + wait90 = 110 秒，
+    新版本永远来不及通过首次 healthcheck。
+
+    正确语义分两种：
+      · `(unhealthy)` / Restarting / Exited → 真失败，FAIL（走回滚）
+      · `(health: starting)` → 还没结论，UNKNOWN（**不回滚**，
+        回滚一个正在启动的版本风险更高）
+
+    但仍**不能判通过**：结尾依然直接再查一次状态，只是结论改成 UNKNOWN。
     """
     got = _run_verify(tmp_path, "sha256:new", "sha256:new",
-    status="Up3 seconds (health: starting)")
-    assert "SS_VERIFY=FAIL" in got, got
-    assert "健康检查未通过" in got, got
+                      status="Up 3 seconds (health: starting)")
+    assert "SS_VERIFY=FAIL" not in got, f"仍在启动被判成了失败：{got}"
+    assert "SS_VERIFY=UNKNOWN" in got, got
+    assert "仍在启动" in got, got
     
 
 def test_check_public_health_skips_when_url_is_empty():

@@ -399,7 +399,15 @@ def test_first_breakdown_same_day_not_swallowed_by_breakout(env):
     sig = load_sig(env.conn, env.ids["sh600519"])
     env.disp.handle([ev(env, "sh600519", kind="breakdown")])
     rows = env.conn.execute("SELECT kind, status FROM push_log ORDER BY rowid").fetchall()
-    assert [r["kind"] for r in rows] == ["breakout", "breakdown"] if len(rows) == 2 else False
+    assert len(rows) == 2, f"应当两条都落库，实际 {rows}"
+    assert [r["kind"] for r in rows] == ["breakout", "breakdown"]
+    # **必须断言 status，不能只看 kind**（v0.2.186，审查发现）：把
+    # `_deduped` 里的 `kind=sig.kind` 去掉后，跌破仍然会写一行
+    # `kind='breakdown'`（只是 `status='suppressed'`），于是原来那条
+    # 「只看 kind 列表 + seq 唯一」的断言照样绿——它号称守护的正是这件事，
+    # 却抓不住这件事被改坏。变异验证过：去掉 kind → 这里红。
+    assert all(r["status"] != "suppressed" for r in rows), (
+        f"同票的跌破被当成突破的重复压掉了：{rows}")
     seqs = [r[0] for r in env.conn.execute("SELECT seq_id FROM push_log")]
     assert len(seqs) == len(set(seqs))                          # 序列号不撞
 

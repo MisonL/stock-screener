@@ -17,6 +17,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 import json
 import threading
 from datetime import datetime, timedelta
@@ -82,20 +84,36 @@ SECTORS_PER_FETCH = 2          # `fetch_sector_snapshot` 实发两个请求（in
 _HOOK_SCOPES = {"eod", "members", "auction", "backfill"}   # 由 Http 钩子记账的 scope
 
 
-def make_recorder(conn, clock):
+def make_recorder(conn, clock, lock=None):
     """给 `Http.on_request` 用的记账闭包：**唯一 HTTP 出口每发一次就记一次**。
 
     各 scope 手工 `record_call` 的老做法会漏：失败出口不记、一个 flag 发两个请求记一条、
     eod/members/backfill 干脆没人记——预算表也就没法自证「≤3000/小时」。
+
+    **必须把 `lock` 传进来**（v0.2.186，生产实测）：不传时 `record_call` 走的是
+    "没有锁"分支，于是这条 INSERT 会**搭上别的线程正在进行的半条事务**——
+    那个事务一旦回滚，记账行跟着消失，而且 `except Exception: pass` 让整件事
+    无声无息。生产现场：2026-11-30 08:50 的 `members_job` 明明抓完 49 个板块
+    （`sector_member` 有数据、`sector_members.<日>=done`），但当天
+    `upstream_calls` 里 `scope='members'` 一条都没有——预算表因此长期低估。
+    手工在容器里跑同一个调用能正确记 3 条，说明代码本身没问题，是**并发下的
+    事务归属**把它吞了。
     """
+    failed = {"n": 0}
 
     def _record(scope: str) -> None:
         if scope not in _HOOK_SCOPES:
             return                      # pool/sector/market 由循环自己记，避免双计
         try:
-            record_call(conn, clock, scope)
+            record_call(conn, clock, scope, lock=lock)
         except Exception:                  # noqa: BLE001 —— 记账失败不能把请求本身搞挂
-            pass
+            # **但也不能完全不出声**：静默的记账失败会让预算表长期偏小，
+            # 而"预算够不够"正是运维唯一能看的那个数。每天只喊一次。
+            failed["n"] += 1
+            if failed["n"] == 1 or failed["n"] % 1000 == 0:
+                logging.getLogger(__name__).warning(
+                    "上游调用记账失败（累计 %d 次）：预算统计会偏小", failed["n"],
+                    exc_info=True)
 
     return _record
 

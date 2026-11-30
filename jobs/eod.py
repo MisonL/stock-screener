@@ -181,18 +181,16 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
             last_date, last_close = (last[0], last[1]) if last else (None, None)
             last_dates[code] = last_date
 
-            # **已有缺口标记的票，缺口补上了就要把标记清掉**（v0.2.182，盘中实测）：
-            # `_clear_gap` 原来只挂在 `if gapped:`（本遍刚补上 T-1）里面，于是
-            # 标记一旦建立，只有"下次恰好又缺 T-1"才可能被清——而那时候
-            # `_defer_gap` 走 UPDATE 分支返回 False，`gapped` 仍为 False。
-            # 结果：marker 只增不减。生产 3 条（sz002122/sz002872/sh603595）
-            # 的 `daily_bars` 其实都已经补到 20261127，标记却躺了 7 天，
-            # 今天 16:00 的 cleanup 会以"最老 7 天"推一条假 `gap_backlog`，
-            # 让运维去跑一次根本没必要的 backfill。
-            # 判据与 `_clear_gap` 内部一致：`missing_through` 当天有 bar 或停牌即可清。
-            # **判据必须用 marker 自己的 `missing_through`**，不是 `prev_day`：
-            # 标记记的是"缺到哪一天（含）"，可能远早于昨天。拿 `prev_day` 去判
-            # 会让"早就补上、只是标记还在"的票永远清不掉（正是本次的现场）。
+            # **已有缺口标记的票，缺口补上了就要把标记清掉**（v0.2.182，盘中实测）。
+            # `_clear_gap` 原来只挂在 `if gapped:`（本遍刚补上 T-1）里面，而
+            # `gapped` 只看"最后一根 bar 是否落后"——**中间的空洞永远走不到**。
+            # 生产实测 3 条缺口都是中间缺一天（sz002122 缺 20261120、
+            # sz002872 缺 20261123、sh603595 缺 20261125），
+            # `max(date)` 却都已经是 20261127，所以：
+            #   ① EOD 永远发现不了它们（判据只看最后一根）；
+            #   ② 标记建立后再没有任何清算出口，`attempts` 也恒为 0；
+            #   ③ 今天 16:00 的 cleanup 会以"最老 7 天"推 `gap_backlog`——
+            #      这次**不是假告警**，缺口是真的，但系统既没补也没人知道该怎么补。
             if last_date is not None and _gap_repaired(conn, code):
                 _clear_gap(conn, code)
 

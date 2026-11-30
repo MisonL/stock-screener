@@ -48,6 +48,9 @@ JOB_DEFAULTS = dict(misfire_grace_time=300, coalesce=True, max_instances=1)
 # 启动后多久补跑一次 westock 续期。给 60 秒是让启动恢复先跑完
 # （盘中重启时要先起循环），同时不至于拖太久。
 STARTUP_RENEW_DELAY_S = 60
+# 缺口自愈每只票取多少根 K 线：要覆盖"中间缺一天"的洞，60 根 ≈ 三个月，
+# 足够而且不会像 1700 根那样把单次补拉拖到分钟级。
+GAP_HEAL_COUNT = 60
 
 log = logging.getLogger("jobs.main")
 
@@ -337,6 +340,53 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             with _write_lock(loops):
                 dispatcher.alert("backup", "备份失败或完整性校验未通过", "P0")
 
+    def gap_heal_job():
+        """**自动补 `gap_pending` 里的缺口**（v0.2.183）。
+
+        为什么必须有这个 job：`backfill` 原先**只存在于命令行**，全仓没有任何
+        调度点；而 EOD 的缺口判据是 `last_date < prev_day`——**只看最后一根**。
+        于是"中间缺一天、后面又有 bar"的洞（生产实测 sz002122 缺 20261120、
+        sz002872 缺 20261123、sh603595 缺 20261125）两边都看不见：
+        EOD 判不出来，backfill 又没人跑。缺口就这么躺了 10 天。
+
+        这里只补 `gap_pending` 里点名的票（不扫全宇宙），所以代价可控：
+        正常 0 条时是一次 `SELECT`，有缺口时最多几条 × 300ms。
+        补完由 `backfill` 自己的逻辑清标记 / 自增 `attempts`。
+        """
+        from jobs.backfill import backfill
+
+        try:
+            pending = [row[0] for row in conn.execute("SELECT code FROM gap_pending")]
+        except Exception:                          # noqa: BLE001 —— 查不了就跳过
+            log.warning("读取缺口列表失败", exc_info=True)
+            return
+        if not pending:
+            return
+        log.info("自动补缺口 %d 只：%s", len(pending), ", ".join(pending[:10]))
+        # `http` 在 `make_scheduler` 里没有局部变量——唯一出口挂在主源上，
+        # 从 `reg.primary.http` 取，保证与其它作业走**同一个限速器与记账钩子**
+        # （自己 new 一个 Http 就等于绕过限额，还会让 `upstream_calls` 少记）。
+        http = getattr(getattr(reg, "primary", None), "http", None)
+        if http is None:
+            log.warning("缺口自愈缺少 http 出口，跳过")
+            return
+        try:
+            report = backfill(cfg, http, conn, codes=pending, count=GAP_HEAL_COUNT,
+                              sleep_s=0.3, resume=False)
+        except Exception:                          # noqa: BLE001 —— 不能拖死调度器
+            log.warning("缺口自愈失败", exc_info=True)
+            if dispatcher is not None:
+                with _write_lock(loops):
+                    dispatcher.alert("gap_heal", "缺口自愈任务异常（上游可能不可用）", "P2")
+            return
+        log.info("缺口自愈完成：补成 %d、未补上 %d、失败 %d",
+                 report.done, report.gap_unfilled, report.failed)
+        if report.failed and dispatcher is not None:
+            with _write_lock(loops):
+                dispatcher.alert(
+                    "gap_heal",
+                    f"缺口自愈有 {report.failed} 只取数失败（共 {len(pending)} 只）", "P2")
+
     def backup_health_job():
         """**每天**查备份是否断档 +清半截备份（不看交易日、不看周末）。
 
@@ -466,6 +516,14 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
     sched.add_job(backup_health_job,
         CronTrigger(hour=8, minute=55, timezone=SH),
         id="backup_health", **JOB_DEFAULTS)
+    # **缺口自愈**：09:35 跑（开盘后 5 分钟，避开 09:30 的竞价/开盘作业尖峰），
+    # 每天一次、不看交易日——周末补上周五漏下的洞同样有意义，而且周末上游
+    # 空闲、限速器不会跟盘中三循环抢。
+    # 这个 job 存在的理由见 `gap_heal_job` 的 docstring：`backfill` 原先
+    # 只有命令行入口，EOD 又只看最后一根 bar，中间的空洞没有任何人负责。
+    sched.add_job(gap_heal_job,
+        CronTrigger(hour=9, minute=35, timezone=SH),
+        id="gap_heal", **JOB_DEFAULTS)
     sched.add_job(members_job,
                     CronTrigger(hour=8, minute=50, day_of_week="mon-fri", timezone=SH),
                     id="members", **JOB_DEFAULTS)

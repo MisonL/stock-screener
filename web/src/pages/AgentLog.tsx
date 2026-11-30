@@ -233,6 +233,18 @@ export function AgentLog() {
         </div>
       )}
 
+      {/* **截断必须说出来**（2026-11-30）：后端有 500 条上限
+          （空转日单日可达 17998 回合），但上一轮我只加了类型声明、
+          忘了渲染 —— 于是同一屏出现「汇总说两万多个回合、列表只有 500 条」
+          而没有任何说明，读者会把最近 500 条当成当天全部。
+          这正是加 `turns_truncated` 要防的那类错，而我把它做成了摆设。 */}
+      {data?.turns_truncated && (
+        <p className="staleline" role="status">
+          回合太多，列表只显示最近 {turns.length} 条
+          <span className="muted">（汇总里的数字是全天统计）</span>
+        </p>
+      )}
+
       <ul className="list">
         {turns.map((t, i) => <TurnRow key={`${t.ts}-${i}`} turn={t} />)}
         {turns.length === 0 && (

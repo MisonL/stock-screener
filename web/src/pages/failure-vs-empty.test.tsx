@@ -971,3 +971,32 @@ describe("可展开的行必须键盘可达", () => {
     await waitFor(() => expect(row!.getAttribute("aria-expanded")).toBe("true"));
   });
 });
+
+describe("日志页：回合被截断必须说出来", () => {
+  // 2026-11-30：后端有 500 条上限（空转日单日可达 17998 回合），
+  // 但上一轮我只加了 `turns_truncated` 的类型声明、忘了渲染 ——
+  // 于是同一屏出现「汇总说两万多个回合、列表只有 500 条」而没有任何说明，
+  // 读者会把最近 500 条当成当天全部。
+
+  test("turns_truncated=true 时显示截断说明", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith("/api/push-log")) {
+        return new Response(JSON.stringify({ rows: [] }), { status: 200,
+          headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({
+        summary: { date: 20261030, events: 21460, signals: 0, turns: 21460,
+                   silent: 21460, spoke: 0, errors: 0, timeouts: 0, budget_exhausted: false },
+        turns: [{ ts: "2026-10-30T09:30:00+08:00", wake_kind: "heartbeat",
+                  decision: "silent", why: "", level: null, tool_calls: [],
+                  rounds: 1, push_seq: null, schedule_next: null,
+                  context_digest: null, context_chars: null, context_truncated: false }],
+        turns_truncated: true,
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    render(<AgentLog />);
+    await waitFor(() => expect(document.body.textContent).toContain("09:30"));
+    expect(document.body.textContent).toContain("只显示最近");
+  });
+});

@@ -16,6 +16,8 @@
 """
 from __future__ import annotations
 
+import ipaddress
+import socket
 import threading
 import time
 from dataclasses import dataclass, field
@@ -53,6 +55,137 @@ class UpstreamTimeout(Exception):
 
 class UpstreamError(Exception):
     """其它传输层/解析前的错误。"""
+
+
+# ---- DNS 固定（IP 直连）--------------------------------------------------
+#
+# 上游的域名解析是**每个请求一次**：库里一算就是池子 3–5s、全市场 30s，
+# 一天几万次 `getaddrinfo`。容器的 DNS 是 Docker 内嵌的 127.0.0.11，
+# 它本身会抖动——生产 11-23/11-24 就有 28 条推送失败，错误是
+# `[Errno -3] Temporary failure in name resolution`。
+#
+# 做法：**把一个域名钉到具体 IP**，连接时只换 IP、不换域名，于是
+# TLS 的 SNI 与证书校验完全不变（`connect_tcp` 与 `start_tls` 的
+# `server_hostname` 是两条独立参数）。挂了就换下一个 IP，全部换完再重新解析。
+#
+# **不钉单标签主机名**（`ntfy`、`api` 这种 docker compose 服务名）：
+# 容器重建后 IP 必然变，钉住只会把自己锁死。
+
+#: 钉住的有效期。太长会在 CDN 换 IP 后连不上，太短就失去意义。
+DNS_PIN_TTL_S = 600.0
+#: 每个域名最多同时保留几个候选 IP（轮流用）。
+DNS_PIN_MAX_IPS = 2
+
+
+def _pinnable(host: str) -> bool:
+    """要不要给这个域名做 IP 固定。
+
+    只钉**公网多标签域名**：`qt.gtimg.cn`、`hq.sinajs.cn` 这类。
+    `ntfy` / `api` 这种 compose 服务名单标签，容器重建即换 IP，钉住必坏。
+    IP 字面量本来就不需要解析，也跳过。
+    """
+    if not host or "." not in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False                       # 已经是 IP，没什么可钉
+    except ValueError:
+        return True
+
+
+class DnsPin:
+    """域名 → IP 的固定与轮换。
+
+    **解析失败时保留旧结果**（这是它最大的价值）：Docker 内嵌 DNS 抖动时，
+    只要之前解析成功过一次，后续请求仍然能连上，而不是整条链路一起失败。
+    """
+
+    def __init__(self, ttl_s: float = DNS_PIN_TTL_S, max_ips: int = DNS_PIN_MAX_IPS):
+        self._lock = threading.Lock()
+        self._ttl_s = ttl_s
+        self._max_ips = max(1, int(max_ips))
+        self._pins: dict[str, list[str]] = {}
+        self._at: dict[str, float] = {}
+        self._idx: dict[str, int] = {}
+
+    def current(self, host: str) -> str | None:
+        """当前该用哪个 IP；没有可用的返回 None（调用方回落到系统解析）。"""
+        with self._lock:
+            ips = self._pins.get(host)
+            if not ips:
+                return None
+            if time.monotonic() - self._at.get(host, 0.0) > self._ttl_s:
+                # 过期了不立刻丢弃：先当作可用，让 `ensure()` 去刷新。
+                # 直接丢会让一次刷新失败就断掉整条链路。
+                pass
+            return ips[self._idx.get(host, 0) % len(ips)]
+
+    def ensure(self, host: str) -> str | None:
+        """保证有可用 IP：没有或已过期就重新解析。"""
+        with self._lock:
+            fresh = (self._pins.get(host)
+                     and time.monotonic() - self._at.get(host, 0.0) <= self._ttl_s)
+        if fresh:
+            return self.current(host)
+        return self.resolve(host)
+
+    def resolve(self, host: str) -> str | None:
+        """（重新）解析并把前 N 个 IP 钉住。**失败时保留旧结果**。"""
+        try:
+            infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        except OSError:
+            # DNS 抖动：沿用上一次成功的 IP，这正是要抗的场景
+            return self.current(host)
+        ips: list[str] = []
+        for info in infos:
+            ip = info[4][0]
+            if ip and ip not in ips:
+                ips.append(ip)
+        if not ips:
+            return self.current(host)
+        with self._lock:
+            self._pins[host] = ips[: self._max_ips]
+            self._at[host] = time.monotonic()
+            self._idx[host] = 0
+        return self._pins[host][0]
+
+    def rotate(self, host: str) -> str | None:
+        """换到下一个 IP；只有一个候选时返回 None（调用方去重新解析）。"""
+        with self._lock:
+            ips = self._pins.get(host) or []
+            if len(ips) < 2:
+                return None
+            nxt = (self._idx.get(host, 0) + 1) % len(ips)
+            self._idx[host] = nxt
+            return ips[nxt]
+
+    def pinned_hosts(self) -> dict[str, list[str]]:
+        """当前钉住的结果（诊断/测试用）。"""
+        with self._lock:
+            return {h: list(v) for h, v in self._pins.items()}
+
+
+def _make_pinned_backend(pin: DnsPin, inner):
+    """把一个 `SyncBackend` 包成"连接时换 IP、握手仍用域名"的版本。
+
+    httpcore 的 `connect_tcp(host, ...)` 与 `start_tls(..., server_hostname)` 是两个
+    独立调用：前者决定 TCP 连到哪，后者决定 SNI 与证书校验用哪个名字。
+    所以只改 `connect_tcp` 的 host **不会**破坏 TLS——这一点已用真实请求验证过。
+    """
+    try:
+        from httpcore._backends.sync import SyncBackend
+    except Exception:                                  # noqa: BLE001 —— 版本不符就不钉
+        return inner
+
+    class _PinnedSyncBackend(SyncBackend):
+        def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+            if _pinnable(host):
+                ip = pin.ensure(host)
+                if ip:
+                    return inner.connect_tcp(ip, port, timeout, local_address, socket_options)
+            return inner.connect_tcp(host, port, timeout, local_address, socket_options)
+
+    return _PinnedSyncBackend()
 
 
 class RateLimiter:
@@ -171,6 +304,13 @@ class Http:
         # 池内 3–5s、板块 15s、全市场 30s，一天就是几万条，跑到下次部署前
         # 能攒到几十万条、几十 MB，且永不回收。
         self.calls: list[HttpCall] = []
+        # **DNS 固定**（v0.2.185）：把上游域名钉到具体 IP，连接时只换 IP、
+        # 不换域名（TLS 的 SNI 与证书校验不受影响）。收益有三：
+        # ① 不再每个请求都 `getaddrinfo`（一天几万次，Docker 内嵌 DNS 会抖）；
+        # ② DNS 短暂失败时沿用上次成功的 IP，整条链路不至于一起断
+        #    （生产 11-23/11-24 那 28 条推送失败就是 `[Errno -3] name resolution`）；
+        # ③ 命中固定边缘节点，避免每次被调度到不同 CDN 节点触发风控。
+        self.pin = DnsPin()
         self.client = httpx.Client(
             # §6.2：永不读代理环境变量。**值来自 `strategy.direct_connection`**
             # （v0.2.105 接线）— 此前这个键全仓零读取，这里是字面量 `False`，
@@ -181,6 +321,45 @@ class Http:
             transport=transport,
             headers={"User-Agent": ua},
         )
+        self._install_pin()
+
+    def _install_pin(self) -> None:
+        """把固定 IP 的后端装到现有连接池上。
+
+        **失败必须静默降级**：httpcore 的内部结构不是公开 API，版本一变就可能
+        没有 `_pool`/`_network_backend`。装不上就退回系统解析——功能少一点，
+        但绝不能因为一个优化让整个采集瘫掉。
+        """
+        try:
+            pool = getattr(self.client, "_transport", None)
+            pool = getattr(pool, "_pool", None)
+            backend = getattr(pool, "_network_backend", None)
+            if backend is None:
+                return
+            if type(backend).__name__ == "_PinnedSyncBackend":
+                return
+            pool._network_backend = _make_pinned_backend(self.pin, backend)
+        except Exception:                              # noqa: BLE001 —— 优化失败不影响主流程
+            return
+
+    def _rotate_and_retry(self, url: str, headers: dict | None):
+        """连接类失败后换一个钉住的 IP 再试一次。
+
+        `挂了就换`：候选 IP 只有一个时返回 None，交给上层报错——反复重试
+        同一个 IP 只会把一次失败拖成两次超时。
+        """
+        host = urlparse(url).hostname or ""
+        if not _pinnable(host):
+            return None
+        nxt = self.pin.rotate(host)
+        if nxt is None:
+            nxt = self.pin.resolve(host)          # 候选用完了，重新解析一次
+            if nxt is None:
+                return None
+        try:
+            return self.client.get(url, headers=headers)
+        except httpx.HTTPError:
+            return None
 
     def get(self, url: str, headers: dict | None = None, encoding: str = "utf-8", scope: str | None = None) -> str:
         host = urlparse(url).hostname or ""
@@ -205,9 +384,16 @@ class Http:
             try:
                 resp = self.client.get(url, headers=headers)
             except httpx.TimeoutException as exc:
+                # **超时不换 IP**：超时多半是上游慢或本机出口拥塞，换节点只会
+                # 把一次 10 秒的等待变成 20 秒，还会多打一次上游。
                 raise UpstreamTimeout(f"上游超时: {url}") from exc
             except httpx.HTTPError as exc:
-                raise UpstreamError(f"上游请求失败: {url}: {exc}") from exc
+                # 连接类失败（DNS 失败/连接被拒/TLS 中断）才换 IP 重试：
+                # 这类错误换一个边缘节点往往立刻就通。
+                retry = self._rotate_and_retry(url, headers)
+                if retry is None:
+                    raise UpstreamError(f"上游请求失败: {url}: {exc}") from exc
+                resp = retry
 
             if resp.status_code in _BLOCKED_STATUS:
                 raise UpstreamBlocked(f"上游拒绝服务（{resp.status_code}）: {url}")

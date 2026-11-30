@@ -181,6 +181,21 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
             last_date, last_close = (last[0], last[1]) if last else (None, None)
             last_dates[code] = last_date
 
+            # **已有缺口标记的票，缺口补上了就要把标记清掉**（v0.2.182，盘中实测）：
+            # `_clear_gap` 原来只挂在 `if gapped:`（本遍刚补上 T-1）里面，于是
+            # 标记一旦建立，只有"下次恰好又缺 T-1"才可能被清——而那时候
+            # `_defer_gap` 走 UPDATE 分支返回 False，`gapped` 仍为 False。
+            # 结果：marker 只增不减。生产 3 条（sz002122/sz002872/sh603595）
+            # 的 `daily_bars` 其实都已经补到 20261127，标记却躺了 7 天，
+            # 今天 16:00 的 cleanup 会以"最老 7 天"推一条假 `gap_backlog`，
+            # 让运维去跑一次根本没必要的 backfill。
+            # 判据与 `_clear_gap` 内部一致：`missing_through` 当天有 bar 或停牌即可清。
+            # **判据必须用 marker 自己的 `missing_through`**，不是 `prev_day`：
+            # 标记记的是"缺到哪一天（含）"，可能远早于昨天。拿 `prev_day` 去判
+            # 会让"早就补上、只是标记还在"的票永远清不掉（正是本次的现场）。
+            if last_date is not None and _gap_repaired(conn, code):
+                _clear_gap(conn, code)
+
             quote = quotes.get(code)
             if quote is None:
                 _log(conn, code, 0, "empty", now)
@@ -992,6 +1007,22 @@ def _fetch_gap_bars(reg, code: str, now: datetime):
     # 只写今天之前的 bar（kline_daily 会带今天盘中那根，会把刚验收的收盘覆盖成 14:00 的值）；
     # 只写主源的 bar（新浪日线只用于校验，不落 daily_bars）。
     return [b for b in bars if b.date < today and (used == "tencent" or b.source == "tencent")]
+
+
+def _gap_repaired(conn, code: str) -> bool:
+    """该股的缺口标记是否已经失效（`missing_through` 当天有 bar，或那天停牌）。
+
+    **只读**，与 `_clear_gap` 的判据同源，但把"该不该清"的判断单独提出来：
+    原来只能靠"本遍刚好又补了一次 T-1"触发清理，标记一旦建立就没有出口。
+    """
+    row = conn.execute(
+        "SELECT missing_through FROM gap_pending WHERE code = ?", (code,)).fetchone()
+    if row is None:
+        return False                         # 没有标记，不用清
+    through = int(row[0])
+    if _has_bar_on(conn, code, through):
+        return True
+    return bool(_suspended_on(conn, code, through))
 
 
 def _has_bar_on(conn, code: str, day: int) -> bool:

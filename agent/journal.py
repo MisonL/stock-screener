@@ -9,6 +9,25 @@ import json
 from agent.loop import TurnResult, Trigger
 
 
+def _events_brief(trigger) -> str:
+    """这轮唤醒的一句话摘要（为什么醒、依据在哪）。
+
+    `why` 落到空串时用它兜底：宁可写"事件唤醒：sector_move（3 条）"这种
+    粗粒度理由，也不要留空字段——空字段在界面上看起来像"系统自己也不知道"。
+    """
+    kind = str(getattr(trigger, "wake_kind", "") or "")
+    evs = list(getattr(trigger, "events", None) or [])
+    if evs:
+        kinds: list[str] = []
+        for e in evs:
+            k = str(getattr(e, "kind", "") or "")
+            if k and k not in kinds:
+                kinds.append(k)
+        if kinds:
+            return f"事件唤醒：{'/'.join(kinds[:3])}（{len(evs)} 条）"
+    return f"{kind} 唤醒" if kind else "未知唤醒"
+
+
 def record(conn, trigger: Trigger, result: TurnResult, clock) -> int:
     """写一条 `agent_turn` 并更新本次事件的状态。
 
@@ -16,7 +35,14 @@ def record(conn, trigger: Trigger, result: TurnResult, clock) -> int:
     """
     now = clock.now().isoformat()
     decision = result.decision
-    why = result.why or decision.why_silent or decision.title or ""
+    # **`speak` 回合也要有 why**（v0.2.182，盘中实测）：原来只取
+    # `result.why / why_silent / title`，而模型决定开口时这三个都可能是空——
+    # 生产 2026-11-30 盘中 16 条 `agent_turn` 的 `why` 是空串，全部是
+    # `wake_kind='alarm'`。日志页、复盘、`/api/agent-log` 全都显示
+    # "为什么说：<空>"，事后完全无法区分"闹钟回访说了"和"随手说了"。
+    why = (result.why or decision.why_silent or decision.title
+           or (getattr(trigger, "note", "") or "")
+           or _events_brief(trigger))
     pending_action = decision.pending_action
     pending_status = "pending" if pending_action else None
     wake_kind = str(trigger.wake_kind)

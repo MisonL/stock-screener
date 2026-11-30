@@ -292,3 +292,49 @@ def test_agent_log_accepts_absent_or_valid_date(api, tmp_db):
 
     for r in asyncio.run(run()):
         assert r.status_code == 200, f"{r.status_code}"
+
+
+def test_turn_query_uses_a_range_not_substr(tmp_db):
+    """回合查询必须能用索引（2026-11-30）。
+
+    `substr(ts,1,10) = ?` 是表达式，`idx_turn_ts` 完全用不上 ——
+    agent_turn 空转日单日上万行，每次都是全表扫描，而这个端点每 30 秒
+    被拉一次。改成 `ts >= ? AND ts < ?` 后才走索引。
+    """
+    import sqlite3
+
+    from api import agent_log
+
+    # 插入两天的数据，确认边界正确（不串日）
+    for ts in ("2026-10-30T00:00:00+08:00", "2026-10-30T23:59:59+08:00",
+               "2026-10-31T00:00:00+08:00"):
+        tmp_db.execute(
+            "INSERT INTO agent_turn(ts, wake_kind, context_digest, tool_calls,"
+            " rounds, decision, why, fallback, market) VALUES (?,?,?,?,?,?,?,?,?)",
+            (ts, "heartbeat", "d", "[]", 1, "silent", "", 0, "cn_main"))
+    tmp_db.commit()
+
+    turns, truncated = agent_log.turns_for(tmp_db, 20261030)
+    assert len(turns) == 2, f"日期边界不对：{len(turns)} 条（应为当天 2 条）"
+    assert not truncated
+
+    # 执行计划必须用到索引，不能是 SCAN
+    row = tmp_db.execute(
+        "EXPLAIN QUERY PLAN SELECT count(*) FROM agent_turn WHERE ts >= ? AND ts < ?",
+        ("2026-10-30", "2026-10-30~")).fetchone()
+    text = " ".join(str(x) for x in tuple(row))
+    assert "idx_turn_ts" in text, f"仍然全表扫描：{text}"
+
+    # **还必须断言源码里没有退回 substr**：上面那条 EXPLAIN 测的是一条
+    # 独立的 SQL，实现退回 `substr(ts,1,10)` 时它照样绿（第一版就是这样，
+    # 注入时不红）。这里直接看 `turns_for` 的源码。
+    import inspect
+
+    # **必须跳过注释**：实现里的说明文字写着 `substr(ts,1,10)`，
+    # 不跳过会把自己的注释当成违规（第一版就是这么红的）。
+    code = "\n".join(
+        ln for ln in inspect.getsource(agent_log.turns_for).split("\n")
+        if not ln.lstrip().startswith("#"))
+    assert "substr(ts" not in code, (
+        "turns_for 又用 substr 过滤日期了 —— 那是表达式，idx_turn_ts 用不上，"
+        "agent_turn 空转日上万行时每次全表扫描")

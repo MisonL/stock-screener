@@ -102,3 +102,20 @@ def test_redaction_survives_an_unexpected_args_shape():
     assert HealthzFilter().filter(rec) is True
     logged = str(rec.msg) + str(rec.args)
     assert "abc123" not in logged, f"非元组形状时票据明文进了日志：{logged}"
+
+
+def test_login_tokens_are_redacted_from_access_logs():
+    """`?token=` 必须打码（2026-11-30，P1）。
+
+    `/auth?token=<一次性码>` 与 `/api/auth/status?token=<会话码>` 都是
+    **看到就能登录**的凭据。原先 `SECRET_QUERY_KEYS` 只有 `t`/`exp`
+    —— 这两类码的明文一直进 docker logs（任何能看日志的人都能登录）。
+    """
+    from api.logs import _redact_query
+
+    for raw in ("/auth?token=SECRET123", "/api/auth/status?token=SESSXYZ",
+                "/hook/x?t=SIG&exp=1"):
+        out = _redact_query(raw)
+        assert "SECRET123" not in out and "SESSXYZ" not in out and "SIG" not in out, (
+            f"凭据没被打码：{raw} -> {out}")
+        assert "***" in out

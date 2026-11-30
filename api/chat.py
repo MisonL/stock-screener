@@ -13,7 +13,12 @@ router = APIRouter()
 
 
 class ChatRequest(BaseModel):
-    session_id: int | None = None
+    # **必须有边界**（2026-11-30，P2）：Pydantic 的 `int` 接受任意精度整数，
+    # 而 `session_id` 会被绑进 SQLite 的 INTEGER 参数 —— 超过 int64 时
+    # sqlite3 抛 OverflowError，落到兜底处理器变成 500「服务内部错误」。
+    # 那本该是 4xx（调用方给了个不存在的会话）。
+    # 加上下界顺带挡住负数与 0：它们同样不可能是一个真实会话。
+    session_id: int | None = Field(None, ge=1, le=2 ** 62)
     text: str = Field(..., min_length=1, max_length=2000)
     market: str | None = None
 

@@ -60,14 +60,22 @@ def turns_for(conn, day: int, limit: int = TURNS_LIMIT) -> tuple[list[dict], boo
     `truncated` 为真时前端必须说出来 —— 否则"只看到最近 500 条"会被
     当成"这一天只有 500 个回合"，正是这个项目反复栽的那类错。
     """
+    # **用范围条件而不是 substr**（2026-11-30）：`substr(ts,1,10) = ?` 是
+    # 表达式，`idx_turn_ts` 完全用不上 —— agent_turn 空转日单日上万行，
+    # 每次都是全表扫描，而这个端点每 30 秒被拉一次。
+    # `ts` 是 ISO 字符串（`2026-11-30T09:30:00+08:00`），所以
+    # `ts >= 'YYYY-MM-DD' AND ts < 'YYYY-MM-DD~'` 与 substr 等价，
+    # 且能走索引（`~` 是 ASCII 0x7E，比日期后可能出现的任何字符都大）。
+    _day_s = _iso_day(day)
+    _lo, _hi = _day_s, _day_s + "~"
     total = conn.execute(
-        "SELECT count(*) FROM agent_turn WHERE substr(ts, 1, 10) = ?",
-        (_iso_day(day),)).fetchone()[0]
+        "SELECT count(*) FROM agent_turn WHERE ts >= ? AND ts < ?",
+        (_lo, _hi)).fetchone()[0]
     rows = conn.execute(
         "SELECT ts, wake_kind, decision, why, level, tool_calls, rounds, push_seq,"
         " schedule_next, context_digest, context_chars, context_truncated FROM agent_turn"
-        " WHERE substr(ts, 1, 10) = ? ORDER BY id DESC LIMIT ?",
-        (_iso_day(day), int(limit))).fetchall()
+        " WHERE ts >= ? AND ts < ? ORDER BY id DESC LIMIT ?",
+        (_lo, _hi, int(limit))).fetchall()
     rows = list(reversed(rows))          # 取最近 N 条，但按时间正序展示
     out = []
     for r in rows:

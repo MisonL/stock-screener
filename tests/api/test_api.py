@@ -1222,3 +1222,22 @@ def test_corrupt_heartbeat_detail_is_logged_not_silent(api, tmp_db, caplog):
     assert r.status_code == 200, "坏 detail 不该让整个 status 挂掉"
     assert any("detail" in rec.message for rec in caplog.records), (
         "detail 解析失败被静默吞掉了，界面上只会显示「今天没调用」")
+
+
+def test_chat_session_id_out_of_int64_is_422_not_500(api, CFG):
+    """超范围 `session_id` 必须 422（2026-11-30，P2）。
+
+    Pydantic 的 `int` 接受任意精度整数，而它会被绑进 SQLite 的 INTEGER
+    参数 —— 超过 int64 时 sqlite3 抛 OverflowError，落到兜底处理器
+    变成 500「服务内部错误」。那本该是 4xx。
+    """
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return await client.post(
+                "/api/chat",
+                json={"session_id": 10 ** 30, "text": "hi"},
+                headers={"Origin": f"https://{CFG.notify.public_host}"})
+
+    assert asyncio.run(run()).status_code == 422

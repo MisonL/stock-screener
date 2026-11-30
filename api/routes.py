@@ -422,7 +422,8 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     @app.get("/api/signals")
     def signals(market: str | None = None,
                 date: int | None = Query(None, ge=19000101, le=29991231),
-                kind: str | None = None):
+                kind: str | None = None,
+                limit: int = Query(500, ge=1, le=5000)):
         sql = ("SELECT id, ts, trade_date, market, code, kind, level, seq, read_at FROM signals"
                " WHERE 1=1")
         args: list = []
@@ -446,7 +447,12 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         if kind:
             sql += " AND kind = ?"
             args.append(kind)
-        rows = q(sql + " ORDER BY ts DESC, id DESC", tuple(args))
+        # **必须加 LIMIT**（2026-11-30）。signals 表**不在任何清理链里**
+        # （见 jobs/cleanup.py 只清 event_log），会一直累积。第三轮审查实测
+        # 长期运行后可到单次百 MB 级响应，而这个端点每 15 秒被 Signals 页拉一次。
+        # 取最近 N 条：排障看的是"最后怎么了"。
+        rows = q(sql + " ORDER BY ts DESC, id DESC LIMIT ?",
+                 tuple(args) + (int(limit),))
         return {"rows": [{"id": r[0], "ts": r[1], "trade_date": r[2], "market": r[3], "code": r[4],
                           "kind": r[5], "level": r[6], "seq": r[7], "read_at": r[8]} for r in rows]}
 
@@ -695,7 +701,11 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             try:
                 import json
 
-                raw = (json.loads(detail_row[0]) or {}).get("calls_by_scope") or {}
+                # **非对象也要兜住**（2026-11-30）：`json.loads` 成功但结果
+                # 是 `[]` / `"abc"` / `3` 时，`.get` 直接 AttributeError
+                # -> 兜底 500。而这条 path 是给状态页用的高频端点。
+                _raw = json.loads(detail_row[0])
+                raw = (_raw.get("calls_by_scope") if isinstance(_raw, dict) else None) or {}
                 # 只认七个已知 scope：库里的额外键不该通过接口透出（契约漂移）
                 upstream.update({k: int(v) for k, v in raw.items() if k in upstream})
             except (TypeError, ValueError):

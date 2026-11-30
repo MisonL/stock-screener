@@ -42,6 +42,7 @@ class BackfillReport:
     skipped: int = 0
     bars_written: int = 0
     gap_unfilled: int = 0       # 有待补记录但目标日仍未补到（marker 保留，下次继续）
+    halt_recorded: int = 0      # 判成单日停牌、已写入 suspension_calendar 并清标记
     aborted: bool = False       # 连续失败触发熔断，本轮提前结束
 
 
@@ -114,6 +115,22 @@ def backfill(cfg, http, conn, codes: list[str] | None = None, count: int = 1700,
             if filled:
                 conn.execute("DELETE FROM gap_pending WHERE code = ?", (code,))
                 conn.commit()
+            elif _is_halt_day(kept, int(target[0])):
+                # **上游本身就没有那天的 bar，而缺口日前后都有 bar**
+                # （v0.2.183，生产实测）：这不是"没补上"，是那天这只票**没有交易**。
+                # sz002122 缺 20261120、sz002872 缺 20261123、sh603595 缺 20261125
+                # 都是这种单日停牌——上游 K 线里根本没有那一根，重试一万次也补不出来。
+                # 不这样判的话：`gap_pending` 永远清不掉、每天白拉一次上游、
+                # `gap_backlog` 每天报一次"最老 N 天"，运维去跑 backfill 又补不动。
+                # 记进 `suspension_calendar`（`_suspended_on` 的判据表），
+                # 后续 EOD/策略/复权都会自然把这一天当作"本来就没有 bar"。
+                with conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO suspension_calendar"
+                        "(code, start_date, end_date) VALUES (?,?,?)",
+                        (code, int(target[0]), int(target[0])))
+                    conn.execute("DELETE FROM gap_pending WHERE code = ?", (code,))
+                report.halt_recorded += 1
             else:
                 report.gap_unfilled += 1
                 # **`attempts` 必须自增**（v0.2.172）：这一列的注释写着「已尝试补拉
@@ -130,6 +147,25 @@ def backfill(cfg, http, conn, codes: list[str] | None = None, count: int = 1700,
 
     rebuild_adj(conn)
     return report
+
+
+def _is_halt_day(bars, day: int) -> bool:
+    """`day` 这天是不是"上游也没有 bar"的停牌日。
+
+    判据要同时满足两条，缺一不可：
+    1. 拉回来的这批 bar 里**没有** `day`（有的话就该走 `filled` 分支）；
+    2. `day` **前面和后面都各有一根 bar** —— 说明这批数据覆盖了那天附近，
+       缺的是那一天本身，而不是"上游只回了更早的历史"（那种情况是真的没补到）。
+
+    只满足 1 就判定的话，上游返回残缺数据（只回年初几根）时会把整段误记成停牌。
+    """
+    try:
+        dates = [int(b.date) for b in bars]
+    except Exception:                                  # noqa: BLE001 —— 判不了就不判
+        return False
+    if not dates or day in dates:
+        return False
+    return any(d < day for d in dates) and any(d > day for d in dates)
 
 
 def _fetch(tencent: TencentSource, code: str, count: int):

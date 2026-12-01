@@ -121,7 +121,9 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 try:
                     detail["sources"] = reg.source_stats()
                 except Exception:                      # noqa: BLE001 —— 统计失败不能拖垮心跳
-                    pass
+                    # **但不能完全不出声**：静默吞掉会让 `/api/status` 的 `sources`
+                    # 永远是 null，而"降级统计坏了"和"没有降级"看起来一模一样。
+                    log.warning("降级统计写入心跳失败", exc_info=True)
             if state.get("self_check") is not None:
                 detail["self_check"] = state["self_check"]
             try:
@@ -1057,6 +1059,13 @@ class _DeferredLock:
         self._lock = lock
         if lock is not None:
             lock.acquire()
+        else:
+            # **无锁退化必须出声**（v0.2.189，codex 评审）：仓库的硬约定是
+            # "共享连接的所有访问都串行"。锁还没绑定时静默地不加锁，
+            # 就等于让记账绕过约定——正是它要修的那个问题。
+            # 这段时间只覆盖 `SnapshotLoops` 创建到 `_lock_box` 回填之间，
+            # 但"短暂违规"和"没违规"必须在日志里分得开。
+            log.warning("记账锁尚未绑定，本次记账无锁执行（应只在启动瞬间发生）")
         return self
 
     def __exit__(self, *exc):

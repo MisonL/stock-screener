@@ -172,7 +172,11 @@ def config_drift_report(raw: str) -> str:
         try:
             repo_raw = (ROOT / rel).read_text(encoding="utf-8")
             repo = yaml.safe_load(repo_raw) or {}
-        except Exception:                              # noqa: BLE001
+        except Exception as exc:                       # noqa: BLE001
+            # **读不到仓库默认值也要说**（v0.2.189，codex 评审）：原来静默 `continue`，
+            # 于是"没法比较"和"没有差异"在输出上完全一样——正是这个模块
+            # 要防的那种"看起来没问题"。
+            out.append(f"[配置漂移] {rel}：读不到仓库默认值（{exc}），无法核对 {path}")
             continue
         want, got = _dig(repo, path), _dig(site, path)
         if want is _MISSING and got is _MISSING:

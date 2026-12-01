@@ -32,10 +32,15 @@ def test_no_drift_when_site_matches_repo():
 
 
 def test_budget_value_change_is_detected():
-    """**v0.2.71 事故形态**：站点预算停在旧值，必须报出来。"""
+    """**v0.2.71 事故形态**：站点预算停在旧值，必须报出来。
+
+    不写死具体数值——预算会随实测数据调整，写死会让这条用例变成
+    "改配置就得改测试"的负担（v0.2.189 就撞了一次）。
+    """
     llm = (ROOT / "config/llm.yaml").read_text(encoding="utf-8")
-    site = llm.replace("agent: [5500000, 700000]", "agent: [300000, 50000]")
-    assert site != llm, "替换没生效，说明仓库默认值变了，请同步更新这条用例"
+    repo_val = yaml.safe_load(llm)["llm"]["budget"]["agent"]
+    site = llm.replace(f"agent: {repo_val}", "agent: [300000, 50000]")
+    assert site != llm, "替换没生效，说明 yaml 里的写法变了（不是 agent: [a, b]）"
     report = config_drift_report(_feed({"config/llm.yaml": site}))
     assert "llm.budget.agent" in report, report
     assert "300000" in report, report

@@ -62,6 +62,8 @@ def test_missing_row_is_added(tmp_path):
     rebuild_adj(c, "sh600000")
     with c:
         c.execute("DELETE FROM daily_bars_adj WHERE code='sh600000' AND date=20261126")
+    # 只补缺失的那一行（**不能退化成全量重建**：`run_eod` 每天给 5500 只票
+    # 各追加一根 bar，日期集合必然变化，全量重建等于每天重写 800 万行）。
     assert rebuild_adj(c, "sh600000") == 1
     assert c.execute(
         "SELECT count(*) FROM daily_bars_adj WHERE code='sh600000'").fetchone()[0] == 2
@@ -76,3 +78,29 @@ def test_corrected_volume_is_rewritten(tmp_path):
     with c:
         _bar(c, "sh600000", 20261125, 10.0, volume=9999)
     assert rebuild_adj(c, "sh600000") == 1
+
+
+def test_missing_plus_extra_row_same_count_is_repaired(tmp_path):
+    """**行数相等不代表日期集合一致**（v0.2.189，codex 评审发现）。
+
+    "缺一行 + 多一行"时行数相等，原来的早退直接跳过，
+    于是缺的那天永远补不回来、多出来的那天也永远删不掉。
+    """
+    c = _conn(tmp_path)
+    with c:
+        for d in (20261125, 20261126, 20261127):
+            _bar(c, "sh600000", d, 10.0)
+    rebuild_adj(c, "sh600000")
+
+    with c:
+        c.execute("DELETE FROM daily_bars_adj WHERE code='sh600000' AND date=20261126")
+        c.execute(
+            "INSERT INTO daily_bars_adj(code, date, open, high, low, close, volume,"
+            " factor, vol_factor) VALUES ('sh600000', 20261120, 1,1,1,1,1,1.0,1.0)")
+    assert c.execute(
+        "SELECT count(*) FROM daily_bars_adj WHERE code='sh600000'").fetchone()[0] == 3
+
+    rebuild_adj(c, "sh600000")
+    dates = {r[0] for r in c.execute(
+        "SELECT date FROM daily_bars_adj WHERE code='sh600000'")}
+    assert dates == {20261125, 20261126, 20261127}, f"日期集合没修好：{sorted(dates)}"

@@ -157,13 +157,20 @@ def _rebuild_one(conn, code: str) -> int:
     # **指纹不能是唯一权威**（v0.2.186）：指纹说"没变"只代表 raw 没变，
     # 不代表 adj 表是完好的。`daily_bars_adj` 被删行、或上一次重建中途失败时，
     # 指纹已经 upsert 成新值 → 这里直接早退 → **永远补不回来**。
-    # 加一道行数校验：一次 COUNT（有 code 索引）换掉"永久缺行"的风险。
+    # 加一道日期集合校验：一次索引查询换掉"永久缺行/多行"的风险。
+    # **只比行数不够**（v0.2.189，codex 评审发现）："缺一行 + 多一行"时行数相等，
+    # 但缺的那天永远补不回来、多出来的那天也永远删不掉（adj 里会留下一条幽灵 bar，
+    # 一直参与复权与箱体计算）。改成比**日期集合**，一次索引查询。
+    adj_dates = {r[0] for r in conn.execute(
+        "SELECT date FROM daily_bars_adj WHERE code = ?", (code,))}
+    raw_dates = {r[0] for r in raw}
+    # 多出来的行 = 上游已不存在的日期（幽灵 bar）。**必须删掉**，
+    # 否则它会一直参与复权与箱体计算。缺的行由下面的逐值比对补写。
+    extra_dates = adj_dates - raw_dates
     if (state is not None and state[0] == actions_hash and state[1] == raw_max
-            and state[2] == raw_count and state[3] == raw_sum):
-        adj_count = conn.execute(
-            "SELECT count(*) FROM daily_bars_adj WHERE code = ?", (code,)).fetchone()[0]
-        if adj_count == raw_count:
-            return 0                               # 什么都没变，且 adj 行数也对得上
+            and state[2] == raw_count and state[3] == raw_sum
+            and not extra_dates and adj_dates == raw_dates):
+        return 0                                   # 什么都没变，且日期集合完全一致
 
     # **要比值，不能只比"日期是否存在"**（v0.2.186，审查发现）：原来
     # `targets = [d for d in dates if d not in existing]`，只要 adj 里有这一行
@@ -195,6 +202,15 @@ def _rebuild_one(conn, code: str) -> int:
             conn.execute("DELETE FROM daily_bars_adj WHERE code = ?", (code,))
             targets = dates
         else:
+            # **删幽灵行，但不要全量重建**（v0.2.189，codex 评审）：
+            # 增量分支原来只 INSERT 缺失日期，从不删除"上游已不存在"的那一行，
+            # adj 会留下幽灵 bar 参与复权/箱体计算。
+            # 但也不能一有差异就整只重写——`run_eod` 每天给 5500 只票各追加一根 bar，
+            # 日期集合必然变化，全量重建等于每天重写 800 万行。
+            if extra_dates:
+                conn.executemany(
+                    "DELETE FROM daily_bars_adj WHERE code = ? AND date = ?",
+                    [(code, d) for d in extra_dates])
             targets = [d for d in dates if _adj_row_stale(existing.get(d), by_date[d], factors[d])]
         for d in targets:
             _, open_, high, low, close, volume = by_date[d]

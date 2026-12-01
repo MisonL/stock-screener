@@ -998,10 +998,24 @@ class AgentMain:
             # 说话"，而没人知道真实可能才用了一半。每天只喊一次，避免 2 秒一轮刷屏。
             today = self.clock.today()
             if getattr(self, "_gap_noted_day", None) != today:
-                self._gap_noted_day = today
                 note = self.budget_gap_note()
                 if note:
-                    logging.getLogger("agent").warning("预算额度耗尽：%s", note)
+                    # **只有真的记下来才标记当天已报**（v0.2.189，codex 评审）：
+                    # 原来先打标记再算 note，`budget_gap_note()` 读预算异常时
+                    # 返回空串，标记却已经下了——当天的诊断被永久跳过，
+                    # 而且异常本身也没有日志。这是典型的新增静默失败路径。
+                    try:
+                        logging.getLogger("agent").warning("预算额度耗尽：%s", note)
+                    except Exception:                  # noqa: BLE001
+                        logging.getLogger("agent").warning(
+                            "预算诊断日志写入失败", exc_info=True)
+                    else:
+                        self._gap_noted_day = today
+                else:
+                    # 算不出诊断时**不记标记**，下一轮再试；但要说一句，
+                    # 否则"没诊断"和"没耗尽"看起来一样。
+                    logging.getLogger("agent").warning(
+                        "预算额度已耗尽，但诊断信息生成失败（下一轮重试）")
             polled = []
         else:
             try:

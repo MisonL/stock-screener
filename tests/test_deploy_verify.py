@@ -241,11 +241,15 @@ def test_no_verify_flag_skips_verification(monkeypatch, capsys):
     assert "rollback" not in calls
 
 
-def test_build_failure_also_rolls_back(monkeypatch, capsys):
-    """**build/up失败也要回滚**（Codex两次评审都点了这条）。
+def test_build_failure_does_not_roll_back(monkeypatch, capsys):
+    """**构建失败不回滚**（v0.2.193，与 up 失败区分开）。
 
-    原来 `_run`抛 SystemExit直接退出，比验收早一步，回滚只在验收分支里。
-    `up -d`半途失败会留下「一半旧一半新」的栈，且无人回退。
+    原来 build 和 up 在同一条 ssh 命令里，一起包在"失败就回滚"里。
+    但两者后果不同：
+      · `build` 失败 → 容器**一个都没动**，回滚只是白重启一次旧版本，
+        还可能正好把 EOD/备份打断——纯粹的副作用。
+      · `up` 失败 → 可能留下「一半旧一半新」的栈，**必须**回滚。
+    拆成两条命令后，build 失败以 `EXIT_ABORTED_UNTOUCHED` 退出。
     """
     calls = []
 
@@ -290,10 +294,12 @@ def test_build_failure_also_rolls_back(monkeypatch, capsys):
 
     code = deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"])
     out = capsys.readouterr().out
-    assert code !=0, "构建失败却返回成功"
-    assert "rollback" in calls, "构建失败但没有回滚——会留下半新半旧的栈"
-    assert "构建或重启失败" in out
-    assert verifies, "回滚后没有复验——把那行删掉测试必须红"
+    assert code == deploy.EXIT_ABORTED_UNTOUCHED, "构建失败应以「中止、容器未动」退出"
+    assert "rollback" not in calls, (
+        "构建失败却回滚了：容器一个都没动，回滚只会白重启旧版本、"
+        "还可能打断 EOD/备份")
+    assert "构建失败" in out
+    assert not verifies, "构建失败不该进入验收"
 
 FAKE_DOCKER = """#!/bin/bash
 #假 docker：只实现验收脚本用到的几个子命令。
@@ -1031,6 +1037,52 @@ def test_blocked_window_covers_backup_and_eod(monkeypatch):
         assert reason, f"{hhmm} 应该被挡住（它会打断 EOD/备份），实际放行"
 
 
+def test_lead_time_blocks_deploy_that_would_cross_into_eod():
+    """**14:57 通过检查、build 跨进 15:00 → 必须提前拦**（v0.2.193）。
+
+    2026-12-01 的真实事故：14:57 入口检查通过（不在 15:00 窗口里），
+    build 花了几分钟，`up` 在 15:05 重启 jobs → EOD 撞锁失败，
+    当天 0 根 bar、没有选股池。
+    """
+    from datetime import datetime as _dt
+
+    from datetime import timedelta
+
+    def lookahead(t):
+        """入口检查的语义：把"现在"往后拨 DEPLOY_BUILD_LEAD_MIN 再判。"""
+        return deploy.in_blocked_window(t + timedelta(minutes=deploy.DEPLOY_BUILD_LEAD_MIN))
+
+    # 14:57 本身不在窗口里，但 5 分钟后（14:57+5=15:02）已在窗口内
+    assert deploy.in_blocked_window(_dt(2026, 12, 1, 14, 57)) is None
+    assert lookahead(_dt(2026, 12, 1, 14, 57)) is not None, (
+        "入口检查没有预留构建时间，会重演 12-01 的 EOD 事故")
+
+    # 14:50 往后拨 5 分钟仍不在窗口内，不该拦
+    assert lookahead(_dt(2026, 12, 1, 14, 50)) is None
+
+
+def test_build_and_up_are_separate_ssh_calls():
+    """**build 与 up 必须分成两条 ssh 命令**（v0.2.193，评审发现的 P0）。
+
+    原来它们写在同一个 `body` 里、只发一次 ssh。于是任何"build 之后检查窗口"
+    的代码实际上都发生在 build **之前**——两条闸只隔几微秒，事故路径原样保留。
+
+    这条测试断言的是**结构**：`compose build` 与 `compose up` 不能出现在
+    同一个下发脚本里。只看"检查写在 body 前面"是抓不到这个 bug 的。
+    """
+    import pathlib
+
+    src = pathlib.Path("scripts/deploy.py").read_text(encoding="utf-8")
+    build_call = src.index('build api 2>&1 | tail -1')
+    up_call = src.index('up -d --force-recreate {args.services} 2>&1 | tail -3')
+    between = src[build_call:up_call]
+    assert "重建前（build 后）" in between, (
+        "build 与 up 之间没有窗口检查——检查被放在了 build 之前")
+    # 原始 bug 的特征就是这句：build 与 up 被 `&&` 串在同一条 ssh 命令里
+    assert "build api 2>&1 | tail -1 && " not in src, (
+        'build 与 up 又被串进同一条命令了，窗口检查会退化成「build 前」检查')
+
+
 def test_outside_windows_deploys_are_allowed():
     """窗口之外不该拦——否则白天根本没法发版。"""
     from datetime import datetime as _dt
@@ -1455,7 +1507,8 @@ def test_window_is_rechecked_right_before_recreate(monkeypatch, capsys):
 
     monkeypatch.setattr(deploy, "in_blocked_window", window)
     rc = deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"])
-    assert rc == 1, "重建前进窗口时应该中止"
+    # **2 = 主动中止、容器没动**（不是 1「已回滚」）：镜像已构建但未重启。
+    assert rc == deploy.EXIT_ABORTED_UNTOUCHED, "重建前进窗口时应该中止且不回滚"
     out = capsys.readouterr().out
     assert "中止部署" in out and "重建前" in out, out
     assert calls["n"] >= 2, "只查了一次窗口，重建前没复查"

@@ -183,7 +183,7 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 if dispatcher is not None:
                     dispatcher.alert("eod_job",
                                      f"EOD 失败：{type(failed).__name__}: {failed}", "P0")
-                return                        # 不写 marker，留给 startup_recovery
+                return "failed"               # 不写 marker，留给 startup_recovery
             if not report.skipped:
                 after_close(cfg, conn, clock, eod_report=report, dispatcher=dispatcher)
                 # **marker 只能在真跑完时写**：`skipped` 表示「这次没算」（上游快照
@@ -196,10 +196,10 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 with conn:
                     conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
                                     (f"eod.{clock.today()}",))
-            else:
-                # 不写 marker，但要留痕——否则排障只能看到"今天没跑"
-                log.warning("EOD 跳过（不写 marker，留待 startup_recovery 补跑）：%s",
-                            report)
+                return "done"
+            # 不写 marker，但要留痕——否则排障只能看到"今天没跑"
+            log.warning("EOD 跳过（不写 marker，留待 startup_recovery 补跑）：%s", report)
+            return "skipped"
 
     def auction_job():
         """09:25:30：用 pool/market 快照缓存里的报价与 `auction_daily` 基线出简报。"""
@@ -407,6 +407,47 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                     "gap_heal",
                     f"缺口自愈有 {report.failed} 只取数失败（共 {len(pending)} 只）", "P2")
 
+    def eod_watchdog_job():
+        """**收盘后确认当天 EOD 真的落了盘**（v0.2.193）。
+
+        为什么需要它：EOD 的补跑判据是「`eod.<date>` marker 不存在」，
+        而那个判据**只在 `startup_recovery`（容器启动）时被检查**。
+        2026-12-01 的现场就是这样：15:05 的 EOD 撞锁失败、按设计不写 marker，
+        但容器此后没有重启，于是**整天没有任何人来看这个缺口**——
+        没有 bar、没有选股池，`/tmp/jobs_healthy` 照常刷新，Docker 显示 healthy，
+        `self_check`（08:55，看的是**上一个**交易日）也不会报。
+        唯一能发现它的是用户翻页面时觉得"今天怎么没数据"。
+
+        **补跑直接复用 `eod_job`**，不另写一份：它已经包含
+        `run_eod` → `after_close`（出池）→ 写 marker → 撞锁重试。
+        只补 `run_eod` 会留下"有 bar 但没有选股池"的半残状态——
+        2026-12-01 的人工恢复就得手工补两次。
+        """
+        if not is_trading_day(clock.now()):
+            return
+        day = clock.today()
+
+        def _done():
+            return conn.execute(
+                "SELECT 1 FROM job_state WHERE name = ?", (f"eod.{day}",)).fetchone() is not None
+
+        if _done():
+            return                                  # 正常路径：一声不响
+        log.warning("EOD 终检：%s 没有完成标记，就地补跑（含出池）", day)
+        status = eod_job()                          # 自带锁、重试、marker 与 P0 告警
+        if status == "done":
+            log.warning("EOD 终检：%s 补跑成功", day)
+            return
+        if status == "skipped":
+            # 上游快照还停在上一交易日（半天休市/数据源延迟）。不是我们的错，
+            # 但用户看到的就是"今天没数据"，必须给个理由。
+            if dispatcher is not None:
+                with _write_lock(loops):
+                    dispatcher.alert(
+                        "eod_job", f"收盘终检：{day} 的 EOD 被跳过（上游无当日快照）", "P1")
+            return
+        # `failed`：`eod_job` 自己已经发过 P0（含重试耗尽的原因），这里不再重复。
+
     def backup_health_job():
         """**每天**查备份是否断档 +清半截备份（不看交易日、不看周末）。
 
@@ -515,6 +556,9 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
     # 解释 hour/minute，15:05 的 eod 会跑到北京时间 23:05。
     sched.add_job(eod_job, CronTrigger(hour=15, minute=5, day_of_week="mon-fri", timezone=SH),
                     id="eod", **JOB_DEFAULTS)
+    sched.add_job(eod_watchdog_job,
+                    CronTrigger(hour=15, minute=45, day_of_week="mon-fri", timezone=SH),
+                    id="eod_watchdog", **JOB_DEFAULTS)
     sched.add_job(cleanup_job, CronTrigger(hour=16, minute=0, day_of_week="mon-fri", timezone=SH),
                     id="cleanup", **JOB_DEFAULTS)
     # 磁盘巡检**每 10 分钟**，与交易日/盘中窗口无关（磁盘不看开市）

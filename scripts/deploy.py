@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import re
 import select
@@ -30,7 +31,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -445,7 +446,22 @@ def compose_cmd() -> str:
 
 
 def rollback(host: str, target: str, services: str) -> tuple[bool, str]:
-    """回退到 `stock-screener:rollback`；返回 (是否成功,原因码)。"""
+    """回退到 `stock-screener:rollback`；返回 (是否成功,原因码)。
+
+    **回滚也会 `--force-recreate`，所以同样会打断 EOD/备份**（v0.2.193，评审指出：
+    闸只装在正向路径上，验收等 320 秒后失败则正好可能落进窗口）。
+    但这里**刻意不去拦**：新版本已经判定不可用，让一个有问题的版本继续跑，
+    比打断一次 EOD 更糟。代价是可控的——`startup_recovery` 会在下次启动时补跑
+    缺失的 EOD，`backup_catch_up` 也会补备份。所以只**大声提醒**，不阻塞。
+    """
+    try:
+        reason = in_blocked_window(_sh_now())
+    except Exception:                                # noqa: BLE001 —— 只是提醒，读不出来就算了
+        reason = None
+    if reason:
+        print(f"**注意**：正在「{reason}」窗口内回滚，重启会打断它。"
+              "已判定新版本不可用，仍继续回滚；被中断的任务由 "
+              "startup_recovery / backup_catch_up 补跑。")
     compose = compose_cmd()
     body = (
      "set -u; cd " + target + " || { echo SS_ROLLBACK=BAD_TARGET; exit 0; }; "
@@ -1044,8 +1060,28 @@ def _sh_now() -> datetime:
     return datetime.now(ZoneInfo(SH_TZ)).replace(tzinfo=None)
 
 
+#: 退出码语义（值班照这张表判断要不要人工介入）：
+#:   0 = 验收通过
+#:   1 = **确认坏、已回滚**（去看回滚日志）
+#:   2 = **主动中止、容器一个都没动**（构建失败 / 构建后撞窗口）——不需要回滚
+EXIT_OK = 0
+EXIT_ROLLED_BACK = 1
+EXIT_ABORTED_UNTOUCHED = 2
+
+#: 构建通常要几分钟。入口检查时把"现在"**往后拨**这么多分钟再判——
+#: 即"如果 build 花 5 分钟，那时会不会已经进窗口了"。
+#: 平移"时刻"而不是拉长"窗口"：窗口长度是任务决定的，不该被部署脚本改动。
+DEPLOY_BUILD_LEAD_MIN = 5
+#: `_assert_not_in_window` 实际使用的提前量；入口用 5，build 后（只剩 up）改 0。
+_WINDOW_LEAD_MIN = DEPLOY_BUILD_LEAD_MIN
+
+
 def in_blocked_window(now: datetime) -> str | None:
     """`now`（**上海时间**）是否落在"不该部署"的窗口里；返回原因，否则 `None`。
+
+    只认一个时刻。想预判"过 N 分钟后会不会进窗口"，传
+    `now + timedelta(minutes=N)` —— **不要**在这里加"窗口前移"的参数：
+    两种写法并存会让"窗口到底有多长"变得没人说得清。
 
     调用方请用 `_sh_now()`，不要用 `datetime.now()`。
     """
@@ -1183,7 +1219,12 @@ def main(argv: list[str] | None = None) -> int:
     # 会重启 jobs，而 EOD（约 3 分钟）、每日备份（约 8 分钟）正在写库/拷文件时
     # 被杀，代价是数据缺失。2026-11-24 就是这么丢了当晚备份。
     if not args.dry_run:
-        reason = in_blocked_window(_sh_now())
+        # **每次部署开头重置提前量**：上一轮若在 build 后把 `_WINDOW_LEAD_MIN`
+        # 改成 0 就中止了，下次部署会带着 0 进来——等于悄悄取消构建预留，
+        # 直到重演一次"跨窗口部署"才会被发现。
+        global _WINDOW_LEAD_MIN
+        _WINDOW_LEAD_MIN = DEPLOY_BUILD_LEAD_MIN
+        reason = in_blocked_window(_sh_now() + timedelta(minutes=_WINDOW_LEAD_MIN))
         if reason is not None:
             if not args.force_window:
                 print(f"**拒绝部署**：现在是「{reason}」窗口，重启 jobs 会打断它。")
@@ -1238,7 +1279,10 @@ def _assert_not_in_window(args, when: str) -> bool:
     """
     if args.dry_run or getattr(args, "force_window", False):
         return False
-    reason = in_blocked_window(_sh_now())
+    # **平移"现在"而不是改函数签名**：`in_blocked_window` 只认一个时刻，
+    # 预判就传未来的时刻。这样所有既有测试桩（只接受一个参数）照常工作，
+    # 也不会出现"改窗口长度"与"改判定时刻"两套机制并存。
+    reason = in_blocked_window(_sh_now() + timedelta(minutes=_WINDOW_LEAD_MIN))
     if reason is None:
         return False
     print(f"**中止部署（{when}）**：现在进入「{reason}」窗口，"
@@ -1371,12 +1415,35 @@ def _deploy_body(args, expected_version: str = "", sha: str = "",
         print("**中止部署（构建前）**：部署锁已丢失（持锁的 ssh 连接断了）。"
               "可能有另一个部署介入，继续下去会污染回滚点。容器未动。")
         return 1
-    if _assert_not_in_window(args, "重建前"):
-        return 1
+    # 入口那一次检查已经覆盖"现在能不能开始"；这里**不再重复**——
+    # 两次紧挨着的同类检查只会让"到底第几次查拦下的"变得说不清（v0.2.193）。
+    # 真正的第二道闸在 build **之后**，见下面。
+
+    # **build 与 up 必须分成两条 ssh 命令**（v0.2.193，代码评审发现的 P0）：
+    # 原来它们写在同一个 `body` 里、只发一次 ssh，于是"build 后检查"实际上
+    # 仍然发生在 build **之前**（两条闸只隔几微秒），事故路径原样保留。
+    # 拆开后，第三查才真的夹在 build 与 up 之间。
+    try:
+        _run(["ssh", "-o", "BatchMode=yes", args.host,
+         "bash -c " + _sh_quote(
+             f"set -o pipefail; cd {args.dir} && {compose}build api 2>&1 | tail -1")])
+    except SystemExit as exc:
+        # 构建失败：容器一个都没动，**不需要回滚**（回滚只会白重启一次旧版本，
+        # 还可能正好撞进危险窗口）。直接如实退出。
+        print(f"**构建失败**：{exc}（容器未动，无需回滚）")
+        return EXIT_ABORTED_UNTOUCHED
+
+    # **真正的 build 后检查**：此刻镜像已就绪，只差重启容器。
+    global _WINDOW_LEAD_MIN
+    _WINDOW_LEAD_MIN = 0                       # 只剩一条 `up`，不需要构建预留
+    if _assert_not_in_window(args, "重建前（build 后）"):
+        print("**已中止**：镜像已构建，但容器未重启；等窗口过去后重跑同一命令"
+              "（镜像已在，届时很快）。")
+        return 2                               # 见 EXIT_* 语义：不是"已回滚"
+
     body = (f"set -o pipefail; cd {args.dir} && "
-            f"{compose}build api 2>&1 | tail -1 && "
             f"{compose}up -d --force-recreate {args.services} 2>&1 | tail -3")
-    # **build/up失败也要回滚**（Codex两次评审都点）：原来 `_run`抛 SystemExit
+    # **up 失败要回滚**（Codex两次评审都点）：原来 `_run`抛 SystemExit
     #直接退出，比验收早一步，回滚只在验收分支里——`up`半途失败会留下
     #「一半旧一半新」且无人回退。
     try:

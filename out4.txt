@@ -1,0 +1,29 @@
+Reading additional input from stdin...
+OpenAI Codex v0.172.0
+--------
+workdir: /tmp/codex_rv
+model: gpt-6.2-sol
+provider: local-newapi
+approval: never
+sandbox: read-only
+reasoning effort: max
+reasoning summaries: none
+session id: 01a230fd-7701-7a21-9f2c-01a3af670821
+--------
+user
+
+hook: SessionStart
+hook: SessionStart
+hook: SessionStart Completed
+hook: SessionStart Completed
+hook: UserPromptSubmit
+hook: UserPromptSubmit
+hook: UserPromptSubmit Completed
+hook: UserPromptSubmit Completed
+ERROR: Reconnecting... 1/5
+ERROR: Reconnecting... 2/5
+ERROR: Reconnecting... 3/5
+ERROR: Reconnecting... 4/5
+ERROR: Reconnecting... 5/5
+ERROR: We’re currently experiencing high demand, which may cause temporary errors.
+ERROR: We’re currently experiencing high demand, which may cause temporary errors.

@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.2.192] - 2026-12-01
+
 ###修复（2026-12-01 EOD 生产事故：`database is locked`）
 
 - **调度器的 EOD 改用独立连接**。`startup_recovery` 早就用 `_own_connection`

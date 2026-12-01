@@ -96,7 +96,7 @@ def test_cap_skip_is_recorded_as_a_turn(conn):
     assert row[0] == "heartbeat" and row[1] == "silent"
     assert "通道 B 日上限已满" in row[2]
     n = conn.execute(
-        "SELECT value FROM job_state WHERE name='agent.cap_skip.20261201'").fetchone()
+        "SELECT value FROM job_state WHERE name='agent.cap_skip.heartbeat.20261201'").fetchone()
     assert n is not None and int(n[0]) == 1
 
 
@@ -126,9 +126,13 @@ def test_alarm_skip_must_not_flood_agent_turn(conn):
     n = conn.execute("SELECT count(*) FROM agent_turn").fetchone()[0]
     assert n == 0, f"闹钟跳过写了 {n} 行明细，会触发 agent_churn 误报"
     # 但计数必须有
+    # **计数键必须与心跳区分**：闹钟是轮询次数，不是省下的模型调用次数。
     got = conn.execute(
-        "SELECT value FROM job_state WHERE name='agent.cap_skip.20261201'").fetchone()
+        "SELECT value FROM job_state WHERE name='agent.cap_skip.alarm_ticks.20261201'").fetchone()
     assert got is not None and int(got[0]) == 50
+    hb = conn.execute(
+        "SELECT value FROM job_state WHERE name='agent.cap_skip.heartbeat.20261201'").fetchone()
+    assert hb is None, '闹钟轮询不该计进心跳的省下调用计数'
 
 
 def test_heartbeat_skip_still_leaves_a_trace(conn):

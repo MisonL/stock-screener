@@ -619,11 +619,16 @@ class AgentMain:
                         " why, fallback, market) VALUES (?,?,?,?,?,?,?,?)",
                         (now.isoformat(), wake_kind, "通道B已满：让路", 0, "silent",
                          "通道 B 日上限已满，心跳/闹钟便签必被丢弃，不调模型", 0, "cn_main"))
+                # **两个计数必须分开命名**（v0.2.191）：心跳的一次跳过 = 省下一次
+                # 模型调用；闹钟是 2 秒轮询，一次跳过只是"这一轮没跑"。
+                # 混在一个键里会让人以为省了 200 多次调用，实际大部分是轮询次数。
+                counter = ("agent.cap_skip.alarm_ticks" if count_only
+                           else "agent.cap_skip.heartbeat")
                 self.deps.conn.execute(
                     "INSERT INTO job_state(name, value) VALUES (?, '1')"
                     " ON CONFLICT(name) DO UPDATE SET"
                     " value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
-                    (f"agent.cap_skip.{day}",))
+                    (f"{counter}.{day}",))
         except Exception:                              # noqa: BLE001
             logging.getLogger("agent").warning("记录通道B已满跳过失败", exc_info=True)
 
@@ -707,14 +712,24 @@ class AgentMain:
             limit_out = max(1, int(budget.limit_out))
         except Exception:                               # noqa: BLE001
             return 0.0                                  # 读不到就别拦
-        real = self._real_used()
-        if real is not None:
-            return max(real[0] / limit_in, real[1] / limit_out)
+        # **取两个口径的较大者，不能只看真实用量**（v0.2.191，生产实测）：
+        # 硬上限（`_budget_exhausted_now`）判的是**预扣**余额，而预扣对真实是
+        # 1.47 倍（输入）／5.84 倍（输出）。只看真实用量时，配速会一路放行心跳，
+        # 直到某刻预扣撞顶、硬上限把**所有**回合一刀切断——
+        # 2026-12-01 实测就是这样：14:27 预扣 99.9% 而真实才 68%，
+        # 收盘前 33 分钟彻底哑火。
+        #
+        # 用较大者之后：预扣是真正会耗尽的那一维，配速据此把额度摊到收盘；
+        # 而真实用量若某天反超预扣（估算偏低），也会被这个 max 抓住。
         try:
             used_in, used_out = budget._used()          # noqa: SLF001 —— 同包内部读
         except Exception:                               # noqa: BLE001
-            return 0.0
-        return max(used_in / limit_in, used_out / limit_out)
+            used_in = used_out = 0
+        reserved = max(used_in / limit_in, used_out / limit_out)
+        real = self._real_used()
+        if real is None:
+            return reserved
+        return max(reserved, real[0] / limit_in, real[1] / limit_out)
 
     def _paced_out(self, now) -> bool:
         """**预算是否明显超前于时间进度** → 心跳回合该让路。

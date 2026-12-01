@@ -102,3 +102,25 @@ def test_finalize_takes_target_from_trigger_when_no_events():
     body = ast.unparse(fn)
     assert "getattr(trigger, 'target', None)" in body, (
         "闹钟/心跳回合没有回落到 trigger.target：便签会退化成无标的市场便签")
+
+
+def test_pacing_uses_whichever_basis_is_higher(conn):
+    """**配速必须取"预扣"与"真实"的较大者**（v0.2.191，生产实测）。
+
+    硬上限判的是预扣余额。只看真实用量时，配速会一路放行心跳，
+    直到预扣撞顶、硬上限把所有回合一刀切断——2026-12-01 实测：
+    14:27 预扣 99.9% 而真实才 68%，收盘前 33 分钟彻底哑火。
+    """
+    b = _boss(conn, limits=(10_500_000, 1_100_000))
+    b.deps.budget._used = lambda: (9_000_000, 300_000)     # 预扣 85.7%
+    _audit(conn, real_in=2_000_000, real_out=100_000)      # 真实 19.0%
+    assert b._pace_used() == pytest.approx(9_000_000 / 10_500_000, abs=0.01), (
+        "配速漏掉了预扣口径：会一直放行到硬上限突然切断")
+
+
+def test_pacing_still_catches_real_exceeding_reserved(conn):
+    """反向：若真实用量反超预扣（估算偏低），max 也要抓住它。"""
+    b = _boss(conn, limits=(1_000_000, 200_000))
+    b.deps.budget._used = lambda: (100_000, 10_000)        # 预扣 10%
+    _audit(conn, real_in=900_000, real_out=20_000)         # 真实 90%
+    assert b._pace_used() == pytest.approx(0.90, abs=0.01)

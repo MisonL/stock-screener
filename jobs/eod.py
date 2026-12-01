@@ -713,6 +713,13 @@ def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int
     stamp = datetime.now(SH).isoformat()
     with conn:
         for sector, name, members in sectors:
+            # **先去重再写**（v0.2.188）：上游同一个板块里偶尔会把同一只票列两次，
+            # `executemany` + `INSERT OR REPLACE` 对这种重复是幂等的、不会炸，
+            # 但会让 `written`（= "写了多少条成分股"）虚高，而那个数正是
+            # 排查"板块为什么是空的"时第一个看的指标。
+            # 别的项目踩过更狠的版本：用 `ON CONFLICT DO UPDATE` 批量 upsert 时，
+            # 同批内重复主键会直接抛 `cannot affect row a second time`、整批失败。
+            uniq = list(dict.fromkeys(members))
             conn.execute(
                 "INSERT OR REPLACE INTO sector_meta(sector, name, kind) VALUES (?,?,'industry')",
                 (sector, name),
@@ -720,9 +727,9 @@ def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int
             conn.execute("DELETE FROM sector_member WHERE sector = ?", (sector,))
             conn.executemany(
                 "INSERT OR REPLACE INTO sector_member(sector, code, updated_at) VALUES (?,?,?)",
-                [(sector, code, stamp) for code in members],
+                [(sector, code, stamp) for code in uniq],
             )
-            written += len(members)
+            written += len(uniq)
     return written
 
 

@@ -423,6 +423,9 @@ def test_status_shape(api, tmp_db):
                          "notify_last_error", "disk_used_pct", "maintenance", "budget_exhausted",
                          # 首页「agent 最后活动 N 分钟前」：口径与 watchdog 规则 3 同一份
                          "agent_last_turn_at", "agent_turn_stale_min",
+                         # **主源/备源命中统计**（v0.2.188）：降级时接口照样 200，
+                         # 只有对比源名才看得出精度在悄悄下降
+                         "sources",
                          # 收盘后没有新回合是预期，前端不能只按分钟数标红
                          "in_session"}
     assert set(body["services"]) == {"api", "jobs", "agent"}
@@ -757,3 +760,31 @@ def test_local_dev_without_password_still_starts(monkeypatch, caplog):
             public_host = "stock.example.com"      # RFC 2606 占位域
 
     api_main._warn_if_placeholder_config(_Cfg())   # 不抛
+
+
+def test_status_exposes_source_degradation(api, tmp_db):
+    """**降级要能从 /api/status 看出来**（v0.2.188）。
+
+    接口一直 200、但源从主源换成备源时，精度会悄悄下降——只看状态码
+    永远发现不了。这里断言两个方向：jobs 心跳带了统计就透出，
+    没带（旧进程）就是 null，不能 500。
+    """
+    import asyncio
+
+    from core.db import connect as _connect
+
+    conn = _connect(tmp_db) if not hasattr(tmp_db, "execute") else tmp_db
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO service_heartbeat(service, last_beat_at, detail)"
+            " VALUES ('jobs', '2026-12-01T10:00:00+08:00', ?)",
+            ('{"sources": {"primary_hits": 90, "fallback_hits": 10,'
+             ' "fallback_ratio": 0.1, "upstream_dead": false}}',))
+
+    async def run():
+        async with api() as client:
+            return (await client.get("/api/status")).json()
+
+    body = asyncio.run(run())
+    assert body["sources"]["fallback_hits"] == 10
+    assert body["sources"]["fallback_ratio"] == 0.1

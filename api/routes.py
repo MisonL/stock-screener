@@ -566,6 +566,18 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             except ValueError:
                 pass
 
+        # **数据源降级统计**（v0.2.188）：接口一直 200、但源悄悄换成备源时，
+        # 精度会下降而没有任何信号。这里把"主源/备源各命中多少次、最近一次为什么退"
+        # 透出来，让 `/api/status` 一眼看出主源今天是否在反复掉线。
+        sources = None
+        if detail_row is not None and detail_row[0]:
+            try:
+                import json
+
+                sources = (json.loads(detail_row[0]) or {}).get("sources")
+            except ValueError:
+                sources = None
+
         agent_row = one("SELECT detail FROM service_heartbeat WHERE service = 'agent'")
         budget_exhausted = False
         if agent_row is not None and agent_row[0]:
@@ -650,6 +662,8 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             "counts": counts,
             "pools": pools,
             "upstream_1h": upstream,
+            # 主源/备源命中次数与最近一次降级原因（v0.2.188）。为空表示 jobs 心跳里还没带。
+            "sources": sources,
             "notify_ok": notify_ok,
             "notify_last_error": notify_last_error,
             "disk_used_pct": _disk_used_pct(_data_dir()),

@@ -65,7 +65,10 @@ export function Sector() {
               <span style={chg === null ? undefined : { color: colorVar(chg) }}>
                 {chg === null ? "—" : `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`}
               </span>
-              <span className="muted">{s.members ?? 0} 只</span>
+              {/* **取不到成分股数就显示 `—`**（v0.2.188）：`?? 0` 会写出
+                  「0 只」，把一个"没取到"渲染成"这个板块没有成分股"——
+                  而概念板块本来就没有成分股数据，两者会彻底混淆。 */}
+              <span className="muted">{s.members == null ? "—" : `${s.members} 只`}</span>
             </li>
           );
         })}

@@ -114,6 +114,14 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             detail = {"loop_last_tick_at": state["loop_last_tick_at"],
                         "tick_last_at": state.get("tick_last_at"),
                         "calls_by_scope": calls_by_scope(conn, clock.now())}
+            # **降级要能被看见**（v0.2.188）：主源退到备源时接口照样 200，
+            # 只看状态码永远发现不了精度下降。快照缓存里只有"最后一帧用的谁"，
+            # 而"主源今天退了多少次"要靠这些计数。
+            if reg is not None and hasattr(reg, "source_stats"):
+                try:
+                    detail["sources"] = reg.source_stats()
+                except Exception:                      # noqa: BLE001 —— 统计失败不能拖垮心跳
+                    pass
             if state.get("self_check") is not None:
                 detail["self_check"] = state["self_check"]
             try:

@@ -47,7 +47,19 @@ class HealthTracker:
 
 
 class SourceRegistry:
-    """主源 / 备源的统一入口。返回值第二个元素是实际使用的源名（写 `fetch_log`）。"""
+    """主源 / 备源的统一入口。返回值第二个元素是**实际使用的源名**。
+
+    **降级必须可观测**（v0.2.188）。这个 docstring 原来写着"（写 `fetch_log`）"，
+    但 `fetch_log` 里根本没有 source 列——那句承诺从未兑现。
+
+    为什么这条重要：降级链最典型的失效形态是**接口一直 200、但源悄悄换了**，
+    精度随之下降却没有任何信号（别的项目实测：金额 `2077842937.27` 退到
+    `2077840000`）。只看状态码永远发现不了。
+
+    现在把每次降级计数（`fallback_hits` / `primary_hits`），由
+    `/api/status` 暴露。判断依据是"这一刻用的谁"，但**趋势**才说明问题：
+    主源一天退 3 次再恢复，快照缓存里只看得到最后一帧。
+    """
 
     def __init__(
         self,
@@ -67,6 +79,11 @@ class SourceRegistry:
         self.force_fallback = bool(force_fallback)
         # Task 12 的 refresh_sector_members 需要 SinaSource 实例，registry 必须暴露它
         self.sina = fallback if hasattr(fallback, "fetch_universe") else None
+        # 降级计数（进程内累计，跨部署重置）。用来回答"主源到底退了多少次"。
+        self.primary_hits = 0
+        self.fallback_hits = 0
+        # 最近一次降级的时刻与原因，排查时直接看，不用翻日志
+        self.last_fallback: dict | None = None
 
     def kline_daily(self, code: str, count: int = 1700, scope: str = "backfill"):
         return self._call("fetch_kline_daily", code, count=count, scope=scope)
@@ -93,8 +110,9 @@ class SourceRegistry:
             started = self._mono()
             try:
                 result = getattr(self.primary, method)(*args, **kwargs)
-            except (UpstreamError, UpstreamBlocked, UpstreamTimeout, ForbiddenHost):
+            except (UpstreamError, UpstreamBlocked, UpstreamTimeout, ForbiddenHost) as exc:
                 self.health.record_failure()
+                self._note_fallback(method, f"{type(exc).__name__}: {exc}"[:120])
             else:
                 # **"200 但一行都没解析出来"不能算成功**（v0.2.166，审查发现）：
                 # 上游被限频/WAF 拦、或正文整体变形时常常回 200 + 无效内容，
@@ -104,7 +122,10 @@ class SourceRegistry:
                 degenerate = self._degenerate(method, args, result)
                 if self._mono() - started <= SLOW_S and not degenerate:
                     self.health.record_success()
+                    self.primary_hits += 1
                     return result, _name_of(self.primary)
+                # 慢响应/空结果落到备源：记下"为什么退"
+                self._note_fallback(method, "慢响应" if self._mono() - started > SLOW_S else "空结果")
                 self.health.record_failure()      # 慢响应或空结果同样算一次失败
 
         # **备源同样要判"200 但一行都没有"**（v0.2.177，审查发现）：v0.2.166 只修了
@@ -119,7 +140,31 @@ class SourceRegistry:
         # **备源成功不能把主源的失败计数清零**：计数统计的是"主源还能不能用"，
         # 备源兜住了不等于主源恢复了。原来这里调 `record_success()`，等于
         # 只要备源一直正常、主源就永远显示"可用"——`upstream_dead` 永不触发。
+        self.fallback_hits += 1
         return result, _name_of(self.fallback)
+
+    def _note_fallback(self, method: str, reason: str) -> None:
+        """记下这次降级（内存里，不写库）。
+
+        **不写库是有意的**：`_call` 在限速器的临界路径上，每次快照都多一次
+        INSERT 会把 3 秒的池轮询拖慢，而且这些计数本来就是"进程视角的近期趋势"。
+        要持久化的话交给 `upstream_calls`（那里已有每次请求的记账）。
+        """
+        self.last_fallback = {"method": method, "reason": reason,
+                              "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+
+    def source_stats(self) -> dict:
+        """降级统计，供 `/api/status` 暴露（`primary` 可用率一眼可见）。"""
+        total = self.primary_hits + self.fallback_hits
+        return {
+            "primary": _name_of(self.primary),
+            "fallback": _name_of(self.fallback),
+            "primary_hits": self.primary_hits,
+            "fallback_hits": self.fallback_hits,
+            "fallback_ratio": (self.fallback_hits / total) if total else 0.0,
+            "last_fallback": self.last_fallback,
+            "upstream_dead": not self.health.available(),
+        }
 
 
 def _as_mono(mono) -> Callable[[], float]:

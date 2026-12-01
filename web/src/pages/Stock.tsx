@@ -165,7 +165,16 @@ export function Stock({ code, market }: { code: string; market: string }) {
 
       {pool && (
         <p className="muted">
-          箱体 {pool.box_days} 日 ｜ 位置 {((posInBox(pool, quote?.price ?? pool.close_raw) ?? 0) * 100).toFixed(0)}%
+          箱体 {pool.box_days} 日 ｜ 位置{" "}
+          {/* **取不到就显示 `—`，不要 `?? 0`**（v0.2.188）：箱体位置为 null 时
+              兜底成 0% 会显示成「在箱体底部」——那是一个具体的、错误的位置判断，
+              而不是"没算出来"。这正是"没数据冒充值为零"的典型。 */}
+          {(() => {
+            const pos = posInBox(pool, quote?.price ?? pool.close_raw);
+            return pos === null || !Number.isFinite(pos)
+              ? "—"
+              : `${(pos * 100).toFixed(0)}%`;
+          })()}
           {/* 折半标记在 pool.factors 里，不是顶层字段——读顶层永远是 undefined，
               角标永远不显示（API 返回 factors 已是对象，见 /api/pool） */}
           　{(pool.factors?.a_group_discounted ?? false) ? "A 组已折半" : ""}

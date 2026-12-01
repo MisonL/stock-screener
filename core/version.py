@@ -18,6 +18,6 @@
 
 from __future__ import annotations
 
-VERSION = "0.2.190"
+VERSION = "0.2.191"
 
 __all__ = ["VERSION"]

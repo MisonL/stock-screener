@@ -567,6 +567,66 @@ class AgentMain:
             return True
         return self._budget_unavailable()
 
+    def _channel_b_full(self) -> bool:
+        """**通道 B 便签额度已满吗**——满了就不要再调模型（v0.2.190）。
+
+        为什么必须在**调模型之前**判断：`agent_note` 的日上限（`channel_b_daily_cap`
+        =15）是在生成完文本之后才检查的。而**没有事件的**心跳/闹钟回合，其便签
+        **恒为 `critical=False`**（`_finalize` 里 `trigger.events` 为空时
+        `_is_critical(None)` 恒为 False），所以额度一满，它们每一次都是
+        "花钱生成、立刻丢掉"。
+
+        **带 `retry` 事件的心跳回合不算在内**——它有事件，可能被判为 extreme、
+        从而有资格用 `channel_b_critical_extra`。调用点用 `not retry` 把它排除在
+        这道闸门之外，是有意的（codex 评审确认过这个分支会打破"心跳恒非 critical"
+        的表述，所以措辞必须限定在"没有事件时"）。
+
+        生产实测（2026-12-01）：174 个开口回合只有 16 条落地；
+        第 16 条发出后仍有 **93 个**开口回合（45 心跳 + 40 闹钟 + 8 事件）在空转，
+        每次约 14.4k 输入 + 312 输出 token——当天真正的浪费。
+
+        **只用 `channel_b_daily_cap` 判断，不含 `critical_extra`**：心跳/闹钟拿不到
+        critical，所以额外额度对它们无意义；事件回合不走这道门（它们可能是极端行情）。
+        读不到配置就**不拦**（宁可多花，也不能因为读配置失败把盯盘关掉）。
+        """
+        try:
+            cap = int(self.deps.cfg.agent.channel_b_daily_cap)
+            from notify.policy import channel_b_today
+            used = channel_b_today(self.deps.conn, self.clock.today())
+        except Exception:                              # noqa: BLE001
+            return False
+        return used >= cap
+
+    def _record_cap_skip(self, now, *, wake_kind: str, count_only: bool = False) -> None:
+        """记一行「通道 B 已满，心跳/闹钟让路」——不调模型，只落库。
+
+        **必须留痕**：否则"今天回合怎么变少了"没有任何依据，运维会以为卡死。
+
+        **`count_only` 不是可选项，闹钟必须用它**（v0.2.190，codex 评审发现）：
+        闹钟是每 2 秒轮询一次的，额度满时 `due_alarms()` 会一直返回同一批，
+        如果每次都写一行 `agent_turn`，一小时就是 1800 行——
+        而 `api/watchdog.py` 的 `AGENT_TURN_CHURN_PER_HOUR = 1000`，**分数倍超标**，
+        会直接误报一条 P1 `agent_churn`（"回合数暴增 = 空转死循环"）。
+        那正是这个仓库花大力气区分过的真故障，不能被我们自己的审计行触发。
+        心跳有自己的节奏（分钟级），写明细没有这个问题。
+        """
+        day = self.clock.today()
+        try:
+            with self.deps.conn:
+                if not count_only:
+                    self.deps.conn.execute(
+                        "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision,"
+                        " why, fallback, market) VALUES (?,?,?,?,?,?,?,?)",
+                        (now.isoformat(), wake_kind, "通道B已满：让路", 0, "silent",
+                         "通道 B 日上限已满，心跳/闹钟便签必被丢弃，不调模型", 0, "cn_main"))
+                self.deps.conn.execute(
+                    "INSERT INTO job_state(name, value) VALUES (?, '1')"
+                    " ON CONFLICT(name) DO UPDATE SET"
+                    " value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+                    (f"agent.cap_skip.{day}",))
+        except Exception:                              # noqa: BLE001
+            logging.getLogger("agent").warning("记录通道B已满跳过失败", exc_info=True)
+
     def _record_paced_skip(self, now, *, wake_kind: str = "heartbeat",
                            count_only: bool = False) -> None:
         """记一行「因预算配速让路」——**不调模型**，只落库。
@@ -1078,7 +1138,12 @@ class AgentMain:
                 # **心跳回合同样要门控**（第五轮评审 M2）：latch 之后心跳照跑，
                 # 每次在预检里立刻失败、写一行 `rounds=0, latency_ms=0`。
                 # 按 5 分钟节奏，额度尾巴的两个小时能写 20 行。
-                if not self.budget_exhausted and self._paced_out(now) and not retry:
+                if not self.budget_exhausted and self._channel_b_full() and not retry:
+                    # **通道 B 满了就别再调模型**：这次便签无论如何都会被日上限丢掉，
+                    # 花钱生成一个注定丢弃的文本是最纯粹的浪费。
+                    # 有 `retry` 事件时照跑（那是事件级，可能触发 critical 额外额度）。
+                    self._record_cap_skip(now, wake_kind="heartbeat")
+                elif not self.budget_exhausted and self._paced_out(now) and not retry:
                     # **心跳让路**：额度花得比时间进度快时，上午的心跳不再消耗预算，
                     # 把额度留给下午的真行情。有 `retry` 事件时照跑（那是事件级）。
                     self._record_paced_skip(now)
@@ -1147,9 +1212,16 @@ class AgentMain:
         # elapsed 增长）自然恢复；到收盘仍未跑的由 `sweep_stale_alarms` 标 gave_up，
         # 用户能看到"今天这些回访没做"，而不是悄悄消失。
         paced = self._paced_out(now)
-        if paced and due_alarms(self.deps.conn, now):
+        # **通道 B 满了，闹钟回合同样是纯浪费**：闹钟便签也拿不到 critical，
+        # 额度一满必被丢弃。闹钟本身不认领、不消耗，等明天或额度恢复再跑。
+        cap_full = self._channel_b_full()
+        if cap_full and due_alarms(self.deps.conn, now):
+            # **必须 count_only**：闹钟 2 秒轮询一次，写明细会在一小时内
+            # 灌进 1800 行 `agent_turn`，直接越过 watchdog 的空转阈值（1000/小时）。
+            self._record_cap_skip(now, wake_kind="alarm", count_only=True)
+        elif paced and due_alarms(self.deps.conn, now):
             self._record_paced_skip(now, wake_kind="alarm", count_only=True)
-        for alarm in ([] if (self.budget_exhausted or paced)
+        for alarm in ([] if (self.budget_exhausted or paced or cap_full)
                       else due_alarms(self.deps.conn, now)[:ALARM_MAX_PER_ONCE]):
             # **先认领再跑**：不认领的话，60 秒的闹钟回合期间 2 秒后的下一轮会把同一个
             # 闹钟再取出一次，形成重复回合

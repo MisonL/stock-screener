@@ -38,6 +38,11 @@ from core.clock import SH, SystemClock, TradingCalendar
 from core.http import direct_http as _direct_http
 
 HEARTBEAT_S = 30
+#: EOD 撞写锁时的重试次数与退避基数（第 n 次等 n × 基数秒）。
+#: 备份要拷 1.3G、可能占锁几分钟，所以总退避约 15 分钟；
+#: 再长就没意义了——留给 `startup_recovery` 补跑，那是设计好的兜底。
+EOD_LOCK_RETRIES = 3
+EOD_LOCK_RETRY_DELAY_S = 60
 def _null_lock():                                  # pragma: no cover - 无锁测试兜底
     import contextlib
 
@@ -161,19 +166,24 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # after_close 选三个市场约 46 秒，而判活阈值只有 STALE_S=120 秒——
         # 连续几个心跳周期失败就会让 watchdog 误判 jobs 已死（P0 误报）。
         # `loops.lock` 是 RLock，after_close 内部不会再取它，可安全包进来。
-        with _write_lock(loops):               # 与 tick 共用连接，写库必须串行
-            try:
-                report = run_eod(cfg, reg, conn, clock)
-            except Exception as exc:           # noqa: BLE001
-                # **EOD 是唯一没包 try 的重任务**（v0.2.177，审查发现）：
-                # cleanup/members/archive/backup/self_check 全都 `log.exception` +
-                # `dispatcher.alert`，只有它裸奔。异常落到 APScheduler 只留一条
-                # ERROR，而容器 stdout 在部分宿主机上不落 docker logs——当天没有
-                # bar、没有 pool，`/tmp/jobs_healthy` 照常刷新，Docker 显示 healthy。
-                log.exception("EOD 失败")
+        # **EOD 必须用独立连接**（v0.2.192，生产事故）：调度器原来直接把
+        # 共享连接（busy_timeout=5s）传给 `run_eod`，而快照线程在同一条连接上
+        # 有未提交事务——EOD 一开大事务就 `database is locked`，整轮回滚，
+        # 当天没有 bar、没有 pool，告警发了但没人立刻处理。
+        # `startup_recovery` 早就用 `_own_connection`（60s 超时）补跑 EOD，
+        # 调度器这条路径却漏了。两条路径口径必须一致。
+        # 独立连接与共享连接的事务天然隔离；WAL 下照样并发，
+        # 写冲突由 60 秒的 busy_timeout 排队等，而不是让 EOD 输掉竞争。
+        report, failed = _run_eod_with_retry(run_eod, cfg, reg, conn, clock, log)
+        # **`alert` 也写共享连接**（push_log），必须在同一把锁里**——
+        # 原来它写在锁外，而 EOD 失败往往正是锁竞争，告警本身又去撞锁，
+        # 于是"最该发出去的那条 P0"反而最容易失败。
+        with _write_lock(loops):
+            if failed is not None:
                 if dispatcher is not None:
-                    dispatcher.alert("eod_job", f"EOD 失败：{type(exc).__name__}: {exc}", "P0")
-                return                            # 不写 marker，留给 startup_recovery
+                    dispatcher.alert("eod_job",
+                                     f"EOD 失败：{type(failed).__name__}: {failed}", "P0")
+                return                        # 不写 marker，留给 startup_recovery
             if not report.skipped:
                 after_close(cfg, conn, clock, eod_report=report, dispatcher=dispatcher)
                 # **marker 只能在真跑完时写**：`skipped` 表示「这次没算」（上游快照
@@ -741,6 +751,40 @@ def _trace(msg: str) -> None:                       # pragma: no cover - 排障�
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except OSError:
         pass
+
+
+def _run_eod_with_retry(run_eod, cfg, reg, conn, clock, log):
+    """跑 EOD；撞写锁就退避重试。返回 `(report, failed_exc)`，二者恰有一个非 None。
+
+    **为什么要重试**（v0.2.192，生产事故 2026-12-01）：15:05 的 EOD 抛
+    `sqlite3.OperationalError: database is locked`——不是"任务坏了"，而是
+    "这一刻没抢到写锁"（某个备份/回填/自愈正在跑）。整轮回滚后当天没有 bar、
+    没有选股池，只能等人工重启容器走 `startup_recovery` 补跑。
+
+    两道防线缺一不可：
+      · **独立连接**（`_own_connection`，busy_timeout=60s）：共享连接只有 5 秒，
+        且上面可能压着别的线程未提交的事务——EOD 一开大事务必输。
+      · **退避重试**：60 秒还不够的极端情形（备份拷 1.3G）留给这一层。
+
+    重试只在**锁冲突**时进行；逻辑错误立刻返回，不浪费时间也不掩盖问题。
+    """
+    last = None
+    for attempt in range(EOD_LOCK_RETRIES + 1):
+        if attempt:
+            delay = EOD_LOCK_RETRY_DELAY_S * attempt
+            log.warning("EOD 撞锁，%d 秒后重试（第 %d/%d 次）",
+                        delay, attempt, EOD_LOCK_RETRIES)
+            time.sleep(delay)
+        try:
+            return run_eod(cfg, reg, _own_connection(conn), clock), None
+        except Exception as exc:                   # noqa: BLE001
+            last = exc
+            if "locked" not in str(exc).lower():
+                log.exception("EOD 失败（非锁冲突，不重试）")
+                return None, exc
+            log.warning("EOD 第 %d 次尝试撞锁：%s", attempt + 1, exc)
+    log.error("EOD 锁冲突重试 %d 次后仍失败", EOD_LOCK_RETRIES)
+    return None, last
 
 
 def _own_connection(conn):

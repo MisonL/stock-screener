@@ -128,18 +128,16 @@ export function usePoll<T>(
 
     const sub: _Subscriber<T> = { setData, setError };
     shared.subscribers.add(sub);
-    // 新挂载的组件立刻拿到已有数据，不必等下一个 tick。
-    if (shared.data !== null) {
-      setData(shared.data);
-      setError(shared.error);
-    } else {
-      // **换 path 时必须先清空**（v0.2.194，codex 评审指出）：
-      // 共享缓存里新 path 还没有数据时，如果不清，组件会继续显示**上一个 path**
-      // 的旧数据——切市场/切个股时，旧市场的行会被贴到新标题下，
-      // 最长持续到新数据回来。原实现里的 `setData(null)` 正是为此，别丢。
-      setData(null);
-      setError(null);
-    }
+    // **无条件同步共享 state**（v0.2.195，codex 评审指出）：
+    // · 共享里已有数据 → 立刻显示，不必等下一个 tick；
+    // · 共享里还没数据（换 path 了）→ `setData(null)` 清掉上一个 path 的旧数据。
+    //   不清的话，切市场/切个股时旧市场的行会被贴到新标题下。
+    // · **error 也要照抄**：原来 `else` 分支把 `setError(null)` 写死，于是
+    //   "共享 entry 已经失败、但还没有数据"时，新挂载的组件显示的是 `loading`
+    //   而不是 `error`——用户看到"一直在转"，而真相是请求早就失败了。
+    //   这正是本仓库反复修的"没取到 ≠ 没有"的同一类问题。
+    setData(shared.data);
+    setError(shared.error);
 
     return () => {
       const entry = _sharedPolls.get(key) as _SharedPoll<T> | undefined;

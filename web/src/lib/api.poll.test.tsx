@@ -95,3 +95,30 @@ describe("换 path 不能显示旧数据", () => {
     expect(getByTestId("v").textContent).toBe("/api/b");
   });
 });
+
+describe("失败状态不能被吞掉", () => {
+  function Probe({ path }: { path: string }) {
+    const { data, error, state } = usePoll<{ ok: string }>(path, 30_000);
+    return <span data-testid="s">{state}:{data ? data.ok : "-"}:{error ? "E" : "-"}</span>;
+  }
+
+  test("共享 entry 已失败且无数据时，后挂载的组件应显示 error 而不是 loading", async () => {
+    // v0.2.195（codex 评审）：原来 else 分支把 setError(null) 写死，
+    // 于是"请求早就失败了"在界面上表现为"一直在转"。
+    fetchMock.mockReset();
+    fetchMock.mockRejectedValue(new Error("boom"));
+    const first = render(<Probe path="/api/fail" />);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(first.getByTestId("s").textContent!.startsWith("error")).toBe(true);
+
+    // 第二个组件挂到**同一个已经失败**的 path 上（第一个先不卸载，
+    // 否则共享 entry 会被销毁、第二次是新开的轮询，测不到"继承错误状态"）。
+    first.rerender(<Probe path="/api/fail" />);
+    render(<Probe path="/api/fail" />);
+    const all = document.querySelectorAll('[data-testid="s"]');
+    expect(all.length).toBe(2);
+    for (const node of Array.from(all)) {
+      expect(node.textContent!.startsWith("error")).toBe(true);
+    }
+  });
+});

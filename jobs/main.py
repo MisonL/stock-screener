@@ -38,6 +38,9 @@ from core.clock import SH, SystemClock, TradingCalendar
 from core.http import direct_http as _direct_http
 
 HEARTBEAT_S = 30
+#: 概念板块在**这么多个不同交易日**都抓取失败后放弃重试（进放弃名单）。
+#: 3 是"偶发网络抖动不算、持续性故障才算"的分界。
+CONCEPT_MEMBERS_GIVE_UP_DAYS = 3
 #: 每天补多少个**概念板块**的成分股名单。172 个缺口 ÷ 20 ≈ 9 个交易日补齐。
 #: 取 20 是为了让额外上游调用（每个板块还要分页）控制在当日预算的 1% 以内。
 CONCEPT_MEMBERS_PER_DAY = 20
@@ -285,56 +288,71 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             return
 
     def _note_concept_failed(conn, day: int, failed: list[str]) -> None:
-        """记下概念板块抓取失败，连续 3 天有失败就告警一次（调用方已持写锁）。"""
+        """记下概念板块抓取失败；累计到 3 个不同日期就进放弃名单并告警一次。
+
+        **调用方必须已持写锁**（本函数只做读写，不再自己取锁）。
+
+        v0.2.195 重写（codex 评审）：上一版用一个 `promoted` 标志防止重复 promote，
+        但那个标志会被紧随其后的 `INSERT OR REPLACE` 覆盖掉——于是"是否已经
+        promote 过"时有时无，失败持续时大约隔天就重复 promote + 重复发 P1。
+        现在**不需要任何标志**：往放弃名单里加板块是集合求并，天然幂等，
+        同一天跑一百遍结果一样；告警则按"首次达到阈值的那一天"判定。
+        """
         import json as _json
 
         key = "concept_members.failed"
         row = conn.execute("SELECT value FROM job_state WHERE name = ?", (key,)).fetchone()
-        streak = 0
         prev: dict = {}
         if row and row[0]:
             try:
                 prev = _json.loads(row[0]) or {}
-                streak = int(prev.get("streak", 0))
             except (ValueError, TypeError):
-                prev, streak = {}, 0
-        last_day = prev.get("day")
-        streak = streak + 1 if last_day != day else max(streak, 1)
+                prev = {}
+        # 记录"哪些日期出现过失败"，而不是一个会漂移的计数器：
+        # 中间隔了几天没跑也不会被算成"连续"。
+        days = [int(d) for d in (prev.get("days") or []) if str(d).isdigit()]
+        if day not in days:
+            days.append(day)
+        days = sorted(days)[-10:]                      # 只留最近 10 个，键不会无限长
+
         with conn:
             conn.execute(
                 "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
-                (key, _json.dumps({"day": day, "streak": streak,
+                (key, _json.dumps({"days": days,
                                    "codes": sorted(failed)[:50],
                                    "count": len(failed)}, ensure_ascii=False)))
             conn.execute(
                 "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
                 (f"concept_members.failed.{day}", str(len(failed))))
-        if streak >= 3:
-            # 连续 3 天都失败 → 进放弃名单，不再每天白花请求。
-            # 只在**达到 3 的那一天**写一次，避免每天重复覆盖。
-            if last_day != day and prev.get("promoted") is not True:
-                try:
-                    from jobs.eod import _concept_skip_set
 
-                    skip = _concept_skip_set(conn) | set(failed)
-                    with conn:
-                        conn.execute(
-                            "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
-                            ("concept_members.skip",
-                             _json.dumps(sorted(skip), ensure_ascii=False)))
-                except Exception:              # noqa: BLE001 —— 写不进放弃名单不该拖垮刷新
-                    log.warning("写概念板块放弃名单失败", exc_info=True)
-                prev["promoted"] = True
+        if len(days) < CONCEPT_MEMBERS_GIVE_UP_DAYS:
+            return
+
+        # 达到阈值：把失败的板块并进放弃名单（**幂等**，不需要标志位）。
+        promoted: list[str] = []
+        try:
+            from jobs.eod import _concept_skip_set
+
+            before = _concept_skip_set(conn)
+            promoted = sorted(set(failed) - before)
+            if promoted:
                 with conn:
                     conn.execute(
                         "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
-                        (key, _json.dumps({**prev, "day": day, "streak": streak},
-                                          ensure_ascii=False)))
-        if streak >= 3 and dispatcher is not None:
+                        ("concept_members.skip",
+                         _json.dumps(sorted(before | set(failed)), ensure_ascii=False)))
+        except Exception:                          # noqa: BLE001 —— 写不进放弃名单不该拖垮刷新
+            log.warning("写概念板块放弃名单失败", exc_info=True)
+            promoted = []                          # 没写成功就不报警，下一轮还会走到这里
+
+        # **只在真正新增了放弃项的那天告警**：`promoted` 为空说明早就放弃了，
+        # 不必每天再吵一遍。
+        if promoted and dispatcher is not None:
             dispatcher.alert(
                 "members",
-                f"概念板块成分股连续 {streak} 天抓取失败（今天 {len(failed)} 个，"
-                f"如 {', '.join(sorted(failed)[:3])}）；这些板块点开会是空白", "P1")
+                f"概念板块成分股已在 {len(days)} 个交易日抓取失败，"
+                f"放弃重试 {len(promoted)} 个（如 {', '.join(promoted[:3])}）；"
+                "这些板块点开会是空白，请查上游或下线该板块", "P1")
 
     def archive_job():
         from jobs.archive import run as archive_run

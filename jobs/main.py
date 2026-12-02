@@ -658,15 +658,32 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 if dispatcher is not None:
                     with _write_lock(loops):
                         key = f"alerted.actions_failed.{clock.today()}"
+                        # **顺序不能反**（v0.2.197，实机验证抓到的）：
+                        # 先 INSERT 去重键再调 `alert()` 会炸
+                        # `OperationalError: cannot start a transaction within a
+                        # transaction`——INSERT 已经隐式开了事务，而 `alert()`
+                        # 内部是 `with self.conn:`，二次 BEGIN 直接抛错。
+                        # 抛错后异常冒到外层 except，**告警一条都没发出去**，
+                        # 而去重键已经落下 → 当天余下时间彻底静默。
+                        #
+                        # 正确顺序：先告警（它自己管事务），拿到返回值确认真的发出去了，
+                        # 再记去重键。`alert()` 的返回值语义见它的 docstring：
+                        # 维护模式/30 分钟冷却都会返回 False。
                         seen = conn.execute(
                             "SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone()
                         if seen is None:
-                            conn.execute(
-                                "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
-                                (key,))
-                            dispatcher.alert(
+                            sent = dispatcher.alert(
                                 "actions", "除权数据刷新失败（上游无响应）："
                                 "前复权因子会停在旧值，新除权股的价格会算错", "P1")
+                            if sent:
+                                with conn:
+                                    conn.execute(
+                                        "INSERT OR REPLACE INTO job_state(name, value)"
+                                        " VALUES (?, '1')", (key,))
+                            else:
+                                # 没发出去就不记账：2 分钟后的下一轮再试
+                                # （`alert` 自己有 30 分钟冷却，不会刷屏）
+                                _trace("除权告警未发出（冷却或维护模式），本轮不记账")
                     return
             # 停牌很便宜（1 个请求），每轮顺手带上；**写库同样要持锁**
             # （它写 suspension_calendar，与 tick 共享同一个 conn）

@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### 修复（除权告警本身炸了：事务嵌套）
+
+- **先告警、再记去重键**。v0.2.196 的写法是"先 `INSERT` 去重键、再调
+  `dispatcher.alert()`"，实机验证时炸了
+  `OperationalError: cannot start a transaction within a transaction`——
+  `INSERT` 已经隐式开了事务，而 `alert()` 内部是 `with self.conn:`，二次 BEGIN 直接抛错。
+  异常冒到外层 `except` 后，**告警一条都没发出去**，而去重键已经落下 →
+  当天余下时间彻底静默。这正是 `alert()` docstring 里警告过的坑。
+- **接住 `alert()` 的返回值**：维护模式或 30 分钟冷却时它返回 `False`，
+  此时不记账，下一轮（2 分钟）再试——否则又变成"记成已告警、其实没发"。
+- 两条守卫测试：断言"告警在记账之前"，以及"只有确实发出去了才记账"。
+
+后端 **1761 passed, 3 skipped**。
+
 ## [0.2.196] - 2026-12-02
 
 ### 修复（除权数据 15 天没刷新成功，而且没人知道）

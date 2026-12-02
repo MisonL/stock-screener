@@ -48,3 +48,27 @@ def test_failure_does_not_stamp_the_cursor_date():
     # 只有成功路径（n is not None）才写 job_state 里的 last
     after_fail_return = body.split("if n is None:")[1].split("return")[0]
     assert "refresh_actions.last" not in after_fail_return
+
+
+def test_alert_is_called_before_the_dedupe_key_is_written():
+    """**必须"先告警、后记账"**（v0.2.197，实机验证抓到的）。
+
+    反过来会炸 `OperationalError: cannot start a transaction within a transaction`：
+    先 `INSERT` 去重键已经隐式开了事务，而 `dispatcher.alert()` 内部是
+    `with self.conn:`，二次 BEGIN 直接抛错。异常冒到外层 except 后，
+    **告警一条都没发出去**，而去重键已经落下 → 当天余下时间彻底静默。
+    """
+    body = _job_body()
+    fail_branch = body.split("if n is None:")[1].split("return")[0]
+    alert_at = fail_branch.index("dispatcher.alert(")
+    key_insert_at = fail_branch.index("INSERT OR REPLACE INTO job_state")
+    assert alert_at < key_insert_at, (
+        "先去重键再告警，会因事务嵌套抛错且告警丢失")
+
+
+def test_dedupe_key_only_written_when_alert_really_sent():
+    """`alert()` 返回 False（维护模式/30 分钟冷却）时不能记账，否则当天静默。"""
+    body = _job_body()
+    fail_branch = body.split("if n is None:")[1].split("return")[0]
+    assert "sent = dispatcher.alert(" in fail_branch, "没有接 alert 的返回值"
+    assert "if sent:" in fail_branch, "没发出去也记了账，当天不会再告警"

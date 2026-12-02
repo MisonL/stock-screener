@@ -647,6 +647,27 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         try:
             # 取数在锁外、写库在锁内，见 `_actions` 的说明
             n = refine_actions(_write_lock(loops))
+            # **`None` = 取数失败，必须有人知道**（v0.2.196）：这个 job 每 2 分钟
+            # 跑一次，生产实测 `refresh_actions.last` 停在 20261117——除权数据
+            # **15 天没刷新过一次**，而它只写 `log.warning` + 一行 `_trace` 文件。
+            # 除权数据是 `daily_bars_adj.factor` 的输入，陈旧会让新除权股的
+            # 前复权价格错（实测这类偏差 6%~19%），界面上完全看不出来。
+            # 每 2 分钟告警会刷屏，所以一天只喊一次。
+            if n is None:
+                _trace("actions_refresh 取数失败（游标不动）")
+                if dispatcher is not None:
+                    with _write_lock(loops):
+                        key = f"alerted.actions_failed.{clock.today()}"
+                        seen = conn.execute(
+                            "SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone()
+                        if seen is None:
+                            conn.execute(
+                                "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
+                                (key,))
+                            dispatcher.alert(
+                                "actions", "除权数据刷新失败（上游无响应）："
+                                "前复权因子会停在旧值，新除权股的价格会算错", "P1")
+                    return
             # 停牌很便宜（1 个请求），每轮顺手带上；**写库同样要持锁**
             # （它写 suspension_calendar，与 tick 共享同一个 conn）
             if refine_susp is not None:
@@ -1358,6 +1379,10 @@ def main() -> int:                                  # pragma: no cover - 进程�
 
     # 09:00 自选股导入读的是 `/state/westock.env`（D13 的可写挂载）
     _westock = _make_westock()
+    # **hooks 必须在 make_scheduler 之前建**（v0.2.196）：调度器里要挂一个
+    # 每日滚动刷新的 job，而以前只有 `startup_recovery` 拿得到这两个回调。
+    # 后果是生产实测 `refresh_actions.last` 停在 20261117——除权数据 15 天没刷新，
+    # 而"只在启动时推进、每次只推进 40 只"意味着全市场需要约 140 次重启才滚完一圈。
     sched, state = make_scheduler(cfg, conn, clock, loops=loops, tick=tick,
                                     dispatcher=dispatcher, reg=reg, mcp=_westock)
     # `startup_recovery` **自己管理锁**：它先 `loops.start()` 拉起快照线程，

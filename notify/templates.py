@@ -396,6 +396,7 @@ _ALERT_TITLE = {
     "members": "成分股刷新失败",
     "archive": "agent_turn 归档失败",
     "self_check": "自检失败",
+    "actions": "除权数据刷新失败",
     "cleanup_job": "每日清理失败",
     "gap_backlog": "日线缺口积压",
     "eod_job": "收盘作业(EOD)失败",

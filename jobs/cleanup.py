@@ -27,6 +27,22 @@ PRUNE_RULES = (
     # 事件循环停顿 1.4 秒，而 Signals 页每 10 秒轮询一次（v0.2.177）。
     ("signals", "ts", 30, None),
     ("pool", "trade_date", 90, None),
+    # **`auction_daily` 原来只增不减**（v0.2.194）：实测 2026-11-11 起 22 天就
+    # 积了 89,328 行 / 2.1 MB，按这个速度一年约 35 MB 且永远不清。
+    # 唯一的消费方是 `_auction_baselines`，它只要"最近 `baseline_days` 个交易日"
+    # （配置个位数）。留 90 天比实际需要宽十倍，不会让任何判断失去输入。
+    ("auction_daily", "trade_date", 90, None),
+    # 记账明细：预算配速看"今天"、`budget_gap_note` 看最近几百行，
+    # 90 天足够复盘一个季度的口径漂移，再久也没有消费方。
+    ("token_audit", "ts", 90, None),
+    # 抓取日志：排障用，与 event_log/push_log 同口径留 30 天。
+    # **`purpose='backfill'` 的行绝不能删**（v0.2.194，评审指出）：它是
+    # `jobs/backfill.py` 断点续跑的判据（`SELECT code FROM fetch_log WHERE
+    # purpose='backfill' AND status='ok'`）。删光之后 `done_codes` 变成空集，
+    # 下次 `backfill(resume=True)` 会把**整个宇宙（约 5581 只 × 1700 根）重拉一遍**，
+    # 而 `report.skipped` 静默归零，没有任何提示——一次清理就能烧掉一整天预算。
+    # 其余 purpose 是"最近一次快照结果"，30 天足够排障。
+    ("fetch_log", "ts", 30, "purpose <> 'backfill'"),
     # chat_message 必须排在 chat_session 前面：它有 `REFERENCES chat_session(id)`，
     # 先删父表会让整条清理链以 FOREIGN KEY constraint failed 中断
     ("chat_message", "ts", 90, None),

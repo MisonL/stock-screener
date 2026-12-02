@@ -68,38 +68,88 @@ export async function postJson<T>(path: string, body: unknown): Promise<T> {
  */
 export type PollState = "loading" | "ok" | "error";
 
+/**
+ * **同一个 path 只跑一个轮询器**（v0.2.194）。
+ *
+ * 实测：`main.tsx`（外壳，常驻）、`Watch.tsx`、`Quotes.tsx` 三处各自
+ * `usePoll("/api/quotes", 30_000)`。走到自选页或行情页时，同一份 1.4 MB 的
+ * 快照会被**同时拉两遍**——每 30 秒多 1.4 MB 流量，还要多一次服务端 JSON 序列化。
+ * 三个组件拿到的本来就是同一份数据，没有理由各拉各的。
+ *
+ * 共享后：第一个订阅者负责取数并广播，最后一个退订时停表。
+ * **按 `path + intervalMs` 做键**，不同间隔的需求不会被强行统一成同一个节奏。
+ */
+type _Subscriber<T> = {
+  setData: (v: T | null) => void;
+  setError: (v: string | null) => void;
+};
+
+type _SharedPoll<T> = {
+  timer: ReturnType<typeof setInterval> | null;
+  subscribers: Set<_Subscriber<T>>;
+  data: T | null;
+  error: string | null;
+};
+
+const _sharedPolls = new Map<string, _SharedPoll<unknown>>();
+
 export function usePoll<T>(
   path: string,
   intervalMs: number,
 ): { data: T | null; error: string | null; state: PollState } {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const seqRef = useRef(0);
 
   useEffect(() => {
-    // **每次 effect 用一个自己的序号**：原来共用 `alive` 这一格 ref，
-    // cleanup 置 false 后新 effect 立刻又置回 true，于是上一个 path 的在途请求
-    // 回来时 `alive.current === true` 被照收——切市场（或切个股代码）时，
-    // 旧市场的行会被贴到新市场的标签下，最长持续到下一个轮询周期。
-    const seq = ++seqRef.current;
-    const fresh = () => seq === seqRef.current;
-    setData(null);                 // 换 path 就该先清空，别让旧数据冒充新数据
-    setError(null);
-    const tick = async () => {
-      try {
-        const next = await getJson<T>(path);
-        if (fresh()) {
-          setData(next);
-          setError(null);
+    const key = `${path}@${intervalMs}`;
+    let shared = _sharedPolls.get(key) as _SharedPoll<T> | undefined;
+    if (!shared) {
+      shared = { timer: null, subscribers: new Set(), data: null, error: null };
+      const entry: _SharedPoll<T> = shared;
+      _sharedPolls.set(key, entry as _SharedPoll<unknown>);
+
+      const broadcast = (d: T | null, e: string | null) => {
+        entry.data = d;
+        entry.error = e;
+        entry.subscribers.forEach((s) => { s.setData(d); s.setError(e); });
+      };
+      const tick = async () => {
+        try {
+          broadcast(await getJson<T>(path), null);
+        } catch (err) {
+          // 只更新 error，**保留上次的数据**：一次抖动不该把整页擦成空白。
+          entry.error = String(err);
+          entry.subscribers.forEach((s) => s.setError(entry.error));
         }
-      } catch (err) {
-        if (fresh()) setError(String(err));
-      }
-    };
-    void tick();
-    const timer = setInterval(tick, intervalMs);
+      };
+      void tick();
+      entry.timer = setInterval(tick, intervalMs);
+    }
+
+    const sub: _Subscriber<T> = { setData, setError };
+    shared.subscribers.add(sub);
+    // 新挂载的组件立刻拿到已有数据，不必等下一个 tick。
+    if (shared.data !== null) {
+      setData(shared.data);
+      setError(shared.error);
+    } else {
+      // **换 path 时必须先清空**（v0.2.194，codex 评审指出）：
+      // 共享缓存里新 path 还没有数据时，如果不清，组件会继续显示**上一个 path**
+      // 的旧数据——切市场/切个股时，旧市场的行会被贴到新标题下，
+      // 最长持续到新数据回来。原实现里的 `setData(null)` 正是为此，别丢。
+      setData(null);
+      setError(null);
+    }
+
     return () => {
-      clearInterval(timer);
+      const entry = _sharedPolls.get(key) as _SharedPoll<T> | undefined;
+      if (!entry) return;
+      entry.subscribers.delete(sub);
+      if (entry.subscribers.size === 0) {
+        // **最后一个退订才停表**：否则切页面时会把还在用的那个组件的轮询也停掉。
+        if (entry.timer !== null) clearInterval(entry.timer);
+        _sharedPolls.delete(key);
+      }
     };
   }, [path, intervalMs]);
 

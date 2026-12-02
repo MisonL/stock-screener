@@ -50,3 +50,27 @@ test("每个 overlay 的 value 都是有限数字（下游可直接算坐标）"
     expect(Number.isFinite(o.value)).toBe(true);
   }
 });
+
+// v0.2.194：原来不论看 raw 还是前复权都画 raw 箱体，
+// 切到前复权时两条线与图差 6%~19%。
+test("前复权模式用 adj 箱体", () => {
+  const got = boxOverlay(row(), bars, "adj");
+  expect(got[0].value).toBe(30);
+  expect(got[1].value).toBe(27);
+});
+
+test("默认（raw）仍用 raw 箱体", () => {
+  const got = boxOverlay(row(), bars);
+  expect(got[0].value).toBe(10);
+  expect(got[1].value).toBe(9);
+});
+
+test("缺 adj 数据时退回 raw，而不是不画", () => {
+  const got = boxOverlay(row({ box_high_adj: NaN, box_low_adj: NaN }), bars, "adj");
+  expect(got.length).toBe(2);
+  expect(got[0].value).toBe(10);
+});
+
+test("raw 箱体缺失仍然什么都不画（避免整页白屏）", () => {
+  expect(boxOverlay(row({ box_high_raw: NaN, box_low_raw: NaN }), bars, "raw")).toEqual([]);
+});

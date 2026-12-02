@@ -788,3 +788,61 @@ def test_status_exposes_source_degradation(api, tmp_db):
     body = asyncio.run(run())
     assert body["sources"]["fallback_hits"] == 10
     assert body["sources"]["fallback_ratio"] == 0.1
+
+
+def test_pool_exposes_adj_box_so_the_adj_chart_can_draw_it(api, tmp_db):
+    """**`/api/pool` 必须回 `box_*_adj`**（v0.2.194）。
+
+    详情页可以切到「前复权」，那时 K 线是复权价。原来接口只回 raw 箱体，
+    前端就只能画 raw 线——两者差着几倍因子，实机偏差 6%~19%。
+    库里有这两列，只是接口没回。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        "INSERT OR REPLACE INTO pool(trade_date, market, code, rank, score, factors, box_days,"
+        " box_high_adj, box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
+        " VALUES (20261030,'cn_main','sh600519',1,90,'{}',40,30.0,27.0,10.0,9.0,9.5,1000.0,0.5)")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return (await client.get("/api/pool?date=20261030")).json()
+
+    body = asyncio.run(run())
+    r = body["rows"][0]
+    assert r["box_high_adj"] == 30.0 and r["box_low_adj"] == 27.0
+    assert r["box_high_raw"] == 10.0 and r["box_low_raw"] == 9.0
+
+
+def test_status_reuses_one_connection_per_request(tmp_db, CFG):
+    """**一个请求只建一次连接**（v0.2.194）。
+
+    `/api/status` 原来逐个 `one()` 调用，每次都走 `conn_factory()`；
+    生产侧是"每次新建 SQLite 连接"，一个请求 **16 次建连**。
+    建连要重新打开文件、设 PRAGMA，比查询本身贵得多。
+    """
+    import asyncio
+
+    from api.routes import create_app
+    from core.clock import FixedClock
+    from tests.conftest import _API_T0, OfflineChatLlm  # noqa: PLC2701 —— 与 api fixture 同源
+
+    made = []
+
+    def factory():
+        made.append(1)
+        return tmp_db
+
+    app = create_app(CFG, factory, FixedClock(_API_T0), chat_llm=OfflineChatLlm())
+    made.clear()                      # 建 app 本身也会取连接，不算进请求
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://test") as c:
+            return await c.get("/api/status")
+
+    resp = asyncio.run(run())
+    assert resp.status_code == 200
+    assert len(made) <= 2, (
+        f"/api/status 建了 {len(made)} 次连接；应该复用一条（日历缓存另算）")

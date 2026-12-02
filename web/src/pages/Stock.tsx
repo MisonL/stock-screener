@@ -159,7 +159,7 @@ export function Stock({ code, market }: { code: string; market: string }) {
         <ErrorNote error={klineError} what="K 线" />
       ) : (
         <KLineChart bars={bars}
-                    overlays={pool ? boxOverlay(pool, bars) : []}
+                    overlays={pool ? boxOverlay(pool, bars, adjust) : []}
                     emptyHint={loading ? "加载中…" : undefined} />
       )}
 

@@ -1054,10 +1054,61 @@ SH_TZ = "Asia/Shanghai"
 
 
 def _sh_now() -> datetime:
-    """上海时区的当前时间（naive，便于和窗口元组比较）。"""
+    """**本机**的上海时间（naive，便于和窗口元组比较）。"""
     from zoneinfo import ZoneInfo
 
     return datetime.now(ZoneInfo(SH_TZ)).replace(tzinfo=None)
+
+
+#: 窗口判定用的时钟来源。`True` 时才去问远端——单测里不该起 ssh。
+_USE_REMOTE_CLOCK = True
+
+
+def _remote_sh_now(host: str) -> datetime | None:
+    """读**目标机**的上海时间；读不到返回 `None`（调用方退回本机时钟）。
+
+    为什么不能用本机钟判窗口（v0.2.194，评审指出）：真正按时触发 EOD/备份的是
+    **远端容器**里的 `CronTrigger`。时区一致不等于钟一致——本机若快 3 分钟，
+    闸就晚 3 分钟关，正好是事故窗口的量级。判定时钟必须与任务执行时钟同源。
+
+    只读 `date`，不依赖远端是否有 python；用 `TZ=` 显式指定时区，
+    避免远端 `TZ` 环境变量与本机不同时算错。
+    """
+    if not _USE_REMOTE_CLOCK:
+        return None
+    try:
+        out = _capture(["ssh", "-o", "BatchMode=yes", host,
+                        "TZ=" + SH_TZ + " date +%Y-%m-%dT%H:%M:%S"]).strip()
+    except Exception:                              # noqa: BLE001 —— 读不到就退回本机
+        return None
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            return datetime.strptime(line, "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            continue
+    return None
+
+
+def _now_for_window(host: str | None) -> datetime:
+    """窗口判定用的"现在"：优先远端时钟；读不到退回本机并**说一声**。
+
+    静默退回是不行的：钟差正是这条防线要防的东西，退回本机却不提示，
+    就等于"看起来在防、其实没防"。
+    """
+    if host:
+        remote = _remote_sh_now(host)
+        if remote is not None:
+            skew = (remote - _sh_now()).total_seconds()
+            if abs(skew) >= 60:
+                print(f"**注意**：本机与目标机时钟相差 {skew:+.0f} 秒，"
+                      "窗口判定一律以目标机为准。")
+            return remote
+        print("**注意**：读不到目标机时钟，本次窗口判定退回本机时钟"
+              "（本机快/慢会直接影响判定）。")
+    return _sh_now()
 
 
 #: 退出码语义（值班照这张表判断要不要人工介入）：
@@ -1083,7 +1134,8 @@ def in_blocked_window(now: datetime) -> str | None:
     `now + timedelta(minutes=N)` —— **不要**在这里加"窗口前移"的参数：
     两种写法并存会让"窗口到底有多长"变得没人说得清。
 
-    调用方请用 `_sh_now()`，不要用 `datetime.now()`。
+    **调用方请用 `_now_for_window(host)`**（远端钟优先），不要用 `datetime.now()`；
+    只有拿不到 host 的场景才退回 `_sh_now()`。
     """
     hm = (now.hour, now.minute)
     # 周六周日：`jobs` 里除每日备份外全部是 `day_of_week="mon-fri"`，盘也休市。
@@ -1224,7 +1276,10 @@ def main(argv: list[str] | None = None) -> int:
         # 直到重演一次"跨窗口部署"才会被发现。
         global _WINDOW_LEAD_MIN
         _WINDOW_LEAD_MIN = DEPLOY_BUILD_LEAD_MIN
-        reason = in_blocked_window(_sh_now() + timedelta(minutes=_WINDOW_LEAD_MIN))
+        # **用目标机的钟判**：真正按时触发 EOD/备份的是远端容器里的 CronTrigger，
+        # 本机快 3 分钟，闸就晚 3 分钟关（v0.2.194）。
+        reason = in_blocked_window(
+            _now_for_window(args.host) + timedelta(minutes=_WINDOW_LEAD_MIN))
         if reason is not None:
             if not args.force_window:
                 print(f"**拒绝部署**：现在是「{reason}」窗口，重启 jobs 会打断它。")
@@ -1279,10 +1334,12 @@ def _assert_not_in_window(args, when: str) -> bool:
     """
     if args.dry_run or getattr(args, "force_window", False):
         return False
-    # **平移"现在"而不是改函数签名**：`in_blocked_window` 只认一个时刻，
-    # 预判就传未来的时刻。这样所有既有测试桩（只接受一个参数）照常工作，
-    # 也不会出现"改窗口长度"与"改判定时刻"两套机制并存。
-    reason = in_blocked_window(_sh_now() + timedelta(minutes=_WINDOW_LEAD_MIN))
+    # **必须用目标机的钟**（v0.2.194，评审指出：入口改了、这道闸却没改）：
+    # 这才是 `up -d --force-recreate` 之前的**最后一道闸**，而真正按时触发
+    # EOD/备份的是远端容器里的 `CronTrigger`。本机快 3 分钟，闸就晚 3 分钟关。
+    # 平移"现在"而不是改函数签名：`in_blocked_window` 只认一个时刻。
+    reason = in_blocked_window(
+        _now_for_window(getattr(args, "host", None)) + timedelta(minutes=_WINDOW_LEAD_MIN))
     if reason is None:
         return False
     print(f"**中止部署（{when}）**：现在进入「{reason}」窗口，"

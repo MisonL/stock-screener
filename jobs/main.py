@@ -29,7 +29,7 @@ from types import SimpleNamespace
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from jobs.backup import (BACKUP_HOUR, BACKUP_MINUTE, BackupBusy, backup_db,
+from jobs.backup import (BACKUP_HOUR, BACKUP_MINUTE, BackupBusy, backup_db, effective_keep,
                         catch_up_missed_backup, prune_orphan_tmp)
 from jobs.cleanup import check_backup_freshness, check_disk, cleanup
 from jobs.intraday import IntradayTick
@@ -38,6 +38,9 @@ from core.clock import SH, SystemClock, TradingCalendar
 from core.http import direct_http as _direct_http
 
 HEARTBEAT_S = 30
+#: 每天补多少个**概念板块**的成分股名单。172 个缺口 ÷ 20 ≈ 9 个交易日补齐。
+#: 取 20 是为了让额外上游调用（每个板块还要分页）控制在当日预算的 1% 以内。
+CONCEPT_MEMBERS_PER_DAY = 20
 #: EOD 撞写锁时的重试次数与退避基数（第 n 次等 n × 基数秒）。
 #: 备份要拷 1.3G、可能占锁几分钟，所以总退避约 15 分钟；
 #: 再长就没意义了——留给 `startup_recovery` 补跑，那是设计好的兜底。
@@ -227,15 +230,50 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         """08:50：刷行业成分股（非交易日不跑）。"""
         if reg is None or not is_trading_day(clock.now()):
             return
-        from jobs.eod import fetch_sector_members, write_sector_members
+        from jobs.eod import (concept_sectors_missing_members, fetch_sector_members,
+                              write_sector_members)
 
         try:
             # **先抓完、再加锁写**：抓几十个板块要好几分钟，若连网络请求一起放在
             # `loops.lock` 里，每秒的 tick 和 30 秒的心跳会全程堵着——
             # 曾经因为等锁超过 30 秒，心跳被 APScheduler 直接跳过。
             sectors = fetch_sector_members(reg.sina)
+            # **概念板块轮转补齐**（v0.2.194）：`fetch_sector_list()` 只给 49 个
+            # 行业板块，而快照有 221 个（172 个是概念）。概念在列表页显示"97 只"，
+            # 点进去却是空白——成员名单从没被抓过。一次抓完约 400~500 次调用，
+            # 而当日预算已用掉大半；按天补 CONCEPT_MEMBERS_PER_DAY 个，
+            # 几天补齐后这里返回空列表，不再花预算。
+            # **这两次读共享连接必须在写锁里**（v0.2.194，codex 评审指出）：
+            # 仓库硬约定是"共享连接的所有访问都串行"。抓取（网络）在锁外没问题，
+            # 但读快照/读已有板块会碰共享连接——放在锁外就可能与每秒的 tick 交错。
+            # 只读两条小查询，持锁时间是毫秒级，不影响心跳。
+            with _write_lock(loops):
+                snapshot_codes = _sector_snapshot_codes(conn)
+                extra = concept_sectors_missing_members(
+                    conn, snapshot_codes, CONCEPT_MEMBERS_PER_DAY)
+            failed: list[str] = []
+            for code in extra:
+                try:
+                    members = list(reg.sina.fetch_sector_members(code))
+                except Exception:                  # noqa: BLE001 —— 单个板块失败不影响其它
+                    log.warning("概念板块成分股抓取失败：%s", code, exc_info=True)
+                    failed.append(code)
+                    continue
+                if not members:
+                    # 上游返回空成员：**不是失败，但也别每天再问一遍**。
+                    # 这类板块（已下线/空壳）会永远不在 `sector_member` 里，
+                    # 没有退避的话每个交易日都要白花一次分页请求。
+                    failed.append(code)
+                    continue
+                sectors.append((code, code, members))
             with _write_lock(loops):
                 write_sector_members(conn, sectors)
+                # **失败要留痕并退避**（v0.2.194，评审指出）：原来只 log.warning，
+                # 永久 403 的板块会每天重试、每天白花钱，而且没有任何人会知道。
+                # 记 `concept_members.failed.<day>` 与累计失败次数，
+                # 抓取稳定出错（连续 3 天有失败）时发 P1。
+                if failed:
+                    _note_concept_failed(conn, clock.today(), failed)
                 with conn:
                     conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
                                     (f"sector_members.{clock.today()}",))
@@ -245,6 +283,58 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 with _write_lock(loops):
                     dispatcher.alert("members", "成分股刷新失败", "P1")
             return
+
+    def _note_concept_failed(conn, day: int, failed: list[str]) -> None:
+        """记下概念板块抓取失败，连续 3 天有失败就告警一次（调用方已持写锁）。"""
+        import json as _json
+
+        key = "concept_members.failed"
+        row = conn.execute("SELECT value FROM job_state WHERE name = ?", (key,)).fetchone()
+        streak = 0
+        prev: dict = {}
+        if row and row[0]:
+            try:
+                prev = _json.loads(row[0]) or {}
+                streak = int(prev.get("streak", 0))
+            except (ValueError, TypeError):
+                prev, streak = {}, 0
+        last_day = prev.get("day")
+        streak = streak + 1 if last_day != day else max(streak, 1)
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                (key, _json.dumps({"day": day, "streak": streak,
+                                   "codes": sorted(failed)[:50],
+                                   "count": len(failed)}, ensure_ascii=False)))
+            conn.execute(
+                "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                (f"concept_members.failed.{day}", str(len(failed))))
+        if streak >= 3:
+            # 连续 3 天都失败 → 进放弃名单，不再每天白花请求。
+            # 只在**达到 3 的那一天**写一次，避免每天重复覆盖。
+            if last_day != day and prev.get("promoted") is not True:
+                try:
+                    from jobs.eod import _concept_skip_set
+
+                    skip = _concept_skip_set(conn) | set(failed)
+                    with conn:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                            ("concept_members.skip",
+                             _json.dumps(sorted(skip), ensure_ascii=False)))
+                except Exception:              # noqa: BLE001 —— 写不进放弃名单不该拖垮刷新
+                    log.warning("写概念板块放弃名单失败", exc_info=True)
+                prev["promoted"] = True
+                with conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                        (key, _json.dumps({**prev, "day": day, "streak": streak},
+                                          ensure_ascii=False)))
+        if streak >= 3 and dispatcher is not None:
+            dispatcher.alert(
+                "members",
+                f"概念板块成分股连续 {streak} 天抓取失败（今天 {len(failed)} 个，"
+                f"如 {', '.join(sorted(failed)[:3])}）；这些板块点开会是空白", "P1")
 
     def archive_job():
         from jobs.archive import run as archive_run
@@ -345,7 +435,21 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
 
     def backup_job():
         try:
-            path = backup_db(conn, Path(data_dir), clock=clock)
+            # **磁盘紧张就少留几份**（v0.2.194）：12-01 水位到 87% 触发 P1，
+            # 而库里 86% 是必需行情数据、压不动。只让"本来也会被删的旧备份"
+            # 早几天删，不改任何恢复语义；水位回落后自动恢复 5 份。
+            from jobs.backup import effective_keep
+            from jobs.cleanup import disk_used_pct
+
+            try:
+                pct = disk_used_pct(data_dir)
+            except Exception:                      # noqa: BLE001 —— 读不到就按默认值
+                pct = None
+            keep = effective_keep(disk_pct=pct)
+            if keep != 5:
+                log.warning("磁盘 %.0f%% 偏紧，本次备份只保留 %d 份（默认 5 份）",
+                            pct or 0, keep)
+            path = backup_db(conn, Path(data_dir), keep=keep, clock=clock)
         except BackupBusy:
             # **并发跳过不是失败**：两实例叠在一起时，第二份安静退出即可。
             #这里绝不能落到下面的 P0 ——部署重叠会平白制造一条「备份失败」。
@@ -831,6 +935,22 @@ def _run_eod_with_retry(run_eod, cfg, reg, conn, clock, log):
     return None, last
 
 
+def _sector_snapshot_codes(conn) -> list[str]:
+    """从板块快照里取板块代码（含 `gn_*`）。读不到就返回空列表，不抛。"""
+    try:
+        row = conn.execute(
+            "SELECT payload FROM snapshot_cache WHERE scope = 'sector'").fetchone()
+        if not row or not row[0]:
+            return []
+        payload = _json_load(row[0]) or {}
+        return [r.get("code") for r in payload.get("rows", []) if r.get("code")]
+    except Exception:                              # noqa: BLE001 —— 读不到就不补，别拖垮刷新
+        # **必须留痕**（v0.2.194）：静默返回空列表会让"概念板块永远补不上"
+        # 变成一个没人看得见的状态——轮转每天照跑、一个板块都不补，日志一行没有。
+        log.warning("读不到板块快照，本次跳过概念板块补齐", exc_info=True)
+        return []
+
+
 def _own_connection(conn):
     """给启动恢复的 EOD 补跑开一份**独立连接**。
 
@@ -949,7 +1069,16 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
     # 46 小时内没有任何自愈动作，只在次日 08:55 报了一条 backup_stale。
     # `catch_up_missed_backup` 判断"今天该备但没备"就立刻补一份。
     try:
-        made = catch_up_missed_backup(conn, data_dir, clock)
+        # **补备也要按磁盘水位收缩份数**（v0.2.194，评审指出）：这里原来用默认
+        # `keep=5`，于是"磁盘 80%+ 时部署重启"——恰恰是最常见的情形——补一份备份
+        # 就又把份数轮回到 5，把上一处刚省下的空间还回去。
+        try:
+            from jobs.cleanup import disk_used_pct
+
+            _pct = disk_used_pct(data_dir)
+        except Exception:                          # noqa: BLE001 —— 读不到就按默认值
+            _pct = None
+        made = catch_up_missed_backup(conn, data_dir, clock, keep=effective_keep(disk_pct=_pct))
         if made is not None:
             out["backup_catch_up"] = str(made)
             log.warning("启动补备完成：%s", made)

@@ -128,8 +128,33 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         rows = q(sql, args)
         return rows[0] if rows else None
 
-    def latest_pool_date() -> int | None:
-        row = one("SELECT max(trade_date) FROM pool")
+    # **一个请求只建一次连接**（v0.2.194）：`/api/status` 原来逐个 `one()` 调用，
+    # 每次都走 `conn_factory()`——生产侧是"每次新建 SQLite 连接"，
+    # 一个请求 16 次建连。SQLite 建连要重新打开文件、设 PRAGMA，比查询本身贵。
+    def q_on(conn, sql: str, args: tuple = ()) -> list:
+        return conn.execute(sql, args).fetchall()
+
+    def one_on(conn, sql: str, args: tuple = ()):
+        rows = q_on(conn, sql, args)
+        return rows[0] if rows else None
+
+    # **交易日历按进程缓存**：`TradingCalendar.__init__` 每次都要把 `sh000300`
+    # 的全部日线（1700+ 行）读进一个 Python set。`/api/status` 每个请求重建一次，
+    # 而交易日历一天最多变一行。缓存 180 秒，够用且不会让"今天开不开市"判断过期。
+    _cal_cache: list = []                      # [built_at, TradingCalendar]
+
+    def cached_calendar(conn=None, ttl_s: float = 180.0):
+        now = clock.now()
+        if _cal_cache and (now - _cal_cache[0]).total_seconds() < ttl_s:
+            return _cal_cache[1]
+        cal = TradingCalendar(conn if conn is not None else conn_factory())
+        _cal_cache[:] = [now, cal]
+        return cal
+
+    def latest_pool_date(conn=None) -> int | None:
+        """最新出池日。传 `conn` 时复用调用方的连接（省一次建连）。"""
+        row = one_on(conn, "SELECT max(trade_date) FROM pool") if conn is not None \
+            else one("SELECT max(trade_date) FROM pool")
         return row[0] if row else None
 
     @app.exception_handler(Exception)
@@ -189,8 +214,12 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         day = date or latest_pool_date()
         if day is None:
             return {"trade_date": None, "rows": []}
+        # **`*_adj` 也必须回**（v0.2.194）：详情页可以切到「前复权」，那时 K 线是
+        # 复权价，而箱体一直是 raw 价——两者差着几倍因子，线会偏离 6%~19%。
+        # 库里有这两列（`core/strategy/pool.py` 早就算好了），只是这个接口没回。
         sql = ("SELECT trade_date, market, code, rank, score, box_days, box_high_raw, box_low_raw,"
-               " close_raw, box_vol_mean, pos_in_box, factors FROM pool WHERE trade_date = ?")
+               " close_raw, box_vol_mean, pos_in_box, factors, box_high_adj, box_low_adj"
+               " FROM pool WHERE trade_date = ?")
         # 前端 boxOverlay 读的是 *_raw 键：只回别名会让 K 线 Math.max(NaN) 整图消失
         args: list = [day]
         if market:
@@ -204,6 +233,7 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             {"trade_date": r[0], "market": r[1], "code": r[2], "rank": r[3], "score": r[4],
              "box_days": r[5], "box_high": r[6], "box_low": r[7], "close": r[8],
              "box_high_raw": r[6], "box_low_raw": r[7], "close_raw": r[8],
+             "box_high_adj": r[12], "box_low_adj": r[13],
              "prev_close": prev_close_of.get(r[2]),
              "box_vol_mean": r[9], "pos_in_box": r[10],
              # factors 在库里是 JSON 文本；原样丢给前端会让 Pool.tsx 的 factorsOf 拿到字符串
@@ -214,12 +244,21 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     @app.get("/api/sector")
     def sector():
         data = snap.get("sector")
+        # **告诉前端"这个板块有没有成分股名单"**（v0.2.194）：快照里 221 个板块
+        # 都带 `members`（成员**数**），但只有 49 个行业板块抓过成员**名单**，
+        # 172 个概念板块点进去是空白。前端据此把没有名单的行渲染成不可点，
+        # 而不是让用户点开一个永远空的面板。
+        # 复用请求内的一条连接（与 `/api/status` 同口径，别在这里又新建一条）
+        _c = conn_factory()
+        have_members = {r[0] for r in q_on(_c, "SELECT DISTINCT sector FROM sector_member")}
         rows = []
         for r in data["rows"]:
-            rows.append({"code": r.get("code"), "name": r.get("name"), "chg": r.get("chg"),
+            code = r.get("code")
+            rows.append({"code": code, "name": r.get("name"), "chg": r.get("chg"),
                          "price": r.get("price"), "prev_close": r.get("prev_close"),
                          "members": r.get("members"), "limit_up_count": r.get("limit_up_count"),
-                         "leader": r.get("leader")})
+                         "leader": r.get("leader"),
+                         "has_members": code in have_members})
         rows.sort(key=lambda x: (x["chg"] is None, -(x["chg"] or 0)))
         return {"as_of": data["as_of"], "rows": rows}
 
@@ -533,9 +572,10 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
 
     @app.get("/api/status")
     def status():
+        c = conn_factory()                     # 整个请求复用这一条
         services: dict[str, dict] = {}
         for name in ("api", "jobs", "agent"):
-            row = one("SELECT last_beat_at FROM service_heartbeat WHERE service = ?", (name,))
+            row = one_on(c, "SELECT last_beat_at FROM service_heartbeat WHERE service = ?", (name,))
             if row is None:
                 services[name] = {"last_beat_at": None, "stale_s": None}
             else:
@@ -546,15 +586,15 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
                 services[name] = {"last_beat_at": row[0],
                                   "stale_s": int(delta) if delta is not None else None}
 
-        counts = {t: one(f"SELECT count(*) FROM {t}")[0] for t in ("event_log", "signals", "push_log")}
+        counts = {t: one_on(c, f"SELECT count(*) FROM {t}")[0] for t in ("event_log", "signals", "push_log")}
 
-        day = latest_pool_date()
+        day = latest_pool_date(c)
         pools: dict[str, int] = {}
         if day is not None:
-            pools = {r[0]: r[1] for r in q("SELECT market, count(*) FROM pool WHERE trade_date = ?"
+            pools = {r[0]: r[1] for r in q_on(c, "SELECT market, count(*) FROM pool WHERE trade_date = ?"
                                            " GROUP BY market", (day,))}
 
-        detail_row = one("SELECT detail FROM service_heartbeat WHERE service = 'jobs'")
+        detail_row = one_on(c, "SELECT detail FROM service_heartbeat WHERE service = 'jobs'")
         upstream = {s: 0 for s in SCOPES}
         if detail_row is not None and detail_row[0]:
             try:
@@ -578,7 +618,7 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             except ValueError:
                 sources = None
 
-        agent_row = one("SELECT detail FROM service_heartbeat WHERE service = 'agent'")
+        agent_row = one_on(c, "SELECT detail FROM service_heartbeat WHERE service = 'agent'")
         budget_exhausted = False
         if agent_row is not None and agent_row[0]:
             try:
@@ -590,10 +630,10 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
 
         # 生产者（Dispatcher._channel_down）把原因写在 `error` 列，`body` 是 NULL：
         # 只取 body 会让 notify_last_error 永远是 null
-        last_down = one("SELECT ts, COALESCE(body, error) FROM push_log"
+        last_down = one_on(c, "SELECT ts, COALESCE(body, error) FROM push_log"
                         " WHERE kind = 'push_channel_down' AND status = 'failed'"
                         " ORDER BY ts DESC LIMIT 1")
-        last_ok = one("SELECT max(ts) FROM push_log WHERE kind NOT IN ('push_channel_down','confirm_result')"
+        last_ok = one_on(c, "SELECT max(ts) FROM push_log WHERE kind NOT IN ('push_channel_down','confirm_result')"
                       " AND status = 'accepted'")
         notify_ok = True
         notify_last_error = None
@@ -603,7 +643,7 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
 
         # 首页「agent 最后活动 N 分钟前」：**口径与 watchdog 规则 3 同一份**——
         # 都是 `agent_turn` 最后一行的时间，不要一处读心跳、一处读回合
-        last_turn = one("SELECT max(ts) FROM agent_turn")
+        last_turn = one_on(c, "SELECT max(ts) FROM agent_turn")
         agent_last_turn_at = last_turn[0] if last_turn else None
         # 从没产生过回合时用启动宽限起点算龄，与 watchdog 规则 3 同一口径；
         # 直接给个 15.0 会让首页在「一次回合都没有」时假装正常
@@ -626,7 +666,7 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
                 (clock.now() - max(ts.astimezone(clock.now().tzinfo), _sess(clock.now()))
                  ).total_seconds() / 60, 1)
         else:
-            first = one("SELECT value FROM job_state WHERE name = 'watchdog.first_check'")
+            first = one_on(c, "SELECT value FROM job_state WHERE name = 'watchdog.first_check'")
             if first and first[0]:
                 try:
                     started = datetime.fromisoformat(str(first[0]))
@@ -649,10 +689,10 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         now = clock.now()
         hm = now.strftime("%H:%M")
         in_session = ("09:15" <= hm <= "15:05" and not ("11:30" <= hm < "13:00")
-                      and TradingCalendar(conn_factory()).is_trading_day(
+                      and cached_calendar(c).is_trading_day(
                           int(now.strftime("%Y%m%d"))))
 
-        flag = one("SELECT value FROM job_state WHERE name = 'maintenance.flag'")
+        flag = one_on(c, "SELECT value FROM job_state WHERE name = 'maintenance.flag'")
         return {
             # 版本号：给排障脚本与人工核对用（前端目前不读它），
             # 与 `/healthz` 同一个来源 `core/version.py`

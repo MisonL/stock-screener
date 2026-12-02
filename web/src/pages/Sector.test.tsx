@@ -39,3 +39,27 @@ describe("板块页对缺字段要稳", () => {
     expect(screen.getByText("12 只")).toBeTruthy();
   });
 });
+
+test("没有成分股名单的板块不可点（避免点开一片空白）", async () => {
+  // v0.2.194：172 个概念板块有成员**数**但没有名单，点开是永远空白的面板，
+  // 用户会以为"数据丢了"。
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (String(url).includes("/api/sector")) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({ as_of: "2026-12-01T10:00:00+08:00", rows: [
+          { code: "gn_x", name: "概念有名单", chg: 1.0, members: 10, has_members: true },
+          { code: "gn_y", name: "概念无名单", chg: 2.0, members: 97, has_members: false },
+        ] }),
+        text: async () => "",
+      } as unknown as Response;
+    }
+    return { ok: true, status: 200, json: async () => ({ rows: [] }), text: async () => "" } as unknown as Response;
+  }));
+  render(<Sector />);
+  const no = await screen.findByText("概念无名单");
+  const li = no.closest("li")!;
+  expect(li.className).not.toContain("clickable");
+  const yes = await screen.findByText("概念有名单");
+  expect(yes.closest("li")!.className).toContain("clickable");
+});

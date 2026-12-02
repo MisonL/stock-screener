@@ -188,3 +188,43 @@ def test_recent_backup_does_not_alert(tmp_path):
 
     assert age is not None and age <10
     assert calls == [], f"备份很新却报警：{calls}"
+
+
+def test_auction_daily_and_audit_tables_are_pruned():
+    """**只增不减的表要进清理清单**（v0.2.194）。
+
+    实测 2026-12-01：`auction_daily` 22 天积了 89,328 行，`token_audit` 3,465 行，
+    `fetch_log` 11,179 行，三者都不在 `PRUNE_RULES` 里——永远增长。
+    """
+    from jobs.cleanup import PRUNE_RULES
+
+    names = {t for t, *_ in PRUNE_RULES}
+    for t in ("auction_daily", "token_audit", "fetch_log"):
+        assert t in names, f"{t} 没有保留期，会无限增长"
+
+
+def test_auction_daily_keeps_enough_history_for_baselines(CFG):
+    """**保留期必须远大于基线窗口**：消掉基线需要的天数会让竞价异动永远不触发。"""
+    from jobs.cleanup import PRUNE_RULES
+
+    days = {t: d for t, _c, d, _e in PRUNE_RULES}["auction_daily"]
+    need = int(CFG.strategy.intraday.auction.baseline_days)
+    assert days >= need * 3, f"只留 {days} 天，而基线要 {need} 天，余量太小"
+
+
+def test_fetch_log_prune_never_deletes_backfill_resume_markers(conn):
+    """**`purpose='backfill'` 的行是断点续跑判据，绝不能按保留期删掉**（v0.2.194）。
+
+    `jobs/backfill.py` 用 `SELECT code FROM fetch_log WHERE purpose='backfill'
+    AND status='ok'` 判断哪些票已经拉完。删光 → `done_codes` 空集 →
+    下次 `backfill(resume=True)` 把整个宇宙（约 5581 只 × 1700 根）重拉一遍，
+    而 `report.skipped` 静默归零，没有任何提示。
+    """
+    from jobs.cleanup import PRUNE_RULES
+
+    rules = {t: (c, d, e) for t, c, d, e in PRUNE_RULES}
+    assert "fetch_log" in rules, "fetch_log 没有保留期会无限增长"
+    _col, _days, extra = rules["fetch_log"]
+    assert extra and "backfill" in extra, (
+        "fetch_log 的清理没有排除 backfill 行，会把断点续跑标记删掉")
+    assert "<>" in extra or "!=" in extra, "条件写反了会只删 backfill、保留其余"

@@ -54,6 +54,11 @@ def _patch_common(monkeypatch, verify="OK", rollback_ok=True, calls=None):
     monkeypatch.setattr(deploy, "_release_deploy_lock", lambda holder: None)
     # 危险窗口检查依赖当前时间：默认放行，由窗口用例单独覆盖。
     monkeypatch.setattr(deploy, "in_blocked_window", lambda now: None)
+    # **远端时钟必须桩掉**（v0.2.194，评审指出）：`_now_for_window` 会走
+    # `_capture(["ssh", ...])`，而 `_capture` 的超时是 900 秒——不桩的话
+    # 30 多个用例每个都真起一次 ssh，慢且依赖网络，测试就成了"碰巧绿"。
+    monkeypatch.setattr(deploy, "_remote_sh_now", lambda host: None)
+    monkeypatch.setattr(deploy, "_USE_REMOTE_CLOCK", False)
     monkeypatch.setattr(deploy, "verify_deployment",
         lambda h, s, w, **kw: verify)
     def _rb(h, d, s):
@@ -1955,3 +1960,37 @@ def test_weekday_windows_still_block():
         h, m = map(int, hhmm.split(":"))
         assert deploy.in_blocked_window(_dt(2026, 11, 30, h, m)), \
             f"工作日 {hhmm} 必须挡住"
+
+
+def test_window_judgement_uses_the_target_machine_clock(monkeypatch):
+    """**窗口判定必须用目标机的钟**（v0.2.194，评审指出）。
+
+    真正按时触发 EOD/备份的是远端容器里的 `CronTrigger`。时区一致不等于钟一致：
+    本机若慢 3 分钟，14:57 会被当成 14:54 而放行，build 后就跨进了 15:00 窗口。
+    """
+    from datetime import datetime as _dt, timedelta
+
+    real_now = _dt(2026, 12, 1, 14, 57)
+    # 本机"看起来"是 14:52（慢 5 分钟），远端才是真正的 14:57
+    monkeypatch.setattr(deploy, "_sh_now", lambda: real_now - timedelta(minutes=5))
+    monkeypatch.setattr(deploy, "_remote_sh_now", lambda host: real_now)
+
+    # 用远端钟：14:57 + 5 分钟预留 = 15:02，落在窗口里 → 必须拦
+    assert deploy._now_for_window("h") == real_now
+    decision = deploy.in_blocked_window(
+        deploy._now_for_window("h") + timedelta(minutes=deploy.DEPLOY_BUILD_LEAD_MIN))
+    assert decision is not None, "用了本机钟：会把 14:57 当成 14:52 放行，重演事故"
+
+    # 对照：只看本机钟会放行（说明这条测试确实在测钟源）
+    local_decision = deploy.in_blocked_window(
+        deploy._sh_now() + timedelta(minutes=deploy.DEPLOY_BUILD_LEAD_MIN))
+    assert local_decision is None
+
+
+def test_falls_back_to_local_clock_with_a_visible_warning(monkeypatch, capsys):
+    """读不到远端时钟要**说出来**：静默退回等于"看起来在防、其实没防"。"""
+    monkeypatch.setattr(deploy, "_remote_sh_now", lambda host: None)
+    got = deploy._now_for_window("h")
+    assert got is not None, "读不到远端时钟也没退回本机"
+    out = capsys.readouterr().out
+    assert "读不到目标机时钟" in out

@@ -47,6 +47,31 @@ class BackupBusy(RuntimeError):
 #: 这是**数据安全的最后一道防线**，为一个还没到紧张的磁盘水位不值得。
 BACKUP_KEEP = 5
 
+#: **磁盘紧张时自动少留几份**（v0.2.194）。2026-12-01 实测磁盘水位 87%，
+#: 触发 P1；当时 5 份备份占 6.2 GB，而库里 86% 是必需行情数据
+#: （`daily_bars` 630 MB + `daily_bars_adj` 602 MB），压不动。
+#:
+#: 为什么**不压缩**：模块顶部那段注释已经论证过——恢复手册是
+#: `cp market-YYYYMMDD.db market.db`，压缩要同时改备份写入、轮换计数、
+#: 断档检查（glob）和恢复流程，这是数据安全的最后一道防线。
+#: **宁可少留一份旧备份，也不动恢复路径。**
+#:
+#: 水位超过 `BACKUP_DISK_TIGHT_PCT` 时只留 `BACKUP_KEEP_TIGHT` 份（5 → 3）。
+#: 这只是让"本来也会被删的旧备份"早几天删，不改变任何恢复语义；
+#: 水位回到 80% 以下后自动恢复 5 份（无迟滞带——80% 上下抖动时份数会来回变，
+#: 但两种取值都安全，不值得为此加状态机）。
+BACKUP_DISK_TIGHT_PCT = 80.0
+#: 取 **3**（不是 2）：codex 评审指出，若连续两晚的备份都写坏了，只留 2 份时
+#: 唯一的好备份正好被轮转删掉。留 3 份仍省下约 2.6 GB，却保留"坏一份还有一份"的余量。
+BACKUP_KEEP_TIGHT = 3
+
+
+def effective_keep(default: int = BACKUP_KEEP, disk_pct: float | None = None) -> int:
+    """按磁盘水位决定这次留几份。读不到水位就按默认值，**不猜**。"""
+    if disk_pct is None:
+        return default
+    return min(default, BACKUP_KEEP_TIGHT) if disk_pct >= BACKUP_DISK_TIGHT_PCT else default
+
 
 def backup_db(conn, data_dir: Path, keep: int = BACKUP_KEEP, clock=None) -> Path | None:
     """备份到 `data_dir/backups/market-YYYYMMDD.db`；校验失败返回 `None`并发 P0。

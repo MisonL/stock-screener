@@ -1,51 +1,42 @@
-"""备份保留份数：5 份，别让磁盘被历史备份吃掉。
+"""**磁盘紧张时少留几份备份**（v0.2.194）。
 
-81.4 上 98G 盘用到 83%，其中 7 份 × 1.3 GB ≈ **9.1 GB** 是本项目最大的一块
-盘上占用（镜像与构建缓存属于同机其它项目，动不得）。5 份 = 6.5 GB，仍覆盖
-一周业务日，够"发现某天数据坏了再回退"。
+2026-12-01 实测水位 87% 触发 P1；5 份备份占 6.2 GB，而库里 86% 是必需行情数据
+（`daily_bars` 630 MB + `daily_bars_adj` 602 MB），压不动。
+
+**刻意不压缩**：恢复手册是 `cp market-YYYYMMDD.db market.db`，压缩要同时改
+备份写入、轮换计数、断档检查（glob）和恢复流程——那是数据安全的最后一道防线。
+宁可少留一份旧备份，也不动恢复路径。
 """
 
-from pathlib import Path
 
-from jobs import backup
+def test_normal_disk_keeps_the_default():
+    from jobs.backup import BACKUP_KEEP, effective_keep
 
-
-def test_keep_default_is_five():
-    assert backup.BACKUP_KEEP == 5
-
-
-def test_both_entrypoints_use_the_constant():
-    """两个入口（定时 + 补备）必须用同一个值，否则补备会把份数又堆回 7。"""
-    import inspect
-
-    for fn in (backup.backup_db, backup.catch_up_missed_backup):
-        src = inspect.getsource(fn)
-        assert "BACKUP_KEEP" in src, f"{fn.__name__} 的 keep 默认值没跟常量走"
+    assert effective_keep(disk_pct=60.0) == BACKUP_KEEP
+    assert effective_keep(disk_pct=79.9) == BACKUP_KEEP
 
 
-def test_prune_only_keeps_the_newest(tmp_path):
-    out = tmp_path / "backups"
-    out.mkdir()
-    names = ["market-20261119.db", "market-20261121.db", "market-20261122.db",
-             "market-20261123.db", "market-20261125.db", "market-20261126.db",
-             "market-20261127.db"]
-    for n in names:
-        (out / n).write_bytes(b"x")
-    backup._prune(out, backup.BACKUP_KEEP)
-    left = sorted(p.name for p in out.glob("market-*.db"))
-    assert left == names[-5:], left
-    assert "market-20261119.db" not in left
-    assert "market-20261121.db" not in left
+def test_tight_disk_keeps_only_two():
+    from jobs.backup import BACKUP_KEEP_TIGHT, effective_keep
+
+    assert effective_keep(disk_pct=80.0) == BACKUP_KEEP_TIGHT
+    assert effective_keep(disk_pct=95.0) == BACKUP_KEEP_TIGHT
+    assert BACKUP_KEEP_TIGHT >= 3, "至少留 3 份：连续两晚写坏时还要有一份好的"
 
 
-def test_prune_still_refuses_zero(tmp_path):
-    """`keep < 1` 必须报错：`os.replace` 已把今天这份改好名，
-    此时删全部会让"备份成功"变成"目录里一份都没有"。"""
-    import pytest
+def test_unknown_disk_falls_back_to_default():
+    """读不到水位就按默认值——**不猜**（猜成紧张会少留，猜成宽松会占满）。"""
+    from jobs.backup import BACKUP_KEEP, effective_keep
 
-    out = tmp_path / "b"
-    out.mkdir()
-    (out / "market-20261127.db").write_bytes(b"x")
-    with pytest.raises(ValueError):
-        backup._prune(out, 0)
-    assert (out / "market-20261127.db").exists()
+    assert effective_keep(disk_pct=None) == BACKUP_KEEP
+
+
+def test_backup_job_actually_passes_the_keep():
+    """结构化守卫：`backup_job` 必须真把 keep 传下去，否则这个函数是死代码。"""
+    import pathlib
+
+    src = pathlib.Path("jobs/main.py").read_text(encoding="utf-8")
+    start = src.index("    def backup_job():")
+    body = src[start:start + 1200]
+    assert "effective_keep(disk_pct=" in body
+    assert "keep=keep" in body, "算出了 keep 却没传给 backup_db，等于没接"

@@ -707,6 +707,56 @@ def fetch_sector_members(sina) -> list[tuple[str, str, list[str]]]:
     return out
 
 
+def concept_sectors_missing_members(conn, snapshot_sectors, limit: int) -> list[str]:
+    """挑出**概念板块里还没有成分股名单**的若干个，用于轮转补齐。
+
+    为什么只补"一部分"：`fetch_sector_list()` 只返回 49 个行业板块（`new_*`），
+    而 `/api/sector` 的快照有 221 个（其中 172 个是概念 `gn_*`）。这些概念
+    在列表页显示"97 只"，点进去却是**空白**——因为成员名单从没被抓过。
+    实测 2026-12-01：`sector_member` 只有 49 个板块的数据。
+
+    为什么不一次抓完：172 个板块 × 每个要分页请求，约 400~500 次调用，
+    而当日上游预算已经用掉 2400/3000。所以按天轮转，每天 `limit` 个，
+    几天内自然补齐；补齐之后这个函数返回空列表，**不再花任何预算**。
+
+    `snapshot_sectors` 传快照里的板块代码（含 `gn_*`），只补快照里出现的，
+    避免为一堆早已下线的概念白花请求。
+    """
+    have = {r[0] for r in conn.execute("SELECT DISTINCT sector FROM sector_member")}
+    # **放弃名单**（v0.2.194）：连续多天抓不到、或上游明确返回空成员的板块，
+    # 记在这里**不再重试**。否则一个永久 403 的概念板块会每天消耗分页请求、
+    # 每天失败一次，永远是"没补上"的状态，而没人知道为什么。
+    skip = _concept_skip_set(conn)
+    out: list[str] = []
+    for code in snapshot_sectors:
+        if not str(code).startswith("gn_"):
+            continue                               # 行业那 49 个由每日刷新负责
+        if code in have or code in skip:
+            continue
+        out.append(code)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _concept_skip_set(conn) -> set[str]:
+    """读出已被放弃的概念板块（`job_state['concept_members.skip']`）。
+
+    读不到就当作空集：**宁可多试一次，也不要因为一次读失败而永久放弃一个板块**。
+    """
+    try:
+        row = conn.execute(
+            "SELECT value FROM job_state WHERE name = 'concept_members.skip'").fetchone()
+        if not row or not row[0]:
+            return set()
+        import json
+
+        data = json.loads(row[0])
+        return {str(x) for x in data} if isinstance(data, list) else set()
+    except Exception:                              # noqa: BLE001 —— 读不到就全试
+        return set()
+
+
 def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int:
     """把 `fetch_sector_members` 的结果写库（**纯本地操作，应持写锁调用**）。"""
     written = 0
@@ -721,8 +771,12 @@ def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int
             # 同批内重复主键会直接抛 `cannot affect row a second time`、整批失败。
             uniq = list(dict.fromkeys(members))
             conn.execute(
-                "INSERT OR REPLACE INTO sector_meta(sector, name, kind) VALUES (?,?,'industry')",
-                (sector, name),
+                # **`kind` 按板块代码前缀判定**（v0.2.194，评审指出）：原来写死
+                # `'industry'`，于是概念板块 `gn_*` 在 `sector_meta` 里被记成行业，
+                # 而调用方传的 `name` 又是板块代码本身（`members_job` 只拿到 code）。
+                # 这张表目前没有读者，但把"概念"记成"行业"是埋雷。
+                "INSERT OR REPLACE INTO sector_meta(sector, name, kind) VALUES (?,?,?)",
+                (sector, name, "concept" if str(sector).startswith("gn_") else "industry"),
             )
             conn.execute("DELETE FROM sector_member WHERE sector = ?", (sector,))
             conn.executemany(

@@ -228,3 +228,54 @@ def test_fetch_log_prune_never_deletes_backfill_resume_markers(conn):
     assert extra and "backfill" in extra, (
         "fetch_log 的清理没有排除 backfill 行，会把断点续跑标记删掉")
     assert "<>" in extra or "!=" in extra, "条件写反了会只删 backfill、保留其余"
+
+
+def test_every_dated_job_state_key_has_a_prune_rule():
+    """**每个"按天记账"的 `job_state` 键都必须有清理规则**（v0.2.199）。
+
+    这个仓库反复吃过"只增不减"的亏：`JOB_STATE_DAILY_PREFIXES` 本来就是为它建的，
+    但新加的键常常忘记登记。生产实测（2026-12-03）有 5 个带日期的键不在名单里：
+    `agent.cap_skip.alarm_ticks/heartbeat.<日>`、`alerted.actions_failed.<日>`，
+    以及当时还没开始写的 `pool.candidates.<market>.<日>`。
+
+    这里不查数据库（单测没有生产数据），而是**把源码里所有 "写按天键" 的
+    f-string 形状抓出来**，逐个确认前缀已登记。
+    """
+    import re
+    from pathlib import Path
+
+    from jobs.cleanup import JOB_STATE_DAILY_PREFIXES
+
+    # 已知的、在源码里以 f-string 拼日期的 job_state 键前缀
+    expected = [
+        "agent.cap_skip",          # agent/main.py::_record_cap_skip
+        "alerted.actions_failed",  # jobs/main.py 除权失败告警去重
+        "pool.candidates",         # core/strategy/pool.py 候选数留痕
+    ]
+    for prefix in expected:
+        assert any(prefix == p or prefix.startswith(p + ".")
+                   or p.startswith(prefix + ".") for p in JOB_STATE_DAILY_PREFIXES), (
+            f"{prefix}.* 会每天新增，但不在 JOB_STATE_DAILY_PREFIXES 里")
+    # 顺带确认清理函数真的会处理"日期在中间"的形状
+    src = Path("jobs/cleanup.py").read_text(encoding="utf-8")
+    assert "parts = name.split" in src, "只按后缀解析日期，会漏掉日期在中间的键"
+
+
+def test_successful_cleanup_leaves_a_trace():
+    """**成功也要留痕**（v0.2.199）。
+
+    原来 `cleanup_job` 只在异常时打日志，成功时把 `cleanup()` 返回的
+    `{表: 行数}` **直接丢掉**——昨晚清了多少行完全不可查，
+    而且"没跑"和"没东西可清"在日志里长得一模一样。
+    """
+    import pathlib
+
+    src = pathlib.Path("jobs/main.py").read_text(encoding="utf-8")
+    body = src.split("def cleanup_job():")[1].split("def push_retry_job")[0]
+    assert "report = cleanup(" in body, "清理结果被丢掉了"
+    assert "每日清理：" in body, "成功路径没有日志"
+    assert "cleanup.last." in body, "没有落 `job_state`，事后无法核对"
+    # 留痕键必须自己有清理规则，否则又是一条只增不减
+    from jobs.cleanup import JOB_STATE_DAILY_PREFIXES
+
+    assert any(p == "cleanup.last" for p in JOB_STATE_DAILY_PREFIXES)

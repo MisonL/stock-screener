@@ -71,6 +71,12 @@ JOB_STATE_DAILY_PREFIXES = (
     "push.dropped",              # 每天若干条，日期在**中间**
     "alarm_give_up",             # 每天若干条，日期在**中间**
     "llm_failover.count",        # 每天 1 条
+    # **以下几组是 v0.2.198 期间新加的，差点又变成"只增不减"**：
+    # 实测生产有 5 个带日期的键不在名单里（谁写的都有，就是没人删）。
+    "agent.cap_skip",            # 通道 B 满额计数：`alarm_ticks` / `heartbeat` 各 1 条/天
+    "alerted.actions_failed",    # 除权失败告警的按天去重键，1 条/天
+    "pool.candidates",           # 每天每个市场 1 条（`pool.candidates.<market>.<日期>`）
+    "cleanup.last",              # 每次清理 1 条，记录淘汰总行数
 )
 
 

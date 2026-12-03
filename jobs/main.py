@@ -395,7 +395,20 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # `/tmp/jobs_healthy`（不依赖 DB 与写锁），Docker 照样显示 healthy。
         try:
             with _write_lock(loops):
-                cleanup(conn, clock, dispatcher=dispatcher)
+                report = cleanup(conn, clock, dispatcher=dispatcher)
+            # **成功也要留痕**（v0.2.199）：原来成功时一行日志都不打，
+            # 于是"昨晚到底清了多少行"完全不可查——`cleanup` 明明返回了
+            # `{表: 行数}`，却被直接丢掉。这个仓库反复修的就是
+            # "机制存在但看不见"，别让它再发生一次。
+            # 全部为 0 时也打（说明它跑了，只是没什么可清），
+            # 否则"没跑"和"没东西可清"在日志里长得一模一样。
+            total = sum(v for v in report.values() if isinstance(v, int))
+            detail = "，".join(f"{k}={v}" for k, v in report.items() if v) or "无淘汰"
+            logging.getLogger("jobs").info("每日清理：共 %s 行；%s", total, detail)
+            with _write_lock(loops), conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                    (f"cleanup.last.{clock.today()}", f"{total}"))
         except Exception as exc:                       # noqa: BLE001 —— 调度任务不能死
             logging.getLogger("jobs").exception("每日清理失败")
             # **告警本身也要在锁里**：`dispatcher.alert()` 会往 push_log 写行

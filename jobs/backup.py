@@ -189,6 +189,26 @@ def prune_orphan_tmp(out_dir: Path, *, max_age_s: float = ORPHAN_TMP_S,
             if side.exists() and _try_unlink(side):
                 removed.append(side.name)
 
+    # **第三遍：正式备份旁边残留的伴生文件**（v0.2.200）。
+    # 正常备份不该有 `-shm`/`-wal`：它们只在"有人用可写方式打开过这个文件"时
+    # 才出现（验证/临时查询），用完没关干净就留下了。生产实测在
+    # `market-20261129.db-shm`(32K) / `-wal`(0B) 上留了两个月。
+    # 危害不是占空间，而是**歧义**：一份"旁边有 -wal 的备份"看起来像正在写，
+    # 真出事时没人敢确定它可用。
+    # 只在**主体存在**且**伴生超过宽限**时删：主体不在的由第二遍按 tmp 规则处理；
+    # 两小时内的可能是正在跑的验证，一律不碰。
+    for side in sorted(out_dir.glob("market-*.db-*")):
+        if side.suffix not in (".db-shm", ".db-wal", ".db-journal") \
+                and not side.name.endswith(("-shm", "-wal", "-journal")):
+            continue
+        stem = side.name.rsplit("-", 1)[0]
+        if not (out_dir / stem).exists():
+            continue                      # 主体不在：交给第二遍（tmp 规则）
+        if _too_young(side):
+            continue                      # 可能正在被验证
+        if _try_unlink(side):
+            removed.append(side.name)
+
     #第二遍：**主体已经不在了的孤儿伴生文件**。第一遍碰不到它们
     #（它们不匹配主体的 glob），不主动清就会一直留着。
     for side in sorted(out_dir.glob(".market-*.db.tmp-*")):

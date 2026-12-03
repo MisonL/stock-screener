@@ -40,3 +40,51 @@ def test_backup_job_actually_passes_the_keep():
     body = src[start:start + 1200]
     assert "effective_keep(disk_pct=" in body
     assert "keep=keep" in body, "算出了 keep 却没传给 backup_db，等于没接"
+
+
+def test_prunes_stale_sidecars_next_to_a_finished_backup(tmp_path):
+    """**正式备份旁边的残留伴生文件要清掉**（v0.2.200）。
+
+    正常备份不该有 `-shm`/`-wal`：它们只在"有人用可写方式打开过"时才出现
+    （验证/临时查询），用完没关干净就留下。生产实测
+    `market-20261129.db-shm`(32K) / `-wal`(0B) 留了两个月。
+    危害不是占空间，是**歧义**——"旁边有 -wal 的备份"看起来像正在写，
+    真出事时没人敢确定它可用。
+    """
+    import os
+    import time
+
+    from jobs.backup import prune_orphan_tmp
+
+    main = tmp_path / "market-20261129.db"
+    main.write_bytes(b"x")
+    shm = tmp_path / "market-20261129.db-shm"
+    shm.write_bytes(b"x" * 32)
+    wal = tmp_path / "market-20261129.db-wal"
+    wal.write_bytes(b"")
+    # 旧到超过宽限
+    old = time.time() - 7200 - 60
+    for f in (main, shm, wal):
+        os.utime(f, (old, old))
+
+    removed = prune_orphan_tmp(tmp_path)
+
+    assert "market-20261129.db-shm" in removed
+    assert "market-20261129.db-wal" in removed
+    assert not shm.exists() and not wal.exists()
+    assert main.exists(), "主体备份绝不能被删"
+
+
+def test_keeps_fresh_sidecars_in_case_a_verification_is_running(tmp_path):
+    """两小时内的伴生文件不动：可能正有人在验证这份备份。"""
+    from jobs.backup import prune_orphan_tmp
+
+    main = tmp_path / "market-20261202.db"
+    main.write_bytes(b"x")
+    shm = tmp_path / "market-20261202.db-shm"
+    shm.write_bytes(b"x")
+
+    removed = prune_orphan_tmp(tmp_path)
+
+    assert removed == []
+    assert shm.exists()

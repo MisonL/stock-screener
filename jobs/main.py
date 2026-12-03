@@ -40,6 +40,9 @@ from core.http import direct_http as _direct_http
 HEARTBEAT_S = 30
 #: 概念板块在**这么多个不同交易日**都抓取失败后放弃重试（进放弃名单）。
 #: 3 是"偶发网络抖动不算、持续性故障才算"的分界。
+#: 除权刷新**整批无响应**连续多少轮后强制把游标绕回开头。
+#: 这个 job 每 2 分钟一轮，10 轮 = 20 分钟；再久就说明不是偶发抖动了。
+ACTIONS_STUCK_WRAP_ROUNDS = 10
 CONCEPT_MEMBERS_GIVE_UP_DAYS = 3
 #: 每天补多少个**概念板块**的成分股名单。172 个缺口 ÷ 20 ≈ 9 个交易日补齐。
 #: 取 20 是为了让额外上游调用（每个板块还要分页）控制在当日预算的 1% 以内。
@@ -640,13 +643,13 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # （实测连 `logger.info` 都进不去），只靠日志排障会瞎。
         # 文件小、每轮一行、自动截断，排查"这次到底跑没跑"时直接 cat。
         _trace(f"actions_refresh 开始 (mcp={type(mcp).__name__ if mcp is not None else 'None'})")
-        refine_actions, refine_susp = make_refresh_hooks(mcp, cfg, conn)
+        refine_actions, refine_susp = make_refresh_hooks(mcp, cfg, conn, clock)
         if refine_actions is None:
             _trace("actions_refresh 跳过：westock 客户端不具备取数能力")
             return
         try:
             # 取数在锁外、写库在锁内，见 `_actions` 的说明
-            n = refine_actions(_write_lock(loops))
+            n = refine_actions(_write_lock(loops), now=clock.now())
             # **`None` = 取数失败，必须有人知道**（v0.2.196）：这个 job 每 2 分钟
             # 跑一次，生产实测 `refresh_actions.last` 停在 20261117——除权数据
             # **15 天没刷新过一次**，而它只写 `log.warning` + 一行 `_trace` 文件。
@@ -1413,7 +1416,7 @@ def main() -> int:                                  # pragma: no cover - 进程�
     # 期间被判 unhealthy（实测 Up 13 分钟 unhealthy，FailingStreak=9）。
     threading.Thread(target=_touch_loop, args=(state,), daemon=True).start()
 
-    refine_actions, refine_susp = make_refresh_hooks(_westock, cfg, conn)
+    refine_actions, refine_susp = make_refresh_hooks(_westock, cfg, conn, clock)
     startup_recovery(cfg, conn, clock, reg=reg, tick=tick, dispatcher=dispatcher, loops=loops,
                         refresh_actions=refine_actions, refresh_suspensions=refine_susp)
     # **必须在 startup_recovery 之后再算一次**：它可能耗时数十分钟，
@@ -1449,7 +1452,7 @@ def _make_westock():                                   # pragma: no cover - 进�
     return WestockMcp(env_path=Path("/state/westock.env"))
 
 
-def make_refresh_hooks(mcp, cfg, conn):
+def make_refresh_hooks(mcp, cfg, conn, clock=None):
     """返回 `(refresh_actions, refresh_suspensions)`；客户端不支持时返回 `(None, None)`。
 
     **这两个刷新从来没有真正跑过**：`startup_recovery` 有「键缺失或距上次 ≥7 天就补跑」
@@ -1480,7 +1483,11 @@ def make_refresh_hooks(mcp, cfg, conn):
 
     all_codes = [r[0] for r in conn.execute("SELECT code FROM stock_meta ORDER BY code")]
 
-    def _actions(lock=None):
+    def _actions(lock=None, now=None):
+        # **`now` 不能留空**：游标绕圈完成时的"完成戳"必须与调度/回放用同一个时钟。
+        # 原来加了个没人传的可选参，结果这个键在生产里永远不更新（评审指出）。
+        if now is None and clock is not None:
+            now = clock.now()
         """取一段、写库、前移游标。
 
         `lock` 给定时**取数在锁外、写库在锁内**：取数要发 4 个请求还带退避，
@@ -1494,16 +1501,26 @@ def make_refresh_hooks(mcp, cfg, conn):
         # 一轮只拉游标之后的一小段（上游限频决定了一次拉不完），下一轮接着走
         tail = actions_cursor(conn, all_codes)
         batch = tail[: ACTIONS_MAX_REQUESTS * 10]
-        actions, done = fetch_actions(mcp, batch, max_requests=ACTIONS_MAX_REQUESTS)
+        actions, done, answered = fetch_actions(
+            mcp, batch, max_requests=ACTIONS_MAX_REQUESTS)
         if actions is None:
-            return None                      # 失败：游标不动，下次重试同一段
+            # **整批都没拿到响应**（上游故障/限频）：游标原地不动才是对的——
+            # 一个字节都没收到时，"前移"等于把没确认的票静默跳过。
+            # 这里**不做"绕回"**（v0.2.198 评审后改）：能走到这里说明上游整体无响应，
+            # 那是瞬时故障，正确反应是原地等；绕回会丢掉已推进的位置，
+            # 一整圈 140 轮 × 4 请求 ≈ 560 次请求白花，占当日预算的 1/5。
+            # 真正的死锁是"答了空"那条路径，已由 `answered` 覆盖集解决。
+            return None                      # 报失败，调用方按天去重告警
+        # **只把"确实收到响应"的代码算作已处理**（v0.2.198，评审指出）：
+        # `answered` 由 `batch_dividend` 按**分块**给出——某个 chunk 回包了就把它
+        # 请求过的票整块算进来（空包也是答案），而**完全没回包的 chunk 一个都不算**。
+        # 原来用 `done if done else set(batch)` 兜底，会把"整块没响应"的票也前移，
+        # 那正是旧注释要防的静默跳过——修死锁不能靠猜。
         with (lock if lock is not None else nullcontext()):
             written = store_actions(conn, actions)
-            # **游标只按"确实收到响应的代码"推进**：限频伪装成空/残缺数据时，
-            # 没出现的票不能算处理过，否则滚动一圈约 3 天才再遇到。
-            # 用 `done` 而不是整个 `batch`，残缺返回也不会把缺失的票跳过去。
-            advance_actions_cursor(conn, all_codes, done,
-                                    start=batch[0] if batch else None)
+            advance_actions_cursor(conn, all_codes, set(answered) or done,
+                                    start=batch[0] if batch else None,
+                                    now=now)
         return written
 
     def _suspensions(lock=None):

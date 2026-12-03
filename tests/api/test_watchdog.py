@@ -219,15 +219,21 @@ def test_heartbeat_start_actually_writes_in_background(tmp_path):
         hb.stop()
 
 
-def test_missing_heartbeat_rows_are_judged_dead(conn):
+def test_missing_heartbeat_rows_are_judged_dead(conn, monkeypatch):
     """新库/首次部署时 agent 与 jobs 都没有心跳行：必须告警，不能静默。"""
     from datetime import datetime
 
+    import api.watchdog as watchdog_mod
     from api.watchdog import check
     from tests.helpers import SH
     from core.clock import FixedClock
 
     clock = FixedClock(datetime(2026, 10, 30, 10, 30, tzinfo=SH))
+    # **宽限期以"本进程起了多久"为准**（v0.2.198）：`_PROCESS_START` 默认是
+    # 真·现在，而这里注入的是 2026-10-30 的假钟，所以必须把它也钉到过去，
+    # 否则永远判"进程刚起、还在宽限"。
+    monkeypatch.setattr(watchdog_mod, "_PROCESS_START",
+                        datetime(2026, 10, 30, 10, 0, tzinfo=SH))
     # 第一次检查只记宽限起点（否则每次重启都会误报两条 P0）
     assert check(conn, clock, Disp()) == []
     clock._now = datetime(2026, 10, 30, 10, 35, tzinfo=SH)      # 5 分钟后仍无心跳

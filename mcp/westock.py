@@ -228,7 +228,14 @@ class WestockMcp:
         out: dict[str, list] = {}
         codes = list(codes)
         done: set[str] = set()
+        #: **按分块记录的"问过并得到回答"的代码**（v0.2.198）。与 `done` 的区别：
+        #: `done` 是"真的返回了这些票的块"（上游确认真实存在），
+        #: `answered` 是"这个 chunk 上游回包了"——**空包也是回答**（新股/无分红）。
+        #: 游标必须按 `answered` 前移，否则会遇到"整段都没有分红数据就永远走不动"
+        #: 的死锁；而**完全没回包的 chunk 一个都不算**，避免把没确认的票静默跳过。
+        answered: set[str] = set()
         failed_chunks = 0
+        answered_chunks = 0
         # **整轮退避总预算**：一次滚动的耗时必须明显小于调度器的
         # `misfire_grace_time`（300 秒），否则下一次触发会被静默丢弃。
         # 6 个 chunk × (30+60) 秒 = 540 秒就超了，所以这里封顶。
@@ -242,6 +249,9 @@ class WestockMcp:
                 part, years, backoff_s=backoff_s, retries=retries, budget_s=remaining)
             spent += waited
             done.update(handled)
+            if data is not None:
+                answered_chunks += 1
+                answered.update(part)      # 这个 chunk 上游回包了（空包也算）
             if data is None:
                 # **单个 chunk 失败不再整体放弃**：5000 多只票要发 100 多个请求，
                 # 全丢会让整个周刷新白跑，而且因为不盖时间戳会每次启动都重来一遍。
@@ -277,12 +287,21 @@ class WestockMcp:
                 if actions:
                     out.setdefault(code, []).extend(actions)
         if not done:
-            # **一个代码都没确认处理**：真的没取到数据，别盖"已完成"
-            return None, done
+            # **一个代码都没确认出「有分红」**，但这有两种完全不同的含义，
+            # 混为一谈会出致命后果（v0.2.198，生产 15 天卡死）：
+            #   ① 所有批次都**没拿到响应** → 上游故障/限频 → 返回 None，游标不许动。
+            #   ② 批次**有响应，只是这些票都没有分红记录**（新股、B 股、退市票）
+            #      → 返回 `{}`，调用方要能把游标走过去。
+            # 原来一律返回 None，于是当游标滚到末尾那 8 只没有分红数据的新股时
+            # （`sz301697`…），每一轮都"失败"、游标永远不动——
+            # `refresh_actions.last` 停在 20261117，全市场 15 天没刷新过一次。
+            if answered_chunks:
+                return {}, done, answered
+            return None, done, answered
         if failed_chunks:
             log.warning("分红取数 %d 个批次未取全（多为上游限频），已取到 %d/%d 只",
                         failed_chunks, len(done), len(codes))
-        return out, done
+        return out, done, answered
 
     def _fetch_chunk(self, part, years, backoff_s: float, retries: int,
                      budget_s: float | None = None):

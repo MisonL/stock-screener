@@ -864,9 +864,22 @@ class AgentMain:
 
         # 措辞不能替用户下结论（v0.2.163）：没跑成可能是额度用尽，也可能是重启、
         # 上游故障。写死"额度用尽"是在编造原因。
+        # **据实说明被什么挡住**（v0.2.198）：这里不能猜（v0.2.163 已明确禁止
+        # 写死"额度用尽"——重启、上游故障也会导致没跑成）。但 `cap_skip` 的计数
+        # 是**实测证据**：闹钟轮询每被通道 B 日上限挡一次就 +1。
+        # 有这个计数才敢说"被额度挡住"，没有就不说——不编原因。
+        why = ""
+        try:
+            cap_row = conn.execute(
+                "SELECT value FROM job_state WHERE name = ?",
+                (f"agent.cap_skip.alarm_ticks.{today}",)).fetchone()
+            if cap_row is not None and str(cap_row[0]).isdigit() and int(cap_row[0]) > 0:
+                why = "（通道 B 日上限在盘中就已用满，回访被暂缓）"
+        except Exception:                            # noqa: BLE001 —— 说明文字不该影响推送
+            why = ""
         decision = TurnDecision(
             kind="speak", speak=True, level="P2",
-            body=f"今日有 {len(rows)} 条回访没跑成。{body}")
+            body=f"今日有 {len(rows)} 条回访没跑成{why}。{body}")
         # **推送没成功就不能关闹钟**（v0.2.163，Codex 审查发现）：`agent_note`
         # 在通道 B 日上限、ntfy 失败等情况下返回 `None`。原来忽略返回值就把
         # 当天所有 pending 关掉——用户什么都没收到，库里却记成"已补答"。

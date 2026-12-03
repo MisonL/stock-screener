@@ -148,11 +148,17 @@ def test_llm_down_ignores_budget_exhaustion(env):
 
 # ---- 复核补充：三条边角判据 ----------------------------------------------
 
-def test_rule3_fires_when_no_turn_ever_created(env):
+def test_rule3_fires_when_no_turn_ever_created(env, monkeypatch):
     """心跳正常但一次回合都没有：`max(ts)` 是 NULL，原来直接返回 None → 永不告警。
 
     这是最该报的情形（进程活着、什么都不做），口径要与 /api/status 一致。
+
+    **基线必须以本进程启动时刻为上限**（v0.2.198）：注入的假钟早于真实现在，
+    不钉住 `_PROCESS_START` 就永远判"进程刚起、还在宽限"。
     """
+    import api.watchdog as wd
+
+    monkeypatch.setattr(wd, "_PROCESS_START", T0 - timedelta(minutes=40))
     env.conn.execute("DELETE FROM agent_turn")
     env.conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES"
                      " ('watchdog.first_check', ?)",

@@ -353,9 +353,11 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
 
 
 def fetch_actions(westock, codes, years: int = 10, max_requests: int | None = None):
-    """**只取数、不写库**（纯网络）。返回 `({code: [CorpAction]}, 已处理 code 集合)`。
+    """**只取数、不写库**（纯网络）。返回 `({code: [CorpAction]}, 确认集, 回答集)`。
 
-    失败返回 `(None, set())`。第二项是**真正收到响应的代码**，游标只该按它推进：
+    ​`确认集` = 真的返回了这块数据的代码；`回答集` = 上游回过包的**整块**代码
+    （空包也算回答，用于让游标走过"确实没有分红数据"的票）。
+    失败返回 `(None, set(), set())`。游标按**回答集**推进：
     限频伪装成空/残缺数据时，没出现的票必须留到下一轮重试。
 
     单独拆出来是为了让定时任务能「锁外取数、锁内写库」：一次取数要发好几个
@@ -470,7 +472,7 @@ def _clear_stuck(conn, code: str) -> None:
             conn.execute("DELETE FROM job_state WHERE name = ?", (_STUCK_KEY,))
 
 
-def advance_actions_cursor(conn, codes, pulled, start=None) -> None:
+def advance_actions_cursor(conn, codes, pulled, start=None, now=None) -> None:
     """把游标推进到"本轮**连续**确认过的最后一只之后"。
 
     `pulled` 是**确实收到响应的代码**（`batch_dividend` 的第二个返回值）。
@@ -553,6 +555,21 @@ def advance_actions_cursor(conn, codes, pulled, start=None) -> None:
     else:
         _clear_stuck(conn, codes[begin])
         nxt = codes[0]                       # 整段连续确认到底：回到起点
+        # **绕回起点 = 滚完一圈**，记到**独立键** `refresh_actions.cycle_done`：
+        # `refresh_actions.last` 有另一个写者（`startup_recovery`，语义是"最近一次
+        # 成功推进"），一个键两种含义会互相覆盖。这里只表达"整圈完成"。
+        # 不盖的话看不出是否真的恢复；但盖不上也不能算失败。
+        #
+        # **必须用调用方给的 `now`**（v0.2.198，评审指出）：原来这里写
+        # `datetime.now(SH)`，而补跑/回放（`_DayClock` 之类注入假时钟）时
+        # 会把真实墙钟写进去——回放 11 月的历史却把完成戳记成今天。
+        # 没给 `now` 就不盖（宁可不记，也不写错日期）。
+        if now is not None:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value)"
+                    " VALUES ('refresh_actions.cycle_done', ?)",
+                    (now.strftime("%Y%m%d"),))
     with conn:
         conn.execute(
             "INSERT OR REPLACE INTO job_state(name, value) VALUES ('refresh_actions.next', ?)",

@@ -527,7 +527,7 @@ def test_batch_dividend_maps_real_payload(env_file):
     复权因子整个算错——这类错误在图上不会报错，只会让价格看起来不对。
     """
     mcp = _mcp_with(env_file, {"data_dividend": _wrapped(_DIV_SINGLE)})
-    got, _done = mcp.batch_dividend(["sh603259"], years=10)
+    got, _done, _ans = mcp.batch_dividend(["sh603259"], years=10)
 
     assert list(got) == ["sh603259"]
     actions = got["sh603259"]
@@ -548,7 +548,7 @@ def test_batch_dividend_reads_dict_shaped_multi_code_reply(env_file):
     "这段时间没有分红"，最难发现。
     """
     mcp = _mcp_with(env_file, {"data_dividend": _wrapped(_DIV_MULTI)})
-    got, _done = mcp.batch_dividend(["sh600036", "sz300059"], years=10)
+    got, _done, _ans = mcp.batch_dividend(["sh600036", "sz300059"], years=10)
 
     assert set(got) == {"sh600036", "sz300059"}
     assert got["sh600036"][0].cash_per_share == pytest.approx(1.003)
@@ -663,7 +663,7 @@ def test_batch_dividend_keeps_partial_results_when_one_chunk_fails(env_file):
         {"sh600036": {"code": "sh600036", "plans": [block]}})}), clock=FixedClock(
         datetime(2026, 11, 15, 10, 0)))
 
-    got, _done = mcp.batch_dividend(["sh600036", "sz000002"], years=10, chunk=1)
+    got, _done, _ans = mcp.batch_dividend(["sh600036", "sz000002"], years=10, chunk=1)
     assert got is not None, "只有一个批次失败却返回 None：整个刷新会白跑"
     assert "sh600036" in got, "成功的批次被丢掉了"
 
@@ -729,7 +729,7 @@ def test_batch_dividend_retries_when_response_is_suspiciously_short(env_file):
 
     mcp = WestockMcp(env_path=env_file, http=ShrinkingHttp({}), sleep=lambda s: None,
                      clock=FixedClock(datetime(2026, 11, 15, 10, 0)))
-    got, _done = mcp.batch_dividend(["sh600036", "sz000002", "sh600000"], years=10, chunk=3)
+    got, _done, _ans = mcp.batch_dividend(["sh600036", "sz000002", "sh600000"], years=10, chunk=3)
 
     assert calls["n"] >= 3, "条数明显偏少却没重试：残缺数据会被当成真实结果"
     assert got is not None and len(got) == 3, f"重试后仍不完整：{got}"
@@ -815,17 +815,33 @@ def test_batch_dividend_reports_only_the_codes_it_actually_saw(env_file):
     # 请求 4 只，接口只回 1 只（模拟限频残缺），且重试也补不齐
     only_one = {"sh600036": {"code": "sh600036", "plans": []}}
     mcp = _mcp_with(env_file, {"data_dividend": _wrapped(only_one)})
-    data, done = mcp.batch_dividend(
+    data, done, _ans = mcp.batch_dividend(
         ["sh600036", "sh600000", "sz000002", "sh601398"], chunk=4, retries=0)
 
     assert done == {"sh600036"}, f"确认集应只有真正返回的那只，实际 {done}"
     assert "sh600000" not in done
 
 
-def test_batch_dividend_returns_none_and_empty_set_when_nothing_seen(env_file):
-    """一个代码都没确认时返回 `(None, set())`，游标据此不动。"""
+def test_batch_dividend_returns_empty_dict_when_upstream_answered_but_found_nothing(env_file):
+    """**上游答了、只是这些票都没分红 → 返回 `{}`**（v0.2.198）。
+
+    生产实测：游标滚到末尾 8 只没有分红数据的新股（`sz301697`…）时，上游
+    **合法返回空 `{}`**。原来这里一律返回 `None`，于是每一轮都被判「失败」、
+    游标一个字节都不动，`refresh_actions.last` 停在 20261117，
+    全市场 5583 只票 **15 天**没刷新过一次——死锁。
+
+    `{}` 与 `None` 必须分开：前者"问过了，没有"，后者"压根没问到"。
+    """
     mcp = _mcp_with(env_file, {"data_dividend": _wrapped({})})
-    data, done = mcp.batch_dividend(["sh600036", "sh600000"], chunk=2, retries=0)
+    data, done, _ans = mcp.batch_dividend(["sh600036", "sh600000"], chunk=2, retries=0)
+    assert data == {}, "上游有响应却返回 None，游标会被永久钉死"
+    assert done == set()
+
+
+def test_batch_dividend_returns_none_when_upstream_gave_no_response(env_file):
+    """**真的没拿到响应**（上游故障/限频）仍要返回 `(None, set())`：游标不许动。"""
+    mcp = _mcp_with(env_file, {})          # 没有 data_dividend → 取数失败
+    data, done, _ans = mcp.batch_dividend(["sh600036", "sh600000"], chunk=2, retries=0)
     assert data is None and done == set()
 
 
@@ -841,7 +857,7 @@ def test_nonzero_bonus_ratio_is_also_divided_by_ten(env_file):
          "dividendPlan": "10送8.000股", "exDiviDate": "20260710",
          "procedure": "方案实施"}]}
     mcp = _mcp_with(env_file, {"data_dividend": _wrapped(plans)})
-    got, _done = mcp.batch_dividend(["sz000001"])
+    got, _done, _ans = mcp.batch_dividend(["sz000001"])
 
     action = got["sz000001"][0]
     assert action.bonus_ratio == pytest.approx(0.8), \
@@ -858,7 +874,7 @@ def test_error_envelope_with_payload_data_is_not_treated_as_success(env_file):
         {"cashDiviRMB": "5.80", "exDiviDate": "20260710", "procedure": "方案实施"}]}}
     mcp = _mcp_with(env_file, {"data_dividend": {"ok": False, "msg": "服务限频",
                                                  "data": poisoned}})
-    data, done = mcp.batch_dividend(["sh600036"], chunk=1, retries=0)
+    data, done, _ans = mcp.batch_dividend(["sh600036"], chunk=1, retries=0)
     assert data is None, "带 data 的业务失败信封被当成了成功"
     assert done == set(), f"失败返回却确认了代码：{done}"
 
@@ -866,7 +882,7 @@ def test_error_envelope_with_payload_data_is_not_treated_as_success(env_file):
 def test_null_entry_is_not_confirmed(env_file):
     """`{"sh600000": null}` 是坏数据，不能算"确认处理"（否则游标跳过这只票）。"""
     mcp = _mcp_with(env_file, {"data_dividend": _wrapped({"sh600000": None})})
-    data, done = mcp.batch_dividend(["sh600000"], chunk=1, retries=0)
+    data, done, _ans = mcp.batch_dividend(["sh600000"], chunk=1, retries=0)
     assert "sh600000" not in done, "null 条目被算成已确认"
 
 
@@ -881,7 +897,7 @@ def test_single_stock_shape_is_counted_as_one_stock_not_three_fields(env_file):
         {"code": "sh600036", "end": "2026-11-15", "plans": []})})
     mcp = WestockMcp(env_path=env_file, http=http, sleep=lambda _s: None,
                      clock=FixedClock(datetime(2026, 11, 15, 10, 0)))
-    _data, done = mcp.batch_dividend(
+    _data, done, _ans = mcp.batch_dividend(
         ["sh600036", "sh600000", "sz000002", "sh601398"],
         chunk=4, retries=1, backoff_s=0)
 
@@ -899,7 +915,7 @@ def test_multi_stock_block_without_plans_is_not_confirmed(env_file):
     """
     for bad_value in ({"code": "sh600000", "end": "2026-11-15"}, {}, []):
         mcp = _mcp_with(env_file, {"data_dividend": _wrapped({"sh600000": bad_value})})
-        _data, done = mcp.batch_dividend(["sh600000"], chunk=1, retries=0)
+        _data, done, _ans = mcp.batch_dividend(["sh600000"], chunk=1, retries=0)
         assert "sh600000" not in done, f"坏结构 {bad_value!r} 被算成已确认"
 
 
@@ -928,7 +944,7 @@ def test_retry_keeps_the_better_response_by_stock_count(env_file):
     mcp = WestockMcp(env_path=env_file, http=SimpleNamespace(post=post),
                      sleep=lambda _s: None,
                      clock=FixedClock(datetime(2026, 11, 15, 10, 0)))
-    _data, done = mcp.batch_dividend(
+    _data, done, _ans = mcp.batch_dividend(
         ["sh600000", "sh600001", "sh600002", "sh600003", "sh600004", "sh600005"],
         chunk=6, retries=1, backoff_s=0)
 
@@ -950,7 +966,7 @@ def test_block_code_must_match_the_outer_key(env_file):
         {"code": "not-a-code", "plans": [plan]},              # 块内 code 无效
     ):
         mcp = _mcp_with(env_file, {"data_dividend": _wrapped({"sh600000": value})})
-        data, done = mcp.batch_dividend(["sh600000"], chunk=1, retries=0)
+        data, done, _ans = mcp.batch_dividend(["sh600000"], chunk=1, retries=0)
         assert "sh600000" not in done, f"块内 code 不匹配仍被确认：{done}"
         assert not data, f"块内 code 不匹配仍写入了数据：{data}"
 
@@ -967,7 +983,7 @@ def test_mismatched_block_is_not_parsed_even_when_others_are_valid(env_file):
         "sh600036": {"code": "sh600036", "plans": []},       # 有效
     }
     mcp = _mcp_with(env_file, {"data_dividend": _wrapped(payload)})
-    data, done = mcp.batch_dividend(["sh600000", "sh600036"], chunk=2, retries=0)
+    data, done, _ans = mcp.batch_dividend(["sh600000", "sh600036"], chunk=2, retries=0)
 
     assert "sh600002" not in data, (
         f"错配块被解析并写到了 sh600002：{data.get('sh600002')}")

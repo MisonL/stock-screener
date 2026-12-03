@@ -154,9 +154,44 @@ def build_pool(conn, cfg, market: str, as_of: int) -> PoolReport:
     ranked.sort(key=lambda item: (-item["score"].score, item["code"]))
     top = ranked[: int(u.pool_top_n)]
     _write_pool(conn, market, as_of, top)
+    # 留痕今天的**候选数**（未截断），供后续按同口径比较（见下方 `hist` 的说明）
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+            (f"pool.candidates.{market}.{as_of}", str(len(ranked))))
 
     alerts: list[str] = []
-    if len(ranked) < int(u.pool_alert_min):
+    # **`pool_low` 要按"相对自己最近的水平"判，不能用一个写死的绝对数**
+    # （v0.2.198）。生产实测：2026-11-10~11-18 的 `cn_main` 常态是 83~100 只，
+    # 11-23 之后稳定在 24~32 只——`pool_alert_min: 30` 于是**天天报警**。
+    # 数据是真的（`daily_bars` 5575 根、`amount` 全非空、`stock_stats` 当日刷新、
+    # 站点配置与仓库逐字节一致），变的是行情：紧箱体的票本来就少了。
+    # 天天喊 P1 的后果是不再有人看它，真正塌到个位数那天也被无视。
+    #
+    # 新判据：**低于自身近 20 个交易日中位数的一半**才算异常，
+    # 或跌破绝对地板（真崩了）。两个条件任意一个成立就报。
+    # **历史必须是同口径的 `candidates`**（v0.2.198，评审指出）：`pool` 表里存的是
+    # `size = min(candidates, pool_top_n)`，一旦历史某天候选超过 100 就被夹到 100。
+    # 拿它跟今天的 `candidates` 比，会把"候选 200 → 今天 60"这种真塌方静默放过
+    # （60 不小于 100 的一半）。所以每天把 `candidates` 单独记进 `job_state`，
+    # 用同口径算中位数；早期没有记录时才退回用入库行数（口径不完美但可接受）。
+    hist: list[int] = []
+    today_key = f"pool.candidates.{market}.{as_of}"
+    for r in conn.execute(
+            "SELECT name, value FROM job_state"
+            " WHERE name LIKE ? AND name <> ? ORDER BY name DESC LIMIT 20",
+            (f"pool.candidates.{market}.%", today_key)):
+        if str(r[1]).isdigit():
+            hist.append(int(r[1]))
+    if not hist:
+        hist = [r[0] for r in conn.execute(
+            "SELECT cnt FROM (SELECT trade_date, count(*) cnt FROM pool"
+            " WHERE market = ? AND trade_date < ? GROUP BY trade_date"
+            " ORDER BY trade_date DESC LIMIT 20)", (market, as_of))]
+    median = sorted(hist)[len(hist) // 2] if hist else None
+    # 两个条件任一成立就报：**跌破绝对地板**（真崩了），或**不到自身近 20 日中位数的一半**
+    # （相对塌方，即使绝对数看着还行）。没有历史时只能退回绝对地板。
+    if len(ranked) < int(u.pool_alert_min) or (median is not None and len(ranked) < median * 0.5):
         alerts.append("pool_low")
     if len(ranked) > int(u.pool_overflow):
         alerts.append("pool_overflow")

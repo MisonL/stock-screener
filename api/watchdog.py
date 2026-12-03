@@ -234,9 +234,19 @@ def _budget_exhausted(conn) -> bool:
 
 
 def _first_check(conn) -> datetime | None:
+    """本进程开始观察的时刻（给"从未产生过回合"这类基线用）。
+
+    **必须也取 `max(持久值, _PROCESS_START)`**（v0.2.198，评审指出）：
+    只修 `_grace_elapsed` 等于只修了一半——`_first_check` 仍返回很久以前的
+    持久值，于是部署重启后 `agent_turn` 为空（新库/恢复库）时，
+    `agent_stalled`（P1）会立刻误报。噪声只是从 `jobs_down` 挪到了隔壁规则。
+    """
     row = conn.execute(
         "SELECT value FROM job_state WHERE name = 'watchdog.first_check'").fetchone()
-    return _aware(row[0]) if row and row[0] else None
+    first = _aware(row[0]) if row and row[0] else None
+    if first is None:
+        return _PROCESS_START
+    return max(first, _PROCESS_START)
 
 
 def _session_start(now: datetime) -> datetime:
@@ -339,10 +349,30 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
     return True
 
 
+#: **本进程的启动时刻**（v0.2.198）：宽限期必须按"这一个 api 进程起了多久"算。
+#: 只用库里的 `watchdog.first_check` 时，它是**跨重启持久**的——api 每次部署都重启，
+#: 而那个键停在很久以前，宽限期等于没有。于是每次部署都会误报一条
+#: `jobs_down 盘中监控已停止`（P0，2026-12-02 14:54:34 实测），
+#: 久而久之对这个 P0 脱敏——真正停摆时也就不当回事了。
+_PROCESS_START = datetime.now(SH)
+
+
 def _grace_elapsed(conn, now) -> bool:
     """首次检查记下时间戳；超过 STALE_S 仍无心跳行才算「真的没起」。
 
     没有这一步，全新库的第一次检查会立刻报两条 P0。
+
+    **同时以本进程启动时刻为起点**（见 `_PROCESS_START`）：部署时 api 与 jobs
+    一起重启，jobs 从"容器停"到"第一次心跳"要几十秒，而 api 的 watchdog 30 秒
+    一轮——不重新计时就必然在部署期间误报。取两者中**较晚**的那个做起点，
+    真正挂掉的进程在 api 起来 STALE_S 之后照样会被抓到。
+
+    **已知取舍**（v0.2.198，codex 评审提出）：如果 api 自己每隔不到 `STALE_S`
+    就崩一次，宽限期会被反复重置，jobs 停摆理论上可以一直漏报。接受这个取舍，
+    因为那种情形下 api 已在崩溃循环——Docker healthcheck 会把 api 判 unhealthy，
+    `scripts/deploy.py` 的验收和 `compose` 的 `restart` 策略都会先炸出来，
+    不依赖这条 watchdog。反过来（不按进程计时）的代价是**每次部署都误报 P0**，
+    那是每天都在发生的、确定会让人对告警脱敏的噪声。
     """
     row = conn.execute("SELECT value FROM job_state WHERE name = 'watchdog.first_check'").fetchone()
     if row is None:
@@ -353,7 +383,8 @@ def _grace_elapsed(conn, now) -> bool:
     first = _aware(row[0])
     if first is None:
         return True
-    return (now - first).total_seconds() > STALE_S
+    start = max(first, _PROCESS_START)
+    return (now - start).total_seconds() > STALE_S
 
 
 def _beat(conn, service: str):

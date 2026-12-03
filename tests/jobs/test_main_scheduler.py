@@ -1087,7 +1087,8 @@ def test_refresh_hooks_wire_when_capability_present(env):
 
     class Fake:
         def batch_dividend(self, codes, years=10, max_requests=None, **kw):
-            return {}, set(codes)
+            # v0.2.198：三元组（确认集 / 回答集），空包也算"回答过"
+            return {}, set(codes), set(codes)
 
         def suspension(self, start, end):
             return []
@@ -1354,7 +1355,8 @@ def test_actions_refresh_job_fetches_outside_the_write_lock(env):
 
         def batch_dividend(self, codes, years=10, max_requests=None, **kw):
             observed.append(SpyMcp.lock.depth if SpyMcp.lock is not None else -1)
-            return {}, set(codes)
+            # v0.2.198：三元组（确认集 / 回答集）。回答集非空才证明它们被"问过"。
+            return {}, set(codes), set(codes)
 
         def suspension(self, start, end):
             return []

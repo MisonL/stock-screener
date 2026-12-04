@@ -113,6 +113,21 @@ def test_pool_low_alert_is_relative_to_recent_history(db_with_12_hits, CFG):
     assert len(codes_in_pool(conn)) == 12
 
 
+def test_pool_low_floor_is_scale_free(db_with_12_hits, CFG):
+    """**地板必须与市场规模无关**（v0.2.201）。
+
+    `cn_star` 常态只有 5~8 只，原来地板写 10——比常态还高，等于天天报。
+    生产实测 12-02、12-03 各报一次，正是 cn_star(7 只) 撞地板。
+    地板只兜"中位数不可信"的极端情形，任何市场都至少出几只，3 就够。
+    """
+    from core.strategy.pool import build_pool
+
+    assert int(CFG.strategy.universe.pool_alert_min) <= 3, "地板又调回去了"
+    # 12 只、无历史：不该报（12 > 3）
+    report = build_pool(db_with_12_hits, CFG, MARKET, AS_OF)
+    assert "pool_low" not in report.alerts
+
+
 def test_pool_low_alert_stays_quiet_in_a_normal_regime(db_with_12_hits, CFG):
     """历史中位数也就十来只时，12 只**不该报**——那是常态，不是异常。"""
     conn = db_with_12_hits

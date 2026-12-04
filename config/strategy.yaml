@@ -6,7 +6,7 @@ universe:
   suspend_max_in_250: 60
   resume_cooldown: 10
   pool_top_n: 100
-  pool_alert_min: 10          # 绝对地板（真塌了才报）；平时按近 20 日中位数的一半判
+  pool_alert_min: 3           # 绝对地板（真·没票了）；主判据是近 20 日中位数的一半
   pool_overflow: 150
   price_eps: 0.011                                             # 价格相等容差（除权判定/快照对拍），代码里不得硬编码 0.011
 

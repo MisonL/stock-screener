@@ -279,3 +279,20 @@ def test_successful_cleanup_leaves_a_trace():
     from jobs.cleanup import JOB_STATE_DAILY_PREFIXES
 
     assert any(p == "cleanup.last" for p in JOB_STATE_DAILY_PREFIXES)
+
+
+def test_cleanup_log_counts_rows_not_percentages():
+    """**"共 N 行"只能累加行数**（v0.2.201）。
+
+    `cleanup()` 的返回值里混着非行数：`disk_used_pct`（百分比）、
+    `gap_pending`（待办条数）、`optimize`（状态码，失败记 -1）。
+    原来一律相加，生产实测打出"共 9848 行"，其中 40 是磁盘百分比、
+    1 是 gap 待办——数字看着像真的，其实错得没边。
+    """
+    import pathlib
+
+    src = pathlib.Path("jobs/main.py").read_text(encoding="utf-8")
+    body = src.split("def cleanup_job():")[1].split("def push_retry_job")[0]
+    assert "NON_COUNT" in body, "又把非行数指标加进总数了"
+    for name in ("disk_used_pct", "gap_pending", "optimize"):
+        assert name in body, f"{name} 必须被排除在行数之外"

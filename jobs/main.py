@@ -402,7 +402,13 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             # "机制存在但看不见"，别让它再发生一次。
             # 全部为 0 时也打（说明它跑了，只是没什么可清），
             # 否则"没跑"和"没东西可清"在日志里长得一模一样。
-            total = sum(v for v in report.values() if isinstance(v, int))
+            # **`report` 里不全是"行数"**（v0.2.201）：`disk_used_pct` 是百分比、
+            # `gap_pending` 是待办条数、`optimize` 是状态码（失败记 -1）。
+            # 原来一律相加，于是"共 9848 行"里混进了 `disk_used_pct=40`——
+            # 一个百分比被当成 40 行，数字看着像真的，其实错得没边。
+            NON_COUNT = {"disk_used_pct", "gap_pending", "optimize"}
+            total = sum(v for k, v in report.items()
+                        if isinstance(v, int) and v > 0 and k not in NON_COUNT)
             detail = "，".join(f"{k}={v}" for k, v in report.items() if v) or "无淘汰"
             logging.getLogger("jobs").info("每日清理：共 %s 行；%s", total, detail)
             with _write_lock(loops), conn:

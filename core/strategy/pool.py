@@ -189,8 +189,15 @@ def build_pool(conn, cfg, market: str, as_of: int) -> PoolReport:
             " WHERE market = ? AND trade_date < ? GROUP BY trade_date"
             " ORDER BY trade_date DESC LIMIT 20)", (market, as_of))]
     median = sorted(hist)[len(hist) // 2] if hist else None
-    # 两个条件任一成立就报：**跌破绝对地板**（真崩了），或**不到自身近 20 日中位数的一半**
-    # （相对塌方，即使绝对数看着还行）。没有历史时只能退回绝对地板。
+    # 两个条件任一成立就报：
+    #   ① **不到自身近 20 日中位数的一半**（相对塌方，主判据，与市场大小无关）
+    #   ② **跌破绝对地板**（真·没票了）
+    #
+    # **地板必须小且与规模无关**（v0.2.201）：原来写 10，而 `cn_star` 常态只有
+    # 5~8 只、`cn_gem` 常在 10 以下——地板比常态还高，等于三个市场里两个天天报。
+    # 生产实测 12-02、12-03 各报一次，正是 `cn_star`（7 只）撞地板。
+    # 地板的作用只是兜住"中位数本身不可信"（首跑/历史被清）的极端情形，
+    # 任何市场都至少能出几只，所以 3 是安全的。
     if len(ranked) < int(u.pool_alert_min) or (median is not None and len(ranked) < median * 0.5):
         alerts.append("pool_low")
     if len(ranked) > int(u.pool_overflow):

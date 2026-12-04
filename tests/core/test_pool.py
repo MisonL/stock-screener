@@ -312,3 +312,32 @@ def test_missing_today_factor_row_rejects(db, CFG):
     report = build_pool(db, CFG, MARKET, AS_OF)
     assert codes_in_pool(db) == []
     assert report.rejects["sh600519"] == ("data", "no_factor")
+
+
+def test_single_candidate_sample_falls_back_to_pool_table(db_with_12_hits, CFG):
+    """**`pool.candidates` 样本不足时用 `pool` 表历史兜底**（v0.2.206）。
+
+    `pool.candidates.*` 是 v0.2.201 才开始写的，刚上线时只有 1~2 个样本。
+    拿一天的值当"中位数"，等于把噪声当信号：这里造一个**孤立的高值**
+    （40 只）而 `pool` 表 20 天都是 10 只——旧逻辑会认为"腰斩"，报出来；
+    新逻辑用 20 天历史（中位数 10）判，12 只不是塌方，不报。
+    """
+    conn = db_with_12_hits
+    # 20 天历史：每天 10 只
+    with conn:
+        for i in range(20):
+            for j in range(10):
+                conn.execute(
+                    "INSERT INTO pool(trade_date, market, code, rank, score, factors,"
+                    " box_days, box_high_adj, box_low_adj, box_high_raw, box_low_raw,"
+                    " close_raw, box_vol_mean, pos_in_box)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (AS_OF - 1 - i, MARKET, f"sz{j:06d}", 1, 1.0, "{}",
+                     20, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5))
+        # 只有**一天**的 candidates 样本，而且是个孤立高值
+        conn.execute("INSERT INTO job_state(name, value) VALUES (?, ?)",
+                     (f"pool.candidates.{MARKET}.{AS_OF - 1}", "40"))
+    report = build_pool(conn, CFG, MARKET, AS_OF)
+    assert report.candidates == 12
+    assert "pool_low" not in report.alerts, (
+        "拿孤立单日样本当中位数，把常态当成塌方")

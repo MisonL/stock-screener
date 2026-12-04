@@ -183,7 +183,13 @@ def build_pool(conn, cfg, market: str, as_of: int) -> PoolReport:
             (f"pool.candidates.{market}.%", today_key)):
         if str(r[1]).isdigit():
             hist.append(int(r[1]))
-    if not hist:
+    # **样本不足时回退到 `pool` 表的历史**（v0.2.206，自己埋的坑）：
+    # `pool.candidates.*` 是 v0.2.201 才开始写的，刚上线时只有 1~2 个样本，
+    # 拿两天的中位数去判"腰斩"，只会把噪声当信号。
+    # `pool` 表每天的行数在候选 ≤ `pool_top_n`（100）时与 candidates 同值，
+    # 少数候选超过 100 的日子会被截断——截断方向是**低估中位数**，
+    # 也就是更不容易报，属于安全的一侧。
+    if len(hist) < _MIN_HISTORY_FOR_MEDIAN:
         hist = [r[0] for r in conn.execute(
             "SELECT cnt FROM (SELECT trade_date, count(*) cnt FROM pool"
             " WHERE market = ? AND trade_date < ? GROUP BY trade_date"
@@ -340,6 +346,11 @@ def _reject_stage(key: str) -> str:
     其余沿用因子链自己的阶段名（`box` / `decline` / `B8` / `B4` / `A`）。
     """
     return "filter" if key in ("exright", "box_amount") else key
+
+
+#: 算中位数至少要几个样本。少于这个数就用 `pool` 表的历史兜底——
+#: 两天的中位数不是中位数，是"其中一天"。
+_MIN_HISTORY_FOR_MEDIAN = 5
 
 
 def _write_pool(conn, market, as_of, top) -> None:

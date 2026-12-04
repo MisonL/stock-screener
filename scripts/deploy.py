@@ -77,6 +77,35 @@ PRESERVE_ON_TARGET = (
 )
 
 
+#: 站点**本来就该不同**的键（运维自有值）。除此之外的任何差异都会在部署时报出来。
+#:
+#: 用白名单而不是"逐个登记要检查的键"（v0.2.204）：登记制的漏法很实在——
+#: 仓库改了 `universe.pool_alert_min`，站点仍是旧值，而它不在登记表里，
+#: 于是部署一路绿灯、日志干净，修复在线上**完全没生效**，直到有人问
+#: "怎么修了还在报"才反查出来。白名单制下，新增的键默认就会被比较。
+_SITE_OWNED = {
+    "config/notify.yaml": {"public_host"},
+    "config/llm.yaml": {"llm.base_url", "llm.model", "llm.api_key"},
+}
+
+
+def _leaves(data, prefix: str = "") -> dict:
+    """把嵌套 dict 摊平成 `{点分路径: 值}`（只到标量/列表）。"""
+    out: dict = {}
+    for key, val in (data or {}).items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(val, dict):
+            out.update(_leaves(val, path))
+        else:
+            out[path] = val
+    return out
+
+
+def _is_site_owned(rel: str, path: str) -> bool:
+    owned = _SITE_OWNED.get(rel, set())
+    return any(path == p or path.startswith(p + ".") for p in owned)
+
+
 #: 保留在目标机上的配置里，这几个键**必须让运维看见差异**：
 #: 它们决定"会不会真的调 LLM、一天能烧多少"。仓库改了默认值、
 #: 站点还拿着旧值，就是本文件 `PRESERVE_ON_TARGET` 注释里那个反向故障。
@@ -119,7 +148,7 @@ def config_drift_script(target: str) -> str:
     """
     lines = ["set -e", f"cd {target}"]
     seen = []
-    for rel, _key in _DRIFT_KEYS:
+    for rel in list(PRESERVE_ON_TARGET) + [r for r, _ in _DRIFT_KEYS]:
         if rel in seen:
             continue
         seen.append(rel)
@@ -167,6 +196,7 @@ def config_drift_report(raw: str) -> str:
         files[cur_name] = "\n".join(buf)
 
     out: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
     for rel, path in _DRIFT_KEYS:
         if rel not in files:
             out.append(f"[配置漂移] {rel}：站点上不存在，新默认值不会生效")
@@ -189,6 +219,31 @@ def config_drift_report(raw: str) -> str:
         if want is _MISSING and got is _MISSING:
             continue
         if want != got:
+            shown_want = "<仓库无此键>" if want is _MISSING else repr(want)
+            shown_got = "<站点无此键>" if got is _MISSING else repr(got)
+            out.append(f"[配置漂移] {rel} · {path}：仓库默认 {shown_want}"
+                       f"，站点实际 {shown_got}（站点值优先，如需跟进请手工同步）")
+            seen_keys.add((rel, path))
+
+    # **再把五个保留文件整份比一遍**（v0.2.204）：登记表只能覆盖"想到的键"，
+    # 而真正会漏的恰恰是"改的时候没想到要登记"的那个。白名单之外的差异一律报。
+    for rel in PRESERVE_ON_TARGET:
+        if rel not in files:
+            continue
+        try:
+            site = yaml.safe_load(files[rel]) or {}
+            repo = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8")) or {}
+        except Exception as exc:                       # noqa: BLE001 —— 提示模块不抛
+            out.append(f"[配置漂移] {rel}：解析失败（{exc}），本文件未能整份核对")
+            continue
+        repo_l, site_l = _leaves(repo), _leaves(site)
+        for path in sorted(set(repo_l) | set(site_l)):
+            if (rel, path) in seen_keys or _is_site_owned(rel, path):
+                continue
+            want = repo_l.get(path, _MISSING)
+            got = site_l.get(path, _MISSING)
+            if want == got:
+                continue
             shown_want = "<仓库无此键>" if want is _MISSING else repr(want)
             shown_got = "<站点无此键>" if got is _MISSING else repr(got)
             out.append(f"[配置漂移] {rel} · {path}：仓库默认 {shown_want}"

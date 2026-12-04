@@ -875,6 +875,15 @@ class AgentMain:
                 (f"agent.cap_skip.alarm_ticks.{today}",)).fetchone()
             if cap_row is not None and str(cap_row[0]).isdigit() and int(cap_row[0]) > 0:
                 why = "（通道 B 日上限在盘中就已用满，回访被暂缓）"
+            # **被拦下的"无内容便签"也要报**（v0.2.202）：整条正文被校验失败
+            # 冲干净时我们不发（那是拿通道 B 的名额推一句用户无从行动的话），
+            # 但"没发"必须让用户知道，否则就是看不见的抑制。
+            bad_row = conn.execute(
+                "SELECT value FROM job_state WHERE name = ?",
+                (f"agent.note.unverified.{today}",)).fetchone()
+            if bad_row is not None and str(bad_row[0]).isdigit() and int(bad_row[0]) > 0:
+                body = (f"{body}今日另有 {int(bad_row[0])} 条提醒因数据未通过校验没有推送"
+                        f"（不是漏发，是校验后没剩下可读内容）。")
         except Exception:                            # noqa: BLE001 —— 说明文字不该影响推送
             why = ""
         decision = TurnDecision(

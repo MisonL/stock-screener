@@ -251,6 +251,7 @@ def test_every_dated_job_state_key_has_a_prune_rule():
         "agent.cap_skip",          # agent/main.py::_record_cap_skip
         "alerted.actions_failed",  # jobs/main.py 除权失败告警去重
         "pool.candidates",         # core/strategy/pool.py 候选数留痕
+        "agent.note.unverified",   # agent/push.py 拦下"整条校验失败"的便签计数
     ]
     for prefix in expected:
         assert any(prefix == p or prefix.startswith(p + ".")

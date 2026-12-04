@@ -75,6 +75,7 @@ JOB_STATE_DAILY_PREFIXES = (
     # 实测生产有 5 个带日期的键不在名单里（谁写的都有，就是没人删）。
     "agent.cap_skip",            # 通道 B 满额计数：`alarm_ticks` / `heartbeat` 各 1 条/天
     "alerted.actions_failed",    # 除权失败告警的按天去重键，1 条/天
+    "agent.note.unverified",     # 「整条校验失败」被拦下的便签计数，1 条/天
     "pool.candidates",           # 每天每个市场 1 条（`pool.candidates.<market>.<日期>`）
     "cleanup.last",              # 每次清理 1 条，记录淘汰总行数
 )

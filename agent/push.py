@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+import re
+
 import json
 import logging
 import os
@@ -225,6 +227,29 @@ class AgentPusher:
 
     # ---- 通道 B ----------------------------------------------------------
 
+    def _audit_unverified(self, today: int) -> None:
+        """记一笔"因为整条没内容而没发的便签"。
+
+        **不能静默丢**：这是用户看不见的抑制，必须留痕，收盘摘要里会报出来。
+        只加计数、不写 `push_log`——没发出去的东西不该进推送账本，
+        否则 `pushed_today` 会把它算掉当天的名额。
+        """
+        key = f"agent.note.unverified.{today}"
+        sql = ("INSERT INTO job_state(name, value) VALUES (?, '1')"
+               " ON CONFLICT(name) DO UPDATE SET value ="
+               " CAST(CAST(value AS INTEGER) + 1 AS TEXT)")
+        try:
+            # **不能无条件 `with conn:`**（codex 评审指出）：调用方若已经开着
+            # 事务，`with conn` 会把它**提前提交**——这个项目为同一类事故
+            # （`cannot start a transaction within a transaction`）已经修过两次。
+            if self.conn.in_transaction:
+                self.conn.execute(sql, (key,))       # 交给外层一起提交
+            else:
+                with self.conn:
+                    self.conn.execute(sql, (key,))
+        except Exception:                     # noqa: BLE001 —— 记账失败不能把这一轮搞挂
+            log.warning("「无内容便签」计数写入失败", exc_info=True)
+
     def agent_note(self, decision, grounded, code: str | None = None,
                    target: str | None = None, *, exempt_from_total_cap: bool = False,
                    critical: bool = False) -> str | None:
@@ -242,9 +267,18 @@ class AgentPusher:
         """
         if self._drill_skip("agent_note", code=code, target=target):
             return None
+        # **整条都是"数据校验失败"的便签不发**（v0.2.202）。
+        # 生产实测近 7 天 135 条推送里 35 条（26%）带这句占位符，11-30 那天
+        # 24 条里 12 条；最狠的一条正文只有 24 字，内容就是两句占位句——
+        # 用户看完既不知道发生了什么，也无从行动，却实打实占掉通道 B
+        # 每天 15 个名额里的一个（名额是给行情信号的）。
+        # **不是静默丢弃**：计数落 `job_state`，收盘摘要里会报。
         conn = self.conn
         today = self.clock.today()
         cap = int(self.cfg.agent.channel_b_daily_cap)
+        if not _has_substance(getattr(grounded, "text", None) or ""):
+            self._audit_unverified(today)
+            return None
 
         # **额度检查、去重判断与 seq 认领必须在同一个写事务里。**
         # 分两步做时，jobs 的通道 A 与 agent 的通道 B 会各自读到 59/60 然后都放行，
@@ -395,6 +429,35 @@ class AgentPusher:
 
 
 # ---------------------------------------------------------------- 小工具
+
+
+#: 去掉占位句之后，正文至少还要剩这么多"实字"才算有内容。
+#:
+#: **只拦"什么都没剩下"，不拦"短但有话"**（v0.2.202，codex 评审纠正）：
+#: 第一版定 12 字，会把「数据校验失败，请查网页。跌破支撑，先减仓」这种
+#: "一句坏了、一句有用"的便签整条吞掉——那 8 个字恰恰是用户最需要的。
+#: 4 只用来滤掉"。。。"这种纯标点残渣。
+_MIN_SUBSTANCE_CHARS = 4
+
+
+def _has_substance(text: str) -> bool:
+    """正文是否还剩够读的内容。
+
+    生产实测（近 7 天）有整条正文就是两句「数据校验失败，请查网页。」的推送，
+    占了通道 B 每天 15 个名额里的一个，用户看完无从行动。
+
+    **只在真的出现占位句时才判**（v0.2.202，被测试纠正过一次）：
+    第一版只看"剩下的字数够不够"，把 `Recorder("说")` 这类正常短正文
+    也拦了——14 条测试立刻红。真正要拦的是"校验失败把内容冲光了"，
+    不是"正文写得很短"。没出现占位句就一律放行。
+    """
+    from llm.grounding import UNVERIFIED_SENTENCE
+
+    if UNVERIFIED_SENTENCE not in (text or ""):
+        return True
+    rest = re.sub(r"[\s/／\\\-—、,，。；;:：()（）\[\]【】]+", "",
+                  text.replace(UNVERIFIED_SENTENCE, ""))
+    return len(rest) >= _MIN_SUBSTANCE_CHARS
 
 
 def _title(decision, name: str = "") -> str:

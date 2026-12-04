@@ -188,6 +188,13 @@ def _with_sentences(text: str, mismatches: list[Mismatch]) -> list[Mismatch]:
     return mismatches
 
 
+#: 校验不通过时替换掉的固定文案。抽成常量：`chat`、`agent/push` 与测试都按这句判断。
+UNVERIFIED_SENTENCE = "数据校验失败，请查网页。"
+
+# 连续出现的占位句（中间可能夹空白/换行/分隔符）只留一句
+_REPEATED_PLACEHOLDER = re.compile(
+    re.escape(UNVERIFIED_SENTENCE) + r"(?:\s*[／/\-—]*\s*" + re.escape(UNVERIFIED_SENTENCE) + r")+")
+
 async def enforce(text: str, returns: dict[str, list[dict]],
                   rewrite: Callable[[str, list[Mismatch]], Awaitable[str]]) -> GroundedText:
     claims, ungrounded = extract(text)
@@ -203,6 +210,12 @@ async def enforce(text: str, returns: dict[str, list[dict]],
         out = retried
         for m in still:
             if m.sentence:
-                out = out.replace(m.sentence, "数据校验失败，请查网页。")
+                out = out.replace(m.sentence, UNVERIFIED_SENTENCE)
+        # **连续重复的占位句合并成一句**（v0.2.202）。生产实测近 7 天 135 条推送里
+        # 35 条（26%）带这个占位句，11-30 那天 24 条里 12 条；最狠的一条正文只有
+        # 24 字，内容就是两句「数据校验失败，请查网页。」
+        # 根因是模型爱重复句式：三句都算错就替换出三句一模一样的话，
+        # 除了把正文冲干净什么都没说明。
+        out = _REPEATED_PLACEHOLDER.sub(UNVERIFIED_SENTENCE, out)
         return GroundedText(text=out, ungrounded=bool(ungrounded2), failed=True)
     return GroundedText(text=retried, ungrounded=bool(ungrounded2), failed=False)

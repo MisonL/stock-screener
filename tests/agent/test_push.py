@@ -355,3 +355,39 @@ def test_confirm_card_expires_with_clock(env):
     exp = int(url.split("exp=")[1].split("&")[0])
     ttl = int(CFG.agent.pending_action_ttl_h)
     assert exp == int(T0.timestamp()) + ttl * 3600
+
+
+def test_audit_does_not_commit_an_open_outer_transaction(env):
+    """**审计写入不能替外层提交**（v0.2.202，codex 评审指出）。
+
+    无条件 `with conn:` 会把调用方已经开着的事务**提前提交**；这个项目为
+    同一类事故（`cannot start a transaction within a transaction`）修过两次。
+    这里真的开一个外层事务，再调审计，检查事务还开着、回滚后计数消失。
+    """
+    from llm.grounding import UNVERIFIED_SENTENCE as PH
+
+    conn = env.conn
+    conn.execute("BEGIN IMMEDIATE")
+    env.pusher._audit_unverified(20261204)
+    assert conn.in_transaction, "审计把外层事务提交掉了"
+    conn.rollback()
+    row = conn.execute(
+        "SELECT value FROM job_state WHERE name='agent.note.unverified.20261204'").fetchone()
+    assert row is None, "外层回滚后审计计数还在，说明它自己提交了"
+
+
+def test_placeholder_only_note_is_not_pushed_and_is_counted(env):
+    """整条都是占位句时：不发、不占名额、但要留下计数。"""
+    from llm.grounding import UNVERIFIED_SENTENCE as PH
+
+    before = env.conn.execute(
+        "SELECT count(*) FROM push_log WHERE kind='agent_note'").fetchone()[0]
+    seq = env.pusher.agent_note(_decision(body=PH * 2), Recorder(PH * 2), code="sh600519")
+    assert seq is None, "整条都是占位句还发出去了"
+    after = env.conn.execute(
+        "SELECT count(*) FROM push_log WHERE kind='agent_note'").fetchone()[0]
+    assert after == before, "被拦下的便签不该进 push_log（会占掉日上限）"
+    row = env.conn.execute(
+        f"SELECT value FROM job_state WHERE name='agent.note.unverified.{env.clock.today()}'"
+    ).fetchone()
+    assert row is not None and int(row[0]) >= 1, "拦下了却没有计数：等于静默丢弃"

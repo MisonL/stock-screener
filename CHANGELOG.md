@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### 修复（改了代码却没生效：`pool_alert_min` 根本没到站点）
+
+- 上一版把地板从 30 降到 3、主判据换成"近 20 日中位数的一半"，测试全绿，
+  部署也显示验收通过——**但 12-03、12-04 的 `pool_low` 照样每天报一次**。
+- 原因：`config/strategy.yaml` 在 `PRESERVE_ON_TARGET` 里（运维要在站点上
+  标定因子权重，所以不能覆盖），**仓库改的默认值不会落到已有站点**。
+  站点那份仍然是 `pool_alert_min: 30`，于是 15 只 < 30 照样触发。
+  而 `_DRIFT_KEYS` 没覆盖这个键，部署时**一句提醒都没有**。
+- 处理：把 `universe.pool_alert_min` 加进 `_DRIFT_KEYS`（以后改它会直接报漂移），
+  并同步站点配置（原文件备份在站点 `/tmp/strategy.yaml.bak.*`）。
+- 顺带把另外四个保留配置逐键比对了一遍：`notify.yaml` 只有 `public_host`
+  （站点自有值）、`llm.yaml` 的 `max_tokens` 与 `agent.yaml` 的 `shadow_mode`
+  与仓库**一致**、`markets.yaml` 无差异。**只有 `pool_alert_min` 是真的漂移。**
+
+后端 **1784 passed, 3 skipped**。
+
 ## [0.2.202] - 2026-12-04
 
 ### 修复（内部占位句被当成正文推给用户）

@@ -93,6 +93,12 @@ _DRIFT_KEYS = (
     ("config/notify.yaml", "p1_score"),
     # 预算：v0.2.71→v0.2.72 那次事故的原点，原来**根本不在清单里**。
     ("config/llm.yaml", "llm.budget.agent"),
+    # `pool_alert_min`（v0.2.203）：它决定"每天报不报池子过小"，
+    # 而 `strategy.yaml` 是保留在站点的。实测：仓库从 30 改到 3，
+    # 站点仍是 30，于是"阈值已改成相对判据"这个修复**在线上完全没生效**——
+    # 12-03、12-04 照样每天报一次，日志和代码都看不出问题。
+    # 这类"代码改了、配置没到"的静默失效，必须在部署时就报出来。
+    ("config/strategy.yaml", "universe.pool_alert_min"),
     # `own_history_trim` **不加进来**：它现在是"应该不存在"的键，
     # 而 `_DRIFT_KEYS` 的判据是"键存在与否"，加进去会变成
     # 「删干净了反而报漂移」（实测就是这么报的）。

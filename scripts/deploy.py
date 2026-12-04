@@ -85,7 +85,12 @@ PRESERVE_ON_TARGET = (
 #: "怎么修了还在报"才反查出来。白名单制下，新增的键默认就会被比较。
 _SITE_OWNED = {
     "config/notify.yaml": {"public_host"},
+    # 站点的 LLM 地址/模型名/密钥环境变量名都属于运维，仓库里只是占位。
     "config/llm.yaml": {"llm.base_url", "llm.model", "llm.api_key"},
+    # ntfy 服务自己的对外地址：仓库写 `example.com` 是有意的占位。
+    # **这一条是 v0.2.204 上线后第一次部署自己报出来的**——机制先把自己
+    # 的噪声抓了出来，否则每次部署都喊一句，人就学会无视它了。
+    "deploy/ntfy/server.yml": {"base-url"},
 }
 
 

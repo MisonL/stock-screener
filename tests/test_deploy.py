@@ -51,3 +51,12 @@ def test_drift_report_does_not_throw_on_broken_yaml():
     from scripts.deploy import config_drift_report
 
     assert config_drift_report(_raw(**{"config/notify.yaml": "a: [unclosed"})) is not None
+
+
+def test_drift_report_ignores_ntfy_base_url():
+    """ntfy 的对外地址是站点自有值（仓库写 example.com 是占位）。"""
+    from scripts.deploy import config_drift_report
+
+    body = "base-url: https://ntfy.431695.xyz\n"
+    report = config_drift_report(_raw(**{"deploy/ntfy/server.yml": body}))
+    assert "base-url" not in report

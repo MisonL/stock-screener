@@ -120,10 +120,20 @@ docker compose -f deploy/docker-compose.yml --project-directory . exec api \
 ```bash
 docker compose -f deploy/docker-compose.yml --project-directory . build api
 docker compose -f deploy/docker-compose.yml --project-directory . \
-  --profile tools run --rm backfill python -m jobs.backfill --years 3
+  --profile tools run --rm backfill python -m jobs.backfill
 ```
 
-回填是**限速**的（每请求间隔 300ms），3 年全市场大约需要数小时。可以先 `--limit 500` 试跑。
+`backfill` **没有 `--years` 参数**（v0.2.207 修正，此前这里写的命令会直接
+`unrecognized arguments` 退出）。每只票默认拉 **1700 根**日线（约 7 年，远超
+选池要求的 265 日）；想少拉就传 `--count`：
+
+```bash
+# 只拉约 3 年（250 根/年），且先试 500 只
+... run --rm backfill python -m jobs.backfill --count 750 --limit 500
+```
+
+回填是**限速**的（每请求间隔 300ms），全市场大约需要数小时。中断后重跑会自动
+续跑（判据是 `fetch_log.status`，不是根数）。
 
 ### 3. 启动
 

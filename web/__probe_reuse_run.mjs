@@ -1,1 +1,0 @@
-import { JSDOM } from "jsdom"; const d=new JSDOM("<!doctype html><body></body>",{url:"http://localhost/"}); for(const k of ["window","document","HTMLElement","Event","Node","localStorage","navigator"]){Object.defineProperty(globalThis,k,{value:d.window[k],configurable:true})}; await import("./__probe_reuse.out.mjs");

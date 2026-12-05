@@ -1,5 +1,50 @@
 ## [Unreleased]
 
+### 按全局标准全维度审查后的修复
+
+四路只读评审（安全与数据 / 工程与交付 / 运行与容器 / 测试与并发）并行跑，
+每条结论都由我自己复核过再动手。
+
+#### 修复
+
+- **`agent/push.py`：四处写库会替调用方提交事务**。`_insert`/`_append` 的裸
+  `commit()`、`_send` 与确认卡的两处 `with conn:`、`agent_note` 的裸
+  `BEGIN IMMEDIATE`——调用方把「写日志+发通知+记状态」包成大事务时，
+  内层这一下会把别人半条事务提交掉，对方后半截失败本该回滚。统一改成
+  `_own_tx`：只有进入时确实没事务才提交。评审只报了两处，实测时新加的守卫测试
+  又揪出 `_send` 这一处。
+- **`jobs/snapshot.py`：三处 `record_call` 不传锁**，在共享 conn 上无锁 INSERT，
+  还会搭进别的线程已开的事务、随对方回滚一起消失（v0.2.186 修过 Http 钩子那条，
+  手工这条路漏了）。
+- **`jobs/main.py`：`self_check_job` 裸调无异常保护**——自检抛错时
+  `state["self_check"]` 停在上一天的值，`/api/status` 照旧显示绿。
+  同文件 disk/cleanup/archive/backup 都有 try+告警，只有它漏了。
+- **`api/routes.py`：`/healthz` 不碰库**。原来只返回常量，`market.db` 缺失/
+  权限错/schema 丢表时照样 200，而 compose 健康判定与部署验收**全建立在这个端点上**。
+  现在会真读一次 `job_state`，不通返回 503。
+- **`deploy/docker-compose.yml`：`stop_grace_period` 180s → 600s**。
+  注释写着"备份实测 8 分钟"，值却是 3 分钟，自相矛盾——备份正在拷的 5~8 分钟里
+  重启照样 SIGKILL（2026-11-24 丢备份就是这条路径）。
+- **`README.md`：首次灌数据的命令是错的**。`python -m jobs.backfill --years 3`
+  会 `unrecognized arguments` 直接退出码 2；脚本只有 `--codes-file/--limit/--no-resume/--count`。
+
+#### 清理
+
+- 删掉 `out4.txt`（Codex CLI 会话输出）与 `web/__probe_reuse*` 三个调试残留，均已进 `.gitignore`。
+
+#### 测试
+
+新增 `tests/agent/test_tx_guard.py`（2 条）：证明外层事务不会被内层提交、
+`agent_note` 不会在已有事务里再 BEGIN。
+
+后端 **1791 passed, 3 skipped**。
+
+#### 已确认不是问题（避免误改）
+
+- 密钥门禁：按管道用法实跑 323 个跟踪文件 rc=0；喂假密钥 rc=1 且准确报出。
+- SQL 注入：全仓 `execute` 均为参数绑定。
+- 版本一致性：6 处 manifest + tag + changelog 全部对得上。
+
 ## [0.2.206] - 2026-12-04
 
 ### 修复（自己埋的坑：中位数只有 1~2 个样本）

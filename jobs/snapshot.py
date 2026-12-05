@@ -204,7 +204,7 @@ class SnapshotLoops:
             quotes, used = self.reg.snapshot(codes)
         finally:
             # 失败也要记：预算表是「实际向上游发了多少」，不是「成功了多少」
-            record_call(self.conn, self.clock, "pool")
+            record_call(self.conn, self.clock, "pool", lock=self.lock)
         rows = [self._quote_row(q, now) for q in quotes.values()]
         self._write_cache("pool", rows, now, source=used)
         if self.on_pool is not None:
@@ -215,7 +215,7 @@ class SnapshotLoops:
             rows = self.reg.sina.fetch_sector_snapshot()
         finally:
             for _ in range(SECTORS_PER_FETCH):
-                record_call(self.conn, self.clock, "sector")
+                record_call(self.conn, self.clock, "sector", lock=self.lock)
         payload = [{"code": r.code, "name": r.name, "price": r.price, "prev_close": r.prev_close,
                     "chg": r.chg, "volume": r.volume, "members": r.members} for r in rows]
         self._write_cache("sector", payload, now, source="sina")
@@ -231,7 +231,7 @@ class SnapshotLoops:
             try:
                 chunk, used = self.reg.snapshot(part)         # 每块一个请求：10 块 = 10 次
             finally:
-                record_call(self.conn, self.clock, "market")
+                record_call(self.conn, self.clock, "market", lock=self.lock)
             quotes.update(chunk)
             source = used
         rows = [self._quote_row(q, now) for q in quotes.values()]

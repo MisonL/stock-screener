@@ -614,7 +614,18 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             log.warning("备份陈旧检查失败", exc_info=True)
 
     def self_check_job():
-        result = self_check(cfg, conn, clock, reg=reg)
+        # **自检自己也得被看见**（v0.2.207，审查发现）：原来这里裸调，
+        # `self_check` 一抛异常，`state["self_check"]` 就停在上一天的值，
+        # `/api/status` 照旧显示绿——「自检挂了」恰恰是最没人知道的那种坏。
+        # 同文件的 disk/cleanup/archive/backup 都有 try + 告警，只有这里漏了。
+        try:
+            result = self_check(cfg, conn, clock, reg=reg)
+        except Exception:                   # noqa: BLE001 —— 自检失败不能把调度搞挂
+            log.warning("自检执行失败", exc_info=True)
+            if dispatcher is not None:
+                with _write_lock(loops):
+                    dispatcher.alert("self_check", "自检执行失败（异常，详见日志）", "P1")
+            return
         state["self_check"] = result        # 心跳下一次会把 self_check 一起写进去，不会互相覆盖
         with _write_lock(loops), _heartbeat_lock:
             row = conn.execute(

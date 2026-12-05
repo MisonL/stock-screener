@@ -568,6 +568,19 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     def healthz():
         # 带出版本：排障第一个问题就是「线上跑的是哪一版」，不该只能翻镜像 tag。
         # `/healthz` 免鉴权（docker healthcheck 不带凭据），版本号本身不是秘密。
+        #
+        # **必须真的碰一下库**（v0.2.207，审查发现）：原来这里只返回常量，
+        # market.db 缺失、权限错、schema 丢表时照样 200——而 compose 的
+        # healthcheck 和 `deploy.py` 的验收**全都建立在这个端点上**，
+        # 等于"库挂了但所有门禁都是绿的"。
+        # 用 `job_state`（小表）而不是 `daily_bars`（825 万行）：
+        # 只要连接能开、schema 在，就足以证明库可用；WAL 下读不会被写事务挡住。
+        try:
+            c = conn_factory()
+            c.execute("SELECT 1 FROM job_state LIMIT 1").fetchone()
+        except Exception as exc:                    # noqa: BLE001
+            raise HTTPException(status_code=503,
+                                detail=f"db unavailable: {type(exc).__name__}")
         return {"ok": True, "version": VERSION}
 
     @app.get("/api/status")

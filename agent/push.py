@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import re
 
 import json
@@ -139,12 +140,18 @@ class AgentPusher:
 
     def _insert(self, *, code, kind, level, seq_id, segment, body, event_id, signal_id,
                 trade_date, status="pending"):
+        # **写入前**先记：调用方是否已经开着事务（写后就分不清是谁开的了）。
+        # 原来无条件 `self.conn.commit()`，调用方若正开着更大的事务
+        # （日志 + 通知 + 状态包在一起），这里会把**别人半条事务**一起提交，
+        # 对方后面失败本该回滚，前半截却已经落库（v0.2.207，审查发现）。
+        own_tx = not self.conn.in_transaction
         cur = self.conn.execute(
             "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, body, event_id,"
             " signal_id, trade_date, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (self.clock.now().isoformat(), code, kind, level, seq_id, segment, body,
              event_id, signal_id, trade_date, status))
-        self.conn.commit()
+        if own_tx:
+            self.conn.commit()
         return cur.lastrowid
 
     _fail_streak = 0
@@ -157,7 +164,7 @@ class AgentPusher:
         每条故障独立成行，便于在网页上看到"故障持续了多久"。
         """
         now = self.clock.now()
-        with self.conn:
+        with self._own_tx():
             self.conn.execute(
                 "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, trade_date, status, error)"
                 " VALUES (?, NULL, 'push_channel_down', 'P2', ?, 1, ?, 'failed', ?)",
@@ -165,6 +172,28 @@ class AgentPusher:
                  f"agent 连续 {self._fail_streak} 次发布失败"),
             )
         self._fail_streak = 0
+
+    @contextlib.contextmanager
+    def _own_tx(self):
+        """只提交**本对象开的**事务。
+
+        v0.2.207（审查发现）：本文件原来有 5 处 `with self.conn:` 和 4 处裸
+        `commit()`，全都无条件提交。调用方把「写日志 + 发通知 + 记状态」包成
+        一个更大的事务时，内层这一下会把**别人半条事务**提交掉——对方后半截
+        失败本该整体回滚，结果前半截已经落库。
+
+        判据用**进入时**的 `in_transaction` 快照：写过之后就分不清是谁开的了。
+        """
+        own = not self.conn.in_transaction
+        try:
+            yield
+        except BaseException:
+            if own:
+                self.conn.rollback()
+            raise
+        else:
+            if own:
+                self.conn.commit()
 
     def _send(self, row_id: int, msg: Message) -> str | None:
         """发出去并把 `ntfy_id`/status 回写。失败返回 None（清掉这条腾出 seq）。"""
@@ -174,7 +203,7 @@ class AgentPusher:
         try:
             ntfy_id = self.ntfy.publish(msg)
         except Exception as exc:                       # noqa: BLE001
-            with self.conn:
+            with self._own_tx():
                 self.conn.execute("UPDATE push_log SET status = 'failed', error = ? WHERE id = ?",
                                   (str(exc)[:200], row_id))
             self._fail_streak += 1
@@ -187,7 +216,7 @@ class AgentPusher:
                 self._channel_down()
             return None
         self._fail_streak = 0
-        with self.conn:
+        with self._own_tx():
             self.conn.execute("UPDATE push_log SET status = 'accepted', ntfy_id = ? WHERE id = ?",
                               (ntfy_id, row_id))
         return str(msg.seq_id or "")
@@ -219,10 +248,13 @@ class AgentPusher:
                               seq_id=first["seq_id"], segment=2, body=body,
                               event_id=first["event_id"], signal_id=None,
                               trade_date=first["trade_date"])
+        # 写入前先记：调用方是否已经开着事务（写后就分不清是谁开的了）
+        own_tx = not self.conn.in_transaction
         # signal_id 与第一段保持一致（第二段行不重新关联信号）
         self.conn.execute("UPDATE push_log SET signal_id = (SELECT signal_id FROM push_log"
                           " WHERE id = ?) WHERE id = ?", (first["id"], row_id))
-        self.conn.commit()
+        if own_tx:
+            self.conn.commit()
         return self._send(row_id, msg)
 
     # ---- 通道 B ----------------------------------------------------------
@@ -245,7 +277,7 @@ class AgentPusher:
             if self.conn.in_transaction:
                 self.conn.execute(sql, (key,))       # 交给外层一起提交
             else:
-                with self.conn:
+                with self._own_tx():
                     self.conn.execute(sql, (key,))
         except Exception:                     # noqa: BLE001 —— 记账失败不能把这一轮搞挂
             log.warning("「无内容便签」计数写入失败", exc_info=True)
@@ -284,7 +316,14 @@ class AgentPusher:
         # 分两步做时，jobs 的通道 A 与 agent 的通道 B 会各自读到 59/60 然后都放行，
         # 实际发到 61——SQLite 的写串行化救不了"事务外已经做出的额度决定"。
         # `BEGIN IMMEDIATE` 先拿写锁再读，读到的就是别人已提交的最新值。
-        conn.execute("BEGIN IMMEDIATE")
+        #
+        # **调用方已开事务时不能再 BEGIN**（v0.2.207，审查发现）：会抛
+        # `cannot start a transaction within a transaction`——这个项目为同一类
+        # 事故修过两次（见同文件 `_audit_unverified`）。已有事务说明额度判定
+        # 本来就在更大的写事务里，串行化只会更强，不需要也不允许再开一层。
+        own_tx = not conn.in_transaction
+        if own_tx:
+            conn.execute("BEGIN IMMEDIATE")
         try:
             used_b = channel_b_today(conn, today)
             # **极端行情可突破日上限，但只有有限额度**（`critical` 由调用方按
@@ -345,9 +384,11 @@ class AgentPusher:
             row_id = self._insert(code=code6_of(code) if code else None, kind=AGENT_NOTE_KIND,
                                   level="P2", seq_id=seq_id, segment=1, body=text,
                                   event_id=None, signal_id=None, trade_date=today)
-            conn.commit()                    # 先落 `pending` 占住额度
+            if own_tx:
+                conn.commit()                # 先落 `pending` 占住额度
         except BaseException:
-            conn.rollback()
+            if own_tx:
+                conn.rollback()
             raise
 
         # **真正的发送放在事务外**：网络调用不该占着写锁
@@ -378,7 +419,7 @@ class AgentPusher:
         """
         now = self.clock.now()
         key = f"push.dropped.{self.clock.today()}.{why}"
-        with self.conn:
+        with self._own_tx():
             self.conn.execute(
                 "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision, why,"
                 " fallback, market) VALUES (?,?,?,?,?,?,?,?)",
@@ -409,11 +450,11 @@ class AgentPusher:
         row_id = self._insert(code=None, kind=CONFIRM_KIND, level="P2",
                               seq_id=f"confirm-{turn_id}", segment=1, body=desc,
                               event_id=None, signal_id=None, trade_date=self.clock.today())
-        self.conn.execute("UPDATE agent_turn SET pending_status = 'pending' WHERE id = ?"
-                          " AND pending_status IS NULL", (turn_id,))
-        self.conn.execute("UPDATE agent_turn SET pending_action = COALESCE(pending_action, ?)"
-                          " WHERE id = ?", (payload, turn_id))
-        self.conn.commit()
+        with self._own_tx():
+            self.conn.execute("UPDATE agent_turn SET pending_status = 'pending' WHERE id = ?"
+                              " AND pending_status IS NULL", (turn_id,))
+            self.conn.execute("UPDATE agent_turn SET pending_action = COALESCE(pending_action, ?)"
+                              " WHERE id = ?", (payload, turn_id))
         sent = self._send(row_id, msg)
         if sent is None:
             # **卡没发出去就别留着 pending**：`api/routes.py` 的确认入口只校验
@@ -421,10 +462,10 @@ class AgentPusher:
             # 没看到的 pending，24 小时内理论上仍可被执行，也一直占着"待确认"，
             # 让模型以为自己在等一个不会来的答复。
             # 与 `chat/session.py` 的同类路径同一语义（那边发送失败立刻置 expired）。
-            self.conn.execute(
-                "UPDATE agent_turn SET pending_status = 'expired'"
-                " WHERE id = ? AND pending_status = 'pending'", (turn_id,))
-            self.conn.commit()
+            with self._own_tx():
+                self.conn.execute(
+                    "UPDATE agent_turn SET pending_status = 'expired'"
+                    " WHERE id = ? AND pending_status = 'pending'", (turn_id,))
         return sent
 
 

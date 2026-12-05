@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 
 log = logging.getLogger(__name__)
@@ -21,11 +22,19 @@ import sqlite3
 from datetime import datetime, timedelta
 
 from notify.hmac_sign import ensure_secret
+
 from notify.policy import NON_PUSH_KINDS, pushed_today, recent_independent_push
 from notify.drill import drill_skip
 from notify.templates import (BriefRow, CloseStats, Message, SigRow, render_alert, render_batch,
                               render_breakdown, render_breakout, render_close_digest,
                               render_open_brief)
+
+
+@contextlib.contextmanager
+def _null_tx():
+    """空事务：调用方已经开着事务时用它，把提交留给外层。"""
+    yield
+
 
 _EVENT_KINDS = ("breakout", "breakdown")
 
@@ -261,7 +270,13 @@ class Dispatcher:
         # **必须 BEGIN IMMEDIATE**：`with conn` 是延迟事务，SELECT 不开启写事务，
         # api 与 jobs 会同时查到「没有」，然后同时插入——认领等于没做（实测双发 2 条）。
         # IMMEDIATE 在语句开始时就拿写锁，把「查 + 插」变成真正的跨进程原子操作。
-        self.conn.execute("BEGIN IMMEDIATE")
+        # **调用方已开事务时不能再 BEGIN**（v0.2.208，审查发现）：
+        # 会抛 `cannot start a transaction within a transaction`，而这是
+        # `alert()` 的第一步——异常一抛，整条告警一条都发不出去，
+        # 调用方还会以为"发过了"。`agent/push.py` 同一类缺陷已按此修过。
+        own_tx = not self.conn.in_transaction
+        if own_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
         try:
             # **额度判断也放进这个事务**：原来 `_route` 在事务外先查一次
             # `_capped()`，等真正写 `pending` 时额度可能已经被另一个服务
@@ -279,7 +294,8 @@ class Dispatcher:
                         (now, row["code"], row["kind"], row["level"], row["seq_id"],
                          row["segment"], msg.body, row["event_id"], row["signal_id"],
                          row["trade_date"]))
-                self.conn.commit()
+                if own_tx:
+                    self.conn.commit()
                 return False
             if claim:
                 claimed = self.conn.execute(
@@ -297,13 +313,16 @@ class Dispatcher:
                      msg.body, row["event_id"], row["signal_id"], row["trade_date"]),
                 )
                 ids.append(cur.lastrowid)
-            self.conn.commit()
+            if own_tx:
+                self.conn.commit()
         except Exception:
-            self.conn.rollback()
+            if own_tx:
+                self.conn.rollback()
             raise
         if drill_skip("dispatcher", kind=getattr(msg, "seq_id", "")):
             # 演练：**不发送、也不把行标成 accepted**（演练数据不能进真实推送统计）
-            with self.conn:
+            # 与 `_log` 同理：调用方可能有未提交事务，别替它提交
+            with (self.conn if not self.conn.in_transaction else _null_tx()):
                 # 状态只能取 CHECK 里的四个值；演练记 `suppressed` + error 说明，
                 # 既不算 accepted（不污染统计）也留得下痕迹
                 self.conn.executemany(
@@ -317,7 +336,7 @@ class Dispatcher:
         except Exception as exc:                  # noqa: BLE001 —— 上游挂了也要记一行
             ntfy_id, status, error = None, "failed", str(exc)[:200]
             self._fail_streak += 1
-        with self.conn:
+        with (self.conn if not self.conn.in_transaction else _null_tx()):
             self.conn.executemany(
                 "UPDATE push_log SET status = ?, ntfy_id = ?, error = ? WHERE id = ?",
                 [(status, ntfy_id, error, i) for i in ids],
@@ -330,7 +349,10 @@ class Dispatcher:
     def _channel_down(self) -> None:
         """D20：推送通道连续失败 3 次 → 写一条本地失败留痕，api 侧据此报 `notify_ok=false`。"""
         now = self.clock.now()
-        with self.conn:
+        # **不能无条件 `with self.conn:`**（v0.2.208）：它会在块尾提交，
+        # 而调用方可能正包着一个更大的事务（这正是 `agent/push.py` 刚修的一类）。
+        own = not self.conn.in_transaction
+        with (self.conn if own else _null_tx()):
             self.conn.execute(
                 "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, trade_date, status, error)"
                 " VALUES (?, NULL, 'push_channel_down', 'P2', ?, 1, ?, 'failed', ?)",
@@ -341,7 +363,8 @@ class Dispatcher:
 
     def _log(self, sig: SigRow, status: str) -> None:
         now = self.clock.now().isoformat()
-        with self.conn:
+        # 与 `_channel_down` 同理：调用方可能正包着大事务，别替它提交
+        with (self.conn if not self.conn.in_transaction else _null_tx()):
             self.conn.execute(
                 "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, body, event_id,"
                 " signal_id, trade_date, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -634,7 +657,6 @@ def load_sig(conn, event_id: int) -> SigRow | None:
 
 def _limit_of(conn, code: str, trade_date: int, prev_close: float, which: int) -> float | None:
     from core.market import classify_market, limit_prices
-
     market = classify_market(code)
     if market is None:
         return None

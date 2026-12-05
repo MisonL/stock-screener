@@ -174,7 +174,10 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # busy_timeout（5 秒）耗尽后抛 `database is locked`。EOD 事务本身持锁约 3 分钟、
         # after_close 选三个市场约 46 秒，而判活阈值只有 STALE_S=120 秒——
         # 连续几个心跳周期失败就会让 watchdog 误判 jobs 已死（P0 误报）。
-        # `loops.lock` 是 RLock，after_close 内部不会再取它，可安全包进来。
+        # **`loops.lock` 就是 `tick.lock`，生产里是不可重入的 `threading.Lock()`**
+        # （`jobs/intraday.py:53`；只有 SnapshotLoops 不传锁时才自建 RLock）。
+        # after_close 内部不会再取它，才敢这么包——**任何人往里加一次嵌套取锁
+        # 都会同线程自锁**，别被"看起来是 RLock"误导（v0.2.208 改正注释）。
         # **EOD 必须用独立连接**（v0.2.192，生产事故）：调度器原来直接把
         # 共享连接（busy_timeout=5s）传给 `run_eod`，而快照线程在同一条连接上
         # 有未提交事务——EOD 一开大事务就 `database is locked`，整轮回滚，
@@ -1413,6 +1416,15 @@ def main() -> int:                                  # pragma: no cover - 进程�
                 on_request=make_recorder(conn, clock, lock=_DeferredLock(_lock_box)))
     reg = SourceRegistry(TencentSource(http), SinaSource(http))
 
+    def _alert_locked(loops_obj, disp, kind, text, level="P0"):
+        """持写锁发告警——和本文件其它 alert 调用点保持同一约定。
+
+        `_write_lock()` 是 `make_scheduler` 里的局部函数，这里用不到；
+        直接取 `loops_obj.lock`（就是 `tick.lock`，两种写法等价）。
+        """
+        with loops_obj.lock:
+            return disp.alert(kind, text, level)
+
     detector = EventDetector(conn, clock, cfg)
     detector.seed_today()
     dispatcher = _make_dispatcher(conn, cfg, clock)
@@ -1421,7 +1433,18 @@ def main() -> int:                                  # pragma: no cover - 进程�
         cfg, reg, conn, clock,
         on_pool=tick.on_pool, on_sector=tick.on_sector,
         # 不接这行，「数据源连续失败 60 秒发 P0」永远不触发（告警只写在纸面上）
-        on_alert=lambda kind, text, level="P0": dispatcher.alert(kind, text, level),
+        #
+        # **必须和其它 alert 调用点一样持写锁**（v0.2.208，审查发现）：
+        # 这是全文件唯一一个不持锁就写 `push_log` 的调用点。快照线程抛错时
+        # 从这里进 `dispatcher.alert()`，而它内部第一步就是 `BEGIN IMMEDIATE`；
+        # 此刻别的线程（tick / 心跳）很可能正握着未提交事务（两者共用同一个 conn），
+        # 于是抛 `cannot start a transaction within a transaction`——
+        # 「上游连续失败 60 秒」这条 P0 告警**一条都发不出去**，异常还会继续冒到
+        # `_run_scope` 的 except 再撞一次，快照线程就可能直接退出。
+        #
+        # `loops` 在下一行才赋值：lambda 取的是闭包，调用时才解析，安全。
+        on_alert=lambda kind, text, level="P0": _alert_locked(
+            loops, dispatcher, kind, text, level),
         lock=tick.lock)
 
     # 锁就绪后交给记账钩子（上面那个转发器从此指向真锁）

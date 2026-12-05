@@ -1,5 +1,47 @@
 ## [Unreleased]
 
+### 第二轮全维度审查（补上一轮「未核」的面）
+
+上一轮明确没查的四块：API 鉴权与路径穿越、事务与锁边界、deploy 中止路径、SPA 静态边界。
+两路独立评审 + 我自己复核。
+
+#### 修复
+
+- **`jobs/main.py`：`on_alert` 是全文唯一不持写锁就写 `push_log` 的调用点**。
+  快照线程抛错时从这里进 `dispatcher.alert()`，而它第一步是 `BEGIN IMMEDIATE`；
+  此刻 tick/心跳很可能正握着未提交事务（共用同一个 conn），于是抛
+  `cannot start a transaction within a transaction`——**「上游连续失败 60 秒」
+  这条 P0 告警一条都发不出去**，异常还会冒到 `_run_scope` 的 except 再撞一次，
+  快照线程可能直接退出。改成持 `tick.lock` 调用。
+- **`notify/dispatcher.py`：告警主链路五处会替调用方提交事务 / 二次 BEGIN**。
+  `_push_rows` 的裸 `BEGIN IMMEDIATE`、`_log`、`_channel_down`、演练与回写状态
+  两处 `with self.conn:`。和 `agent/push.py` 同一类缺陷，改法一致。
+- **`api/routes.py`：SPA 静态资源的路径边界用字符串前缀判**。
+  `startswith(str(dist))` 会把 `web/dist2/x`、`web/dist-backup/x` 这类**同级目录**
+  也判成根内——只要有人在 `web/` 下留个 `dist-*` 备份就能被当静态资源读出去。
+  改为 `is_relative_to()`（按路径分量比较）。
+- **`scripts/deploy.py`：build 成功后因窗口中止，未验收镜像留在 `latest` 上**。
+  `compose build api` 一成功就覆盖了 `latest`，容器却没动；此刻任何人一次
+  `compose up -d` 都会把从未验收的版本带上线。现在中止时把新镜像转存
+  `:pending`、`latest` 复位到 `:rollback`，没有回滚点时如实警告而不是假装成功。
+- **`jobs/main.py` / `jobs/snapshot.py`：两处注释说这把锁是 RLock**，
+  生产实际是不可重入的 `threading.Lock()`。照着注释写嵌套取锁就是同线程自锁。
+
+#### 测试
+
+新增 `tests/notify/test_dispatcher_tx_guard.py`（2 条）、
+`tests/api/test_spa_path_boundary.py`（3 条）、deploy 中止复位 3 条。
+静态检查（pyflakes 未定义名 + 源码 lint）第一次跑就抓到我自己的一个
+`NameError`（把 `make_scheduler` 的局部函数用进了 `main()`），已修。
+
+后端 **1799 passed, 3 skipped**。
+
+#### 确认无问题（不误改）
+
+- 加锁顺序：`_heartbeat_lock` 从不先于 `loops.lock` 取，无 ABBA。
+- `chat/session.py`：写→commit→await 的顺序正确，跨 await 没有未提交事务。
+- `jobs/snapshot.py` 的 `_record`：先取 `in_transaction` 快照再决定提交，是本仓库的正确参考实现。
+
 ## [0.2.207] - 2026-12-05
 
 ### 按全局标准全维度审查后的修复

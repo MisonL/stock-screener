@@ -274,7 +274,10 @@ class SnapshotLoops:
         # **读写都要在同一把锁里**：`_cached_rows` 走的是**跨线程共享的同一个连接**，
         # 在锁外读会与别的线程的写事务交错——本仓库把"共享连接的所有访问都要串行"
         # 写成硬性约束（见 `core/db.py` 与 `record_call` 的注释）。
-        # `self.lock` 是 RLock，嵌套不会自锁。
+        # **注意锁的种类**：生产路径上传进来的是 `tick.lock`，它是
+        # `threading.Lock()`——**不可重入**，同线程再取一次就永久自锁。
+        # 只有不传锁的测试路径才在 `__init__` 里退化成 RLock（见第 135 行）。
+        # 所以这里绝不能嵌套取同一把锁。
         with self.lock:
             if not rows and self._cached_rows(scope) > 0:
                 return False

@@ -744,7 +744,15 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         if any(path == p or path.startswith(p + "/") for p in _server_prefixes):
             raise HTTPException(status_code=404, detail="不是前端路由")
         asset = (_dist / full_path).resolve()
-        if full_path and _dist.exists() and asset.is_file() and str(asset).startswith(str(_dist.resolve())):
+        # **边界必须按路径分量判，不能用字符串前缀**（v0.2.208，审查发现）：
+        # `str(asset).startswith(str(_dist.resolve()))` 会把 `web/dist2/x`、
+        # `web/dist-backup/x` 这类**同级目录**也判成"在静态根内"——
+        # 只要哪天有人在 `web/` 下留个 `dist-*` 备份目录，它就能被当静态资源读出去。
+        # `is_relative_to` 比较的是路径分量，`..` 已被 resolve() 归一化，
+        # 因此越界一律为 False。
+        root = _dist.resolve()
+        if (full_path and root.is_dir() and asset.is_file()
+                and asset.is_relative_to(root)):
             return FileResponse(asset)
         index = _dist / "index.html"
         if index.exists():

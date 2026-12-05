@@ -58,6 +58,12 @@ def _patch_common(monkeypatch, verify="OK", rollback_ok=True, calls=None):
     # `_capture(["ssh", ...])`，而 `_capture` 的超时是 900 秒——不桩的话
     # 30 多个用例每个都真起一次 ssh，慢且依赖网络，测试就成了"碰巧绿"。
     monkeypatch.setattr(deploy, "_remote_sh_now", lambda host: None)
+    # **`_capture` 也必须桩掉**（v0.2.208）：窗口中止分支现在会调
+    # `_retreat_latest_to_rollback()`，它内部走 `_capture`——而 `_capture`
+    # 的超时是 900 秒，不桩就是一条真 ssh。默认返回"复位成功"，
+    # 让中止用例走正常路径；单独要覆盖失败分支的用例自己再 patch。
+    monkeypatch.setattr(deploy, "_capture",
+        lambda cmd: calls.append("capture:" + " ".join(cmd)) or "SS_RETREATED=OK")
     monkeypatch.setattr(deploy, "_USE_REMOTE_CLOCK", False)
     monkeypatch.setattr(deploy, "verify_deployment",
         lambda h, s, w, **kw: verify)
@@ -1994,3 +2000,40 @@ def test_falls_back_to_local_clock_with_a_visible_warning(monkeypatch, capsys):
     assert got is not None, "读不到远端时钟也没退回本机"
     out = capsys.readouterr().out
     assert "读不到目标机时钟" in out
+
+
+def test_window_abort_after_build_retreats_latest(monkeypatch, capsys):
+    """build 成功后因窗口中止，**必须把未验收的 latest 复位**（v0.2.208）。
+
+    `compose build api` 一成功，`stock-screener:latest` 就指向新镜像，
+    而容器还跑着旧镜像。此刻若只退出不复位，任何人一次 `compose up -d`
+    都会把**从未验收**的版本带上线。
+    """
+    calls = _patch_common(monkeypatch, verify="OK")
+    n = {"i": 0}
+
+    def window(now):
+        n["i"] += 1
+        return None if n["i"] == 1 else "每日备份（23:30 起，约 8 分钟）"
+
+    monkeypatch.setattr(deploy, "in_blocked_window", window)
+    rc = deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"])
+
+    assert rc == deploy.EXIT_ABORTED_UNTOUCHED
+    # 必须真的下发了复位命令（把新镜像转存 pending、latest 回指 rollback）
+    tagged = [c for c in calls if "capture:" in c and "stock-screener:pending" in c]
+    assert tagged, f"中止后没有复位 latest：{calls}"
+    assert "stock-screener:rollback" in tagged[0]
+    out = capsys.readouterr().out
+    assert "已复位" in out, out
+
+
+def test_retreat_reports_when_no_rollback_point(monkeypatch):
+    """没有回滚点时**不能假装复位成功**，要如实警告。"""
+    monkeypatch.setattr(deploy, "_capture", lambda cmd: "SS_RETREATED=NO_ROLLBACK")
+    assert deploy._retreat_latest_to_rollback("h") == "NO_ROLLBACK"
+
+
+def test_retreat_reports_failure(monkeypatch):
+    monkeypatch.setattr(deploy, "_capture", lambda cmd: "")
+    assert deploy._retreat_latest_to_rollback("h") == "FAIL"

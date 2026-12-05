@@ -579,6 +579,33 @@ def verify_deployment(host: str, services: str, wait_s: int,
 CAPTURE_FAILED = "\x00SS_CAPTURE_FAILED\x00"
 
 
+def _retreat_latest_to_rollback(host: str) -> str:
+    """把**未验收**的 `latest` 挪走，`latest` 复位到构建前的回滚点。
+
+    v0.2.208（审查发现）：`compose build api` 一成功，`stock-screener:latest`
+    就指向了新镜像，而容器还跑着旧镜像。此刻若因窗口中止（或任何原因）
+    不再执行 `up`，`latest` 上挂着的就是**从未验收过**的版本——
+    任何人一次 `compose up -d`（手工、RUNBOOK 里、别的脚本）都会把它
+    直接带上线，且不经过健康检查与版本验收。
+
+    新镜像转存 `:pending`（保留层缓存，重试仍然快），`latest` 复位到
+    `:rollback`（构建前打的回滚点）。没有回滚点时如实报告，不假装复位成功。
+    """
+    cmd = (
+        "if docker image inspect stock-screener:latest >/dev/null 2>&1; then "
+        "docker tag stock-screener:latest stock-screener:pending 2>/dev/null; fi; "
+        "if docker image inspect stock-screener:rollback >/dev/null 2>&1; then "
+        "docker tag stock-screener:rollback stock-screener:latest && "
+        "echo SS_RETREATED=OK; else echo SS_RETREATED=NO_ROLLBACK; fi"
+    )
+    out = _capture(["ssh", "-o", "BatchMode=yes", host, cmd])
+    if "SS_RETREATED=OK" in out:
+        return "OK"
+    if "SS_RETREATED=NO_ROLLBACK" in out:
+        return "NO_ROLLBACK"
+    return "FAIL"
+
+
 def _capture(cmd: list[str]) -> str:
     """跑命令并取输出（失败也返回已拿到的部分，交给调用方判定）。
 
@@ -1560,8 +1587,20 @@ def _deploy_body(args, expected_version: str = "", sha: str = "",
     global _WINDOW_LEAD_MIN
     _WINDOW_LEAD_MIN = 0                       # 只剩一条 `up`，不需要构建预留
     if _assert_not_in_window(args, "重建前（build 后）"):
-        print("**已中止**：镜像已构建，但容器未重启；等窗口过去后重跑同一命令"
-              "（镜像已在，届时很快）。")
+        # **别把未验收的镜像留在 `latest` 上**：build 已覆盖 latest，容器却没动，
+        # 此时一次 `compose up -d` 就会把从未验收的版本带上线。
+        retreated = _retreat_latest_to_rollback(args.host)
+        if retreated == "OK":
+            print("**已中止**：镜像已构建（转存 `stock-screener:pending`），"
+                  "容器未重启，`latest` 已复位到上个验收版本；"
+                  "等窗口过去后重跑同一命令（层缓存还在，届时很快）。")
+        elif retreated == "NO_ROLLBACK":
+            print("**已中止**：镜像已构建（转存 `stock-screener:pending`），"
+                  "容器未重启。**没有可用于复位的回滚点**：`latest` 仍指向"
+                  "本次未验收的镜像，窗口过去前不要执行 `compose up -d`。")
+        else:
+            print("**警告**：中止后复位 `latest` 失败，它可能仍指向未验收镜像；"
+                  "窗口过去前不要执行 `compose up -d`。")
         return 2                               # 见 EXIT_* 语义：不是"已回滚"
 
     body = (f"set -o pipefail; cd {args.dir} && "

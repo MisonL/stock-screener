@@ -44,6 +44,16 @@ services:
       # 全仓库的时间口径都是 Asia/Shanghai（交易日、EOD、预算自然日）；
       # 容器默认 UTC 会让「今天」比人多 8 小时
       TZ: Asia/Shanghai
+      # **本机免密登录必须显式打开**（v0.2.209）。
+      #
+      # 这个项目没有口令表单：登录的唯一入口是 `/auth` 命中 loopback 时下发
+      # 30 天会话 Cookie；生成一次性链接的 `/api/auth/start` 又要求已经登录。
+      # 也就是说"从本机连进来"是**唯一的引导路径**。
+      #
+      # 代码里的默认值是关闭的（`api/routes.py` 要求 `SS_TRUST_LOOPBACK=1`），
+      # 把"要不要信任 loopback"变成一次**看得见的决策**，而不是散落在代码里的
+      # 隐式行为。公网请求经 cloudflared 转发，源 IP 是容器 IP，本来就走不到这条分支。
+      SS_TRUST_LOOPBACK: "1"
       HTTP_PROXY: ""
       HTTPS_PROXY: ""
       ALL_PROXY: ""

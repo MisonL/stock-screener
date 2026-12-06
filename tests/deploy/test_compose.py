@@ -275,3 +275,20 @@ def test_tunnel_example_config_forces_http2_not_quic():
     cfg = pathlib.Path("deploy/cf/config.yml.example").read_text(encoding="utf-8")
     assert "protocol: http2" in cfg, (
         "cf 示例配置没有指定 protocol: http2，新环境会踩 QUIC 卡死")
+
+
+def test_api_explicitly_trusts_loopback_for_login_bootstrap():
+    """api 必须显式打开 `SS_TRUST_LOOPBACK=1`，否则**没人能登录**（v0.2.209）。
+
+    这个项目没有口令表单：登录的唯一入口是 `/auth` 命中 loopback 时下发会话
+    Cookie，而生成一次性链接的 `/api/auth/start` 又要求已登录。代码里的默认值
+    是"不信任 loopback"（安全默认），所以 compose **必须**显式打开它。
+
+    少了这一条不会报错、不会崩，只会让所有人打不开站——这正是需要门禁的原因。
+    """
+    c = yaml.safe_load(open("deploy/docker-compose.yml"))
+    env = c["services"]["api"]["environment"]
+    assert env.get("SS_TRUST_LOOPBACK") == "1", (
+        "api 没有显式设置 SS_TRUST_LOOPBACK=1：/auth 会一律 403，"
+        "而 /api/auth/start 又需要已登录 —— 等于把所有人锁在门外"
+    )

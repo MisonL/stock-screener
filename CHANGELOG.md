@@ -1,5 +1,19 @@
 ## [Unreleased]
 
+### 修正 0.2.209 引入的登录自锁
+
+`/auth` 的 loopback 免密默认关闭之后，**没有人能登录**了——这个项目没有口令表单，
+登录的唯一入口是 `/auth` 命中 loopback 时下发会话 Cookie，而生成一次性链接的
+`/api/auth/start` 本身又要求已登录。也就是说"从本机连进来"是唯一的引导路径。
+
+处理：**代码保持安全默认（不信任 loopback）**，由 `deploy/docker-compose.yml`
+显式 `SS_TRUST_LOOPBACK: "1"`。这样"要不要信任 loopback"是一次看得见的决策，
+而不是散在代码里的隐式行为；公网请求经 cloudflared 转发、源 IP 是容器 IP，
+本来也走不到这条分支。
+
+新增 `test_api_explicitly_trusts_loopback_for_login_bootstrap`：compose 少了这个
+变量不报错不崩，只会让所有人打不开站——正因如此才需要门禁。
+
 ## [0.2.209] - 2026-12-06
 
 ### 收口遗留的四项 + 运维可用性

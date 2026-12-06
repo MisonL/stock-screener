@@ -1,5 +1,43 @@
 ## [Unreleased]
 
+### 收口遗留的四项 + 运维可用性
+
+#### 修复
+
+- **维护模式有了 TTL**（`core/maintenance.py`，新增）。原来
+  `job_state('maintenance.flag') == '1'` 在 jobs / watchdog / 状态页三处各查各的，
+  且**没有失效时间**：置位后所有告警静默，忘清就是无限期 P0 失明。
+  现在多一条 `maintenance.until`；没有 `until` 的老标记会被补 6 小时 TTL（自愈），
+  到期自动恢复告警并写 `maintenance.expired_at` 留痕。状态页新增
+  `maintenance_left_h`，能回答"还有几小时恢复"。
+- **watchdog 不再在非交易时段闭眼**。原来 `in_watch_window()` 不满足就
+  `return []`，等于每天十几个小时里唯一会喊的人主动闭眼——而 2026-11-24 的
+  备份丢失和夜里重启事故**全在窗口之外**。现在非盘中仍做一条最粗的判断：
+  jobs 心跳超过 30 分钟没更新就报 `jobs_down`（阈值放宽到 30 分钟，避免夜间误报）。
+- **`/auth` 的 loopback 免密默认关闭**。原来来源 IP 是 127.0.0.1 就直接发
+  30 天会话 Cookie，等于"能从本机连上就等于登录"。当前拓扑下公网请求经
+  cloudflared 转发、源 IP 是容器 IP，走不到这条分支；但只要引入任何一种
+  loopback 通道（`ports:` 发布、host 网络、本地代理、SSRF、同机进程）就是整站免密。
+  现在默认要求一次性 token，需要 SSH 端口转发免密时显式设 `SS_TRUST_LOOPBACK=1`。
+- **备份与生产库同盘现在会说出来**。AGENTS.md §8 要求备份独立卷，本机只有
+  一块盘（`/dev/sda2`），物理上做不到；但"做不到"与"不知道"是两件事。
+  新增 `backup_on_same_device()`，每次备份成功都判一次，同盘则发 `backup_same_disk`
+  （P2，靠 dispatcher 自带去重，不刷屏）。
+
+#### 变更
+
+- **网页口令已从 9 位换成 32 位随机串**（`~/.config/stock-screener/web.env`，
+  旧文件备份为 `web.env.bak.<时间戳>`，权限 600）。
+
+#### 测试
+
+新增 `tests/core/test_maintenance.py`（5 条）、loopback 默认拒绝（1 条），
+并把"夜里一律不报"的两条用例改成新语义（心跳正常不许吵 / 真死了必须报）。
+`test_all_production_alert_kinds_have_chinese_titles` 抓到我新加的
+`backup_same_disk` 没中文标题——补上。
+
+后端 **1806 passed, 3 skipped**。
+
 ## [0.2.208] - 2026-12-05
 
 ### 第二轮全维度审查（补上一轮「未核」的面）

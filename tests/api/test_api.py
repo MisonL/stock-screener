@@ -321,9 +321,14 @@ def test_same_origin_requires_exact_https_origin(api, CFG):
     assert statuses == [400, 400, 400, 200]
 
 
-def test_auth_localhost_only(api):
-    """远程来源必须被拒；本机（SSH 端口转发）才给登录页。"""
+def test_auth_localhost_only(api, monkeypatch):
+    """远程来源必须被拒；本机**显式开启后**才给登录页（v0.2.209）。"""
     import asyncio
+
+    # 原来"来源是 127.0.0.1 就直接发 30 天会话"，等于任何 loopback 通道
+    # （端口转发、host 网络、SSRF、同机进程）都是整站免密入口。
+    # 现在默认要求和别人一样带一次性 token，本机免密必须显式打开。
+    monkeypatch.setenv("SS_TRUST_LOOPBACK", "1")
 
     app = api.app
 
@@ -421,6 +426,8 @@ def test_status_shape(api, tmp_db):
     body = asyncio.run(run())
     assert set(body) == {"version", "services", "counts", "pools", "upstream_1h", "notify_ok",
                          "notify_last_error", "disk_used_pct", "maintenance", "budget_exhausted",
+                         # 维护模式现在有 TTL，状态页要能回答"还有几小时恢复"（v0.2.209）
+                         "maintenance_left_h",
                          # 首页「agent 最后活动 N 分钟前」：口径与 watchdog 规则 3 同一份
                          "agent_last_turn_at", "agent_turn_stale_min",
                          # **主源/备源命中统计**（v0.2.188）：降级时接口照样 200，
@@ -522,7 +529,10 @@ def test_healthz(api):
     assert body["version"] == VERSION
 
 
-def test_spa_fallback_excludes_server_routes(api):
+def test_spa_fallback_excludes_server_routes(api, monkeypatch):
+    # 本机免密默认已关闭（v0.2.209）：这条用例测的是"路由不被 SPA 吃掉"，
+    # 与鉴权无关，所以显式打开，而不是依赖默认行为。
+    monkeypatch.setenv("SS_TRUST_LOOPBACK", "1")
     import asyncio
 
     async def run():

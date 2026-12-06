@@ -30,10 +30,14 @@ def test_login_marks_session_confirmed(api, monkeypatch):
     """本机拿到 session 后，用这个 session 查 status 必须是 `ok: true`。
 
     走的是真实路径：`/auth`（127.0.0.1）→ 下发 session → `/api/auth/status`。
+
+    v0.2.209：loopback 免密不再默认开启，这里显式打开（另有用例锁"默认拒绝"）。
     """
+    monkeypatch.setenv("SS_TRUST_LOOPBACK", "1")
+
     async def run():
         async with api() as client:
-            # 测试客户端默认就是 127.0.0.1，等于"从 SSH 转发进来的本机访问"
+            # 测试客户端默认就是 127.0.0.1；已显式打开 SS_TRUST_LOOPBACK
             page = await client.get("/auth")
             assert page.status_code == 200, page.text
             import re
@@ -71,6 +75,7 @@ def test_login_page_sets_a_usable_session_cookie(api, monkeypatch):
     测试此前全绿，只因为 CI 与 fixture 都不设 `SS_WEB_PASS`，中间件整段放行。
     """
     monkeypatch.setenv("SS_WEB_PASS", "test-pass-123")
+    monkeypatch.setenv("SS_TRUST_LOOPBACK", "1")   # v0.2.209：本机免密需显式开启
 
     import re
 
@@ -94,3 +99,21 @@ def test_login_page_sets_a_usable_session_cookie(api, monkeypatch):
             return got.status_code
 
     assert asyncio.run(run()) == 200
+
+
+def test_loopback_is_not_trusted_by_default(api, monkeypatch):
+    """默认**不允许** loopback 免密（v0.2.209）。
+
+    这条用例是给未来的人看的：`/auth` 只要看到来源是 127.0.0.1 就发 30 天会话，
+    等于"能从本机连上就等于登录"。当前拓扑里公网请求经 cloudflared 转发、
+    源 IP 是容器 IP，走不到这条分支；但只要引入任何一种 loopback 通道
+    （`ports:` 发布、host 网络、本地代理、SSRF、同机进程），它就是整站免密入口。
+    """
+    monkeypatch.delenv("SS_TRUST_LOOPBACK", raising=False)
+
+    async def run():
+        async with api() as client:          # 测试客户端来源就是 127.0.0.1
+            return await client.get("/auth")
+
+    resp = __import__("asyncio").run(run())
+    assert resp.status_code == 403, "loopback 又被默认信任了"

@@ -535,7 +535,14 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     def auth_page(request: Request, token: str | None = None):
         """`/auth` 要么来自 127.0.0.1（SSH 端口转发），要么带一次性 token（经隧道进来）。"""
         client_ip = request.client.host if request.client else ""
-        if client_ip in ("127.0.0.1", "::1"):
+        # **loopback 免密必须显式开启**（v0.2.209，审查发现）：原来任何来源 IP 是
+        # 127.0.0.1 的请求都直接拿到一个 30 天有效的会话 Cookie，等于"能从本机连上
+        # 就等于登录了"。当前拓扑下公网请求经 cloudflared 转发，源 IP 是容器 IP，
+        # 走不到这条分支；但只要引入任何一种 loopback 转发（`ports:` 发布、
+        # `network_mode: host`、本地代理、SSRF、同机进程），它就是整站免密入口。
+        # 现在默认**要求像别人一样带一次性 token**，需要 SSH 端口转发免密时
+        # 显式设 `SS_TRUST_LOOPBACK=1`。
+        if client_ip in ("127.0.0.1", "::1") and os.environ.get("SS_TRUST_LOOPBACK") == "1":
             return _login_response()
         # 用后即焚（pop）：一次性链接被截图/日志泄露后不能再用第二次
         if token:
@@ -705,7 +712,8 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
                       and cached_calendar(c).is_trading_day(
                           int(now.strftime("%Y%m%d"))))
 
-        flag = one_on(c, "SELECT value FROM job_state WHERE name = 'maintenance.flag'")
+        from core.maintenance import is_on as _maintenance_on, remaining_hours as _maint_left
+        maint_on = _maintenance_on(c, clock)
         return {
             # 版本号：给排障脚本与人工核对用（前端目前不读它），
             # 与 `/healthz` 同一个来源 `core/version.py`
@@ -720,7 +728,9 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             "notify_ok": notify_ok,
             "notify_last_error": notify_last_error,
             "disk_used_pct": _disk_used_pct(_data_dir()),
-            "maintenance": bool(flag) and str(flag[0]) == "1",
+            "maintenance": maint_on,
+            # 还有几小时恢复（None = 没开）：有 TTL 才有这个数，前端可据此提示
+            "maintenance_left_h": _maint_left(c, clock),
             "budget_exhausted": budget_exhausted,
             # 前端首页状态栏：`agent_last_turn_at` 为 ISO 串，`agent_turn_stale_min`
             # 是「距今多少分钟」（与 watchdog 规则 3 的 15 分钟阈值同一口径）

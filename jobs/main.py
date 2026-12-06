@@ -506,6 +506,21 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             # 不写源库，本来就不需要写锁。
             with _write_lock(loops):
                 dispatcher.alert("backup", "备份失败或完整性校验未通过", "P0")
+            return
+        # **备份和库在同一块盘上，要说出来**（v0.2.209）：AGENTS.md §8 要求
+        # 备份独立卷，这台机器只有一块盘，做不到。但"做不到"和"不知道"是两件事——
+        # 同盘意味着一次盘故障/一次写满/一次误删 `data/` 会把库和备份一起带走。
+        # 每次备份成功都判一次，靠 dispatcher 自带的 30 分钟去重，不刷屏。
+        if path is not None and dispatcher is not None:
+            from jobs.backup import backup_on_same_device
+            same = backup_on_same_device(Path(data_dir))
+            if same:
+                with _write_lock(loops):
+                    dispatcher.alert(
+                        "backup_same_disk",
+                        "备份与生产库在同一块盘上：盘故障或误删 data/ 会同时失去两者。"
+                        "AGENTS.md §8 要求备份独立卷，本机只有一块盘。",
+                        "P2")
 
     def gap_heal_job():
         """**自动补 `gap_pending` 里的缺口**（v0.2.183）。
@@ -1268,10 +1283,17 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
     return out
 
 
-def maintenance_on(conn) -> bool:
-    """维护模式：`job_state('maintenance.flag') == '1'` 时跳过全部告警。"""
-    row = conn.execute("SELECT value FROM job_state WHERE name='maintenance.flag'").fetchone()
-    return bool(row) and str(row[0]) == "1"
+def maintenance_on(conn, clock=None) -> bool:
+    """维护模式是否生效（**带 TTL**，判定统一在 `core/maintenance.py`）。
+
+    v0.2.209：原来只看 `flag == '1'`，置位后忘清就是无限期静默；现在没有
+    `until` 的老标记会被补一个 6 小时 TTL，到期自动恢复告警。
+    """
+    from core.maintenance import is_on
+    if clock is None:
+        from core.clock import SystemClock
+        clock = SystemClock()
+    return is_on(conn, clock)
 
 
 def _warn_if_placeholder_config(cfg) -> None:  # pragma: no cover - 进程入口

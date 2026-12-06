@@ -24,6 +24,14 @@ STALE_S = 120                  # 心跳超过这么久没更新 → 判死
 CHECK_EVERY_S = 30             # 与 api/main.py 的调度周期一致
 REPEAT_S = 1800                # 同类告警 30 分钟内不重复
 AGENT_TURN_STALE_S = 15 * 60   # agent_turn 超过 15 分钟没有新行 → 调度卡死（规则 3）
+#: **非交易时段的判死阈值**（v0.2.209）。盘中用 STALE_S=120 秒，因为 tick 每秒在跑、
+#: 心跳理应 30 秒一刷；夜里没有 tick，心跳仍是 30 秒一刷，但没必要用 2 分钟这么紧——
+#: 放宽到 30 分钟，只回答一个问题：**jobs 这个容器还活着吗**。
+#:
+#: 为什么必须在非交易时段也看：2026-11-24 那次备份丢失、以及夜里的重启事故，
+#: 全都发生在 `in_watch_window()` 之外。原来的行为是"非盘中直接 return []"，
+#: 等于每天十几个小时里，唯一会喊的人（api）主动闭眼。
+OFFHOURS_STALE_S = 30 * 60
 #: 回合数暴增的判据：滚动一小时内超过这么多个回合就报（规则 5）。
 #:
 #: 这个值改过两次，两次都是**样本选错了**，记下来免得再犯：
@@ -82,13 +90,24 @@ def in_watch_window(now: datetime) -> bool:
 def check(conn, clock, dispatcher, *, cfg=None, agent_turn_stale_min: int | None = None) -> list[str]:
     """返回本次判定出的告警种类（已发出）。顺序恒为 `agent_down` → `jobs_down`。"""
     # ① 维护模式：回填/备份/演练期间一律不判
-    flag = conn.execute("SELECT value FROM job_state WHERE name = 'maintenance.flag'").fetchone()
-    if flag is not None and str(flag[0]) == "1":
+    from core.maintenance import is_on as _maintenance_on
+    if _maintenance_on(conn, clock):
         return []
 
     now = clock.now()
     if not in_watch_window(now):
-        return []
+        # **非盘中不再直接闭眼**（v0.2.209）：只做一条最粗的活性判断——
+        # jobs 心跳还在不在。超时阈值放宽到 30 分钟，误报概率极低；
+        # 而"整个容器夜里死了没人知道"是这个系统最贵的一种静默失败。
+        fired: list[str] = []
+        jobs_beat = _beat(conn, "jobs")
+        jobs_age = _age_s(jobs_beat, now)
+        if (jobs_age is not None and jobs_age > OFFHOURS_STALE_S
+                and _alert(conn, clock, dispatcher, "jobs_down",
+                           f"jobs 心跳已 {int(jobs_age // 60)} 分钟未更新（非交易时段）",
+                           now)):
+            fired.append("jobs_down")
+        return fired
     try:
         if not TradingCalendar(conn).is_trading_day(clock.today()):
             return []

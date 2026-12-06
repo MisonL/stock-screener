@@ -79,17 +79,34 @@ def test_both_stale_returns_two(conn):
     assert set(fired) == {"agent_down", "jobs_down"}
 
 
-def test_no_alert_at_night(conn):
+def test_night_alerts_only_when_jobs_really_dead(conn):
+    """**夜里不再一律闭眼**（v0.2.209）。
+
+    2026-11-24 的备份丢失和夜里的重启事故全发生在 `in_watch_window()` 之外，
+    原来的行为是"非盘中直接 return []"——每天十几个小时里唯一会喊的人主动闭眼。
+    现在非盘中只做一条最粗的判断：jobs 心跳超过 30 分钟没更新就报。
+    这里心跳 9999 秒 = 真的死了，必须报。
+    """
     set_beat(conn, "jobs", 9999)
     set_beat(conn, "agent", 9999)
     fired, _ = run(conn, FixedClock(datetime(2026, 10, 30, 23, 0, tzinfo=SH)))
+    assert fired == ["jobs_down"], "jobs 心跳两小时没更新，夜里也不报"
+
+
+def test_night_is_quiet_when_jobs_alive(conn):
+    """夜里心跳正常就**不许吵**——放宽阈值就是为了不制造夜间误报。"""
+    night = FixedClock(datetime(2026, 10, 30, 23, 0, tzinfo=SH))
+    # 心跳要按**同一个时钟**写，否则算出来的年龄是 13 小时而不是 1 分钟
+    set_beat(conn, "jobs", 60, clock=night)
+    set_beat(conn, "agent", 60, clock=night)
+    fired, _ = run(conn, night)
     assert fired == []
 
 
-def test_no_alert_outside_watch_window(conn):
+def test_lunch_break_alerts_only_when_jobs_really_dead(conn):
     set_beat(conn, "jobs", 9999)
-    fired, _ = run(conn, FixedClock(datetime(2026, 10, 30, 12, 0, tzinfo=SH)))   # 午休
-    assert fired == []
+    fired, _ = run(conn, FixedClock(datetime(2026, 10, 30, 12, 0, tzinfo=SH)))
+    assert fired == ["jobs_down"]
 
 
 def test_no_alert_on_non_trading_day(conn):

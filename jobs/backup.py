@@ -66,6 +66,23 @@ BACKUP_DISK_TIGHT_PCT = 80.0
 BACKUP_KEEP_TIGHT = 3
 
 
+def backup_on_same_device(data_dir: Path) -> bool | None:
+    """备份目录与生产库是否在同一块设备上。判断不了返回 `None`，**不猜**。
+
+    AGENTS.md §8 明确要求「备份放独立卷」，本机只有一块盘（`/dev/sda2`），
+    物理上做不到。做不到不代表可以不知道：同盘时一次 `rm -rf data/`、
+    一次盘故障、一次写满，库和 5 份备份**一起没**。
+    所以这里只负责"说出来"，让告警和状态页能回答这个问题。
+    """
+    try:
+        root = Path(data_dir).resolve()
+        out = (root / "backups")
+        out.mkdir(parents=True, exist_ok=True)
+        return root.stat().st_dev == out.stat().st_dev
+    except OSError:
+        return None
+
+
 def effective_keep(default: int = BACKUP_KEEP, disk_pct: float | None = None) -> int:
     """按磁盘水位决定这次留几份。读不到水位就按默认值，**不猜**。"""
     if disk_pct is None:

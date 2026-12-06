@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+### 清掉两个从未被 import 的依赖
+
+- **`pandas` 与 `tqdm` 从 `requirements.txt` 移除**。全仓（含 `tests/`）搜不到任何
+  `import pandas` / `import tqdm`，它们只是历史遗留的闭包条目；pandas 安装后约
+  100 MB，是镜像里最大的一块无用依赖。CI 的 `npm`/`pip` 门禁与认证基础库都没动。
+- 验证方式：部署后用新镜像重跑全量测试，而不是只凭"搜不到引用"下结论。
+
+## [Unreleased]
+
 ## [0.2.210] - 2026-12-06
 
 ### 修正 0.2.209 引入的登录自锁

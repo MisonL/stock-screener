@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.2.211] - 2026-12-06
+
 ### 清掉两个从未被 import 的依赖
 
 - **`pandas` 与 `tqdm` 从 `requirements.txt` 移除**。全仓（含 `tests/`）搜不到任何

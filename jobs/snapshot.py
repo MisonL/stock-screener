@@ -118,6 +118,9 @@ def make_recorder(conn, clock, lock=None):
     return _record
 
 
+log = logging.getLogger(__name__)
+
+
 class SnapshotLoops:
     """三个快照循环。`poll(scope, now)` 是可单独调用的单次入口（测试与线程都走它）。"""
 
@@ -168,8 +171,13 @@ class SnapshotLoops:
                 self._poll_market(now)
             else:
                 raise ValueError(scope)
-        except Exception:                      # noqa: BLE001 —— 单次失败不能让循环线程死掉
+        except Exception as exc:               # noqa: BLE001 —— 单次失败不能让循环线程死掉
+            # **失败必须留下日志**（v0.2.212）：原来这里只计数、一声不响，
+            # 连续 60 秒才由 `_note_failure` 发 P0。于是"间歇性失败"（失败 30 秒、
+            # 恢复、再失败）**既不会告警也不会留下任何痕迹**——3 点被叫起来时，
+            # 日志里查不到它发生过。同文件记账那条已经立过同样的规矩。
             self._note_failure(scope, now)
+            self._log_failure(scope, now, exc)
             return False
         self._fails[scope] = 0
         self._fail_since[scope] = None
@@ -184,6 +192,22 @@ class SnapshotLoops:
         if n >= 3:
             base = min(base * (2 ** (n - 2)), MAX_INTERVAL)
         return base
+
+    def _log_failure(self, scope: str, now: datetime, exc: BaseException) -> None:
+        """每次失败都记，但不刷屏：第 1 次详细记（带栈），之后每 10 次记一条。
+
+        带上排障真正要的四个数：哪个 scope、连续第几次、已经持续多久、
+        `err` 的类型与原文。`interval()` 也会说出来——那是"下次多久重试"。
+        """
+        n = self._fails.get(scope, 0)
+        if n != 1 and n % 10 != 0:
+            return
+        since = self._fail_since.get(scope) or now
+        secs = int((now - since).total_seconds())
+        log.warning(
+            "快照轮询失败 scope=%s 连续=%d 已持续=%ds 下次 %ds 后重试 err=%s: %s",
+            scope, n, secs, self.interval(scope, now), type(exc).__name__, exc,
+            exc_info=(n == 1))
 
     def _note_failure(self, scope: str, now: datetime) -> None:
         self._fails[scope] += 1
@@ -318,6 +342,10 @@ class SnapshotLoops:
                 if self._in_session(now):
                     self.poll(scope, now)
             except Exception as exc:              # noqa: BLE001 —— 线程不能死
+                # 线程级异常是"这个 scope 彻底不跑了"，必须留栈，否则只剩一条
+                # 200 字的告警文案，根因全丢
+                log.error("快照线程异常退出本轮 scope=%s err=%s: %s",
+                          scope, type(exc).__name__, exc, exc_info=True)
                 if self.on_alert is not None:
                     self.on_alert("snapshot_crash", f"{scope} 循环异常：{exc}"[:200], "P0")
             self._stop.wait(self.interval(scope, self.clock.now()))

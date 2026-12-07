@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from api import watchdog
 from api.watchdog import check, in_watch_window
 from core.clock import FixedClock, SH
 from core.db import connect, migrate
@@ -634,3 +635,54 @@ def test_margin_probe_ignores_the_chat_pool(conn):
     fired = w.check(conn, clock, Disp())
     assert "budget_under_reserved" in fired, (
         f"agent 池 26 条都是 0.95 却被 chat 池的 0.1 稀释掉了：探针会永久沉默（{fired}）")
+
+
+# ---- 「未来时间戳」不能把判定静音（v0.2.212）--------------------------------
+#
+# 这些查询原来没有 `ts <= now` 上界。只要表里有一条未来时间戳的行
+# （容器间时钟偏移、回放/回填导入、手工插数据），`max(ts)` 就指向未来，
+# `now - ts` 变负数 —— "很久没有回合"永远不成立，agent 真卡死也不报。
+# 这类错误**不会抛异常**，只会让告警静默，属于最贵的一种。
+
+
+def _turn(conn, ts, decision):
+    conn.execute(
+        "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision, why, fallback,"
+        " market) VALUES (?,?,?,?,?,?,?,?)",
+        (ts.isoformat(), "alarm", "", 1, decision, "", "", "cn_main"))
+    conn.commit()
+
+
+def test_future_turn_row_does_not_silence_stalled(conn):
+    """一条未来时间的回合行，不能让「20 分钟没有回合」判定失效。"""
+    now = FixedClock(datetime(2026, 10, 30, 10, 30, tzinfo=SH))
+    _turn(conn, now.now() - timedelta(minutes=20), "silent")
+    _turn(conn, now.now() + timedelta(hours=3), "silent")      # 未来行
+
+    age = watchdog._last_turn_age(conn, now.now(), first_check=now.now() - timedelta(days=1))
+    assert age is not None and age > 15 * 60, f"未来行把龄算成了 {age} 秒"
+
+
+def _cfg(consecutive=3, minutes=10):
+    """最小假配置：真配置是只读的 FrozenDict，改不动，也不该为一条用例去改它。"""
+    return SimpleNamespace(agent=SimpleNamespace(
+        llm_down=SimpleNamespace(consecutive=consecutive, minutes=minutes)))
+
+
+def test_future_turn_row_does_not_break_llm_down(conn):
+    """未来行不能把 llm_down 的失败计数带偏（既不能误报，也不能漏报）。"""
+    now = FixedClock(datetime(2026, 10, 30, 10, 30, tzinfo=SH))
+    # 三条失败都在窗口内（8/7/6 分钟前），避免撞上"陈年旧账"那道保护
+    for i in range(3):
+        _turn(conn, now.now() - timedelta(minutes=8 - i), "timeout")
+    _turn(conn, now.now() + timedelta(hours=2), "speak")       # 未来"成功"
+
+    assert watchdog._llm_down(conn, _cfg(), now.now()) is True, "未来行把连续失败洗白了"
+
+
+def test_llm_down_config_typo_does_not_pin_p0(conn):
+    """`consecutive=0` 这种笔误不能变成持续 P0 误报。"""
+    now = FixedClock(datetime(2026, 10, 30, 10, 30, tzinfo=SH))
+    for i in range(3):
+        _turn(conn, now.now() - timedelta(minutes=5 - i), "timeout")
+    assert watchdog._llm_down(conn, _cfg(consecutive=0), now.now()) is False

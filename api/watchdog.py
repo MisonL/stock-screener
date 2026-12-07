@@ -290,7 +290,12 @@ def _last_turn_age(conn, now: datetime, first_check: datetime | None = None) -> 
     直接用全表 `max(ts)` 会让每个交易日 13:00 首轮就报「100 分钟没有回合」——
     上午的最后一回合本来是正常的，误报会把真故障淹掉。
     """
-    row = conn.execute("SELECT max(ts) FROM agent_turn").fetchone()
+    # **必须带 `ts <= now` 上界**（v0.2.212）：没有上界时，任何一条"未来"时间戳的
+    # 行（容器间时钟偏移、回放/回填导入、手工插数据）都会让 `max(ts)` 指向未来，
+    # `now - ts` 变负数 → "很久没有回合"永远不成立 → agent 真卡死了也不报。
+    # 同文件 173/190 的 churn 查询早就写了上界，这里三处漏了。
+    row = conn.execute("SELECT max(ts) FROM agent_turn WHERE ts <= ?",
+                       (now.isoformat(),)).fetchone()
     if not row or not row[0]:
         # 从未产生过回合：用启动宽限起点（**不能**退回时段起点，否则启动 15 分钟后
         # 就报「一次回合都没有」，而那可能只是还没到第一个心跳）
@@ -317,8 +322,13 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
         span_min = int(cfg.agent.llm_down.minutes)
     except AttributeError:
         return False
+    # **配置笔误不能变成持续 P0**：`consecutive=0/负数` 时下面 `len(rows) < need`
+    # 永不成立、`any()` 对空集为 False，会直接判定 LLM 不可用并一直报。
+    if need <= 0 or span_min <= 0:
+        return False
     last_ok = conn.execute(
-        "SELECT max(ts) FROM agent_turn WHERE decision IN ('speak','silent')").fetchone()
+        "SELECT max(ts) FROM agent_turn WHERE decision IN ('speak','silent')"
+        " AND ts <= ?", (now.isoformat(),)).fetchone()
     last_ok_at = _aware(last_ok[0]) if last_ok and last_ok[0] else None
     # ② 很久没有成功回合。**`last_ok_at` 为 None 时不能直接跳过**：
     # 「从上线起一次都没成功、只零星失败了两次」正是最该报的情形，
@@ -343,7 +353,8 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
         # 故障持续得越久，`now - base` 越大，门槛只会更容易满足，不会反转。
         fault_start = conn.execute(
             "SELECT min(ts) FROM agent_turn WHERE decision IN ('timeout','error')"
-            " AND ts >= ?", (last_ok_at.isoformat() if last_ok_at else "",)).fetchone()
+            " AND ts >= ? AND ts <= ?",
+            (last_ok_at.isoformat() if last_ok_at else "", now.isoformat())).fetchone()
         base = _aware(fault_start[0]) if fault_start and fault_start[0] else None
         if base is None:
             return False                     # 从没有过失败：不判 llm_down
@@ -354,13 +365,14 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
         base = max(base, window_start)
     if base is not None and (now - base).total_seconds() >= span_min * 60:
         failed_since = conn.execute(
-            "SELECT count(*) FROM agent_turn WHERE decision IN ('timeout','error') AND ts >= ?",
-            (base.isoformat(),)).fetchone()[0]
+            "SELECT count(*) FROM agent_turn WHERE decision IN ('timeout','error')"
+            " AND ts >= ? AND ts <= ?", (base.isoformat(), now.isoformat())).fetchone()[0]
         if failed_since:
             return True
     # ① 连续失败
     rows = conn.execute(
-        "SELECT ts, decision FROM agent_turn ORDER BY id DESC LIMIT ?", (need,)).fetchall()
+        "SELECT ts, decision FROM agent_turn WHERE ts <= ? ORDER BY id DESC LIMIT ?",
+        (now.isoformat(), need)).fetchall()
     if len(rows) < need:
         return False
     if any(r[1] not in ("timeout", "error") for r in rows):

@@ -473,7 +473,9 @@ class AgentMain:
                 # 同一文件里的 `_answer_missed_alarms` 写的是正确版本，照抄即可。
                 seq = pusher.agent_note(
                     _give_up_decision(reason, n, self._dropped_events() if reason == "额度不足" else 0),
-                    None, None, None, exempt_from_total_cap=True, critical=True)
+                    None, None, None, exempt_from_total_cap=True,
+                exempt_from_channel_b_cap=True,
+                critical=True)
                 if not seq:
                     continue                # 没发出去：不写键，下一轮重试
                 self.deps.conn.execute(
@@ -663,7 +665,9 @@ class AgentMain:
                     f" channel_b_daily_cap。")
             decision = TurnDecision(kind="speak", speak=True, level="P2", body=body)
             seq = pusher.agent_note(decision, None, None, None,
-                                    exempt_from_total_cap=True, critical=True)
+                                    exempt_from_total_cap=True,
+                exempt_from_channel_b_cap=True,
+                critical=True)
             if not seq:
                 return                            # 没发出去：不写键，下次被挡时再试
             with self.deps.conn:
@@ -991,7 +995,9 @@ class AgentMain:
         # 在通道 B 日上限、ntfy 失败等情况下返回 `None`。原来忽略返回值就把
         # 当天所有 pending 关掉——用户什么都没收到，库里却记成"已补答"。
         seq = pusher.agent_note(decision, None, None, None,
-                                exempt_from_total_cap=True, critical=True)
+                                exempt_from_total_cap=True,
+                exempt_from_channel_b_cap=True,
+                critical=True)
         if not seq:
             return "wait"                # 保留 pending，下一轮重试
         # **只关「确实被这条补答答到」的闹钟**（v0.2.163）：正文最多点名 6 只，

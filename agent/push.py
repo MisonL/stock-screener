@@ -284,6 +284,7 @@ class AgentPusher:
 
     def agent_note(self, decision, grounded, code: str | None = None,
                    target: str | None = None, *, exempt_from_total_cap: bool = False,
+                   exempt_from_channel_b_cap: bool = False,
                    critical: bool = False) -> str | None:
         """通道 B 便签。
 
@@ -333,7 +334,18 @@ class AgentPusher:
             # "今天最该说的那条"永久挡死。
             extra = int(getattr(self.cfg.agent, "channel_b_critical_extra",
                                  _CRITICAL_EXTRA_DEFAULT) or 0)
-            if used_b >= cap + (extra if critical else 0):
+            # **运维性通知要能穿透通道 B 上限**（v0.2.223）：`exempt_from_total_cap`
+            # 只豁免 `notify.daily_cap`（推送总上限），**不豁免通道 B 的 15 条**。
+            # 2026-12-07 的后果很具体：15 条 + 3 条 critical 额外额度在白天用光，
+            # 收盘清扫那条「N 条回访没跑成」的豁免通知被这里挡下 → `agent_note`
+            # 返回 None → 清扫永远 "wait" → `agent_close` 标记不写 → 无限重试，
+            # 用户既没等到收盘补答，也永远等不到那句说明。
+            # 同一道闸还挡住了「额度已用满」这条提示本身——最需要它的时候正好发不出去。
+            #
+            # 这类通知按设计**每天各至多一条**（`_flush_give_up` / 收盘清扫 /
+            # 满额提示），不存在刷屏风险；挡掉它们只会把故障变成静默。
+            if (not exempt_from_channel_b_cap
+                    and used_b >= cap + (extra if critical else 0)):
                 # **超限时只写 agent_turn，不写 push_log**：写 suppressed 行会污染 seq 计数
                 conn.rollback()
                 self._audit_cap("通道 B 日上限")

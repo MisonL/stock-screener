@@ -10,7 +10,7 @@
 每次约 14.4k 输入 + 312 输出 token。
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -129,7 +129,10 @@ def test_alarm_skip_must_not_flood_agent_turn(conn):
     # **计数键必须与心跳区分**：闹钟是轮询次数，不是省下的模型调用次数。
     got = conn.execute(
         "SELECT value FROM job_state WHERE name='agent.cap_skip.alarm_ticks.20261201'").fetchone()
-    assert got is not None and int(got[0]) == 50
+    # v0.2.213：计数改为**有界缓冲**（每 20 次或每 60 秒落库），所以不再逐次精确。
+    # 50 次轮询 = 首写 1 + 第 21 次写 20 + 第 41 次写 20 = 41，余 9 次仍在缓冲里。
+    # 这条用例真正要钉的是上面 `agent_turn` 必须为 0 行；计数只要求"量级不失真"。
+    assert got is not None and 41 <= int(got[0]) <= 50, f"量级失真：{got}"
     hb = conn.execute(
         "SELECT value FROM job_state WHERE name='agent.cap_skip.heartbeat.20261201'").fetchone()
     assert hb is None, '闹钟轮询不该计进心跳的省下调用计数'
@@ -151,3 +154,58 @@ def test_alarm_skip_uses_count_only_in_source():
     i = src.index('wake_kind="alarm", count_only=True')
     j = src.index("_channel_b_full()")
     assert i > j, "闹钟的 cap_skip 调用点不在闸门之后"
+
+
+def test_cap_skip_counter_is_bounded_but_not_inflated(conn):
+    """计数改为**有界缓冲**（v0.2.213）：每 20 次或每 60 秒落库一次。
+
+    实测每次 UPSERT 2.31 ms，闹钟 2 秒轮询在额度满时全天要写约 10800 次
+    = 25 秒的共享写锁时间 + 一万个事务。这个键唯一的消费者是回访文案里的
+    「被额度挡住」，只需要"被挡过"和量级，不需要 2 秒精度。
+
+    所以契约变成：**不多报、不漏报超过一个缓冲窗口**。这里钉住三条：
+    首调用立刻可见；60 次轮询最多 60 次、且至少落库 3 次（1 + 20 + 40）；
+    绝不允许把没发生的次数写进去。
+    """
+    b = _boss(conn, cap=1)
+    _note(conn, "a")
+    now = b.clock.now()
+    for _ in range(60):
+        b._record_cap_skip(now, wake_kind="alarm", count_only=True)
+    got = conn.execute(
+        "SELECT value FROM job_state WHERE name='agent.cap_skip.alarm_ticks.20261201'").fetchone()
+    assert got is not None, "首调用就该落一条，让「被挡过」马上可见"
+    n = int(got[0])
+    assert 1 <= n <= 60, f"计数越界：{n}"
+    assert n >= 41, f"落库次数太少（{n}），量级已经失真"
+
+
+def test_cap_skip_never_overcounts(conn):
+    """**不许虚报**：只调了 3 次，就不能写出大于 3 的数。"""
+    b = _boss(conn, cap=1)
+    _note(conn, "a")
+    for _ in range(3):
+        b._record_cap_skip(b.clock.now(), wake_kind="alarm", count_only=True)
+    got = conn.execute(
+        "SELECT value FROM job_state WHERE name='agent.cap_skip.alarm_ticks.20261201'").fetchone()
+    assert int(got[0]) <= 3
+
+
+def test_cap_skip_flushes_after_time_gap(conn):
+    """超过 60 秒没落库就必须把攒下的写进去，不能让计数只留在内存里。"""
+    b = _boss(conn, cap=1)
+    _note(conn, "a")
+    t0 = b.clock.now()
+    for _ in range(5):
+        b._record_cap_skip(t0, wake_kind="alarm", count_only=True)
+    first = int(conn.execute(
+        "SELECT value FROM job_state WHERE name='agent.cap_skip.alarm_ticks.20261201'"
+    ).fetchone()[0])
+    assert first == 1, "5 次里只该落 1 次（其余在缓冲窗口内）"
+    # 本地 `_Clock` 没有 advance，直接推进内部时刻
+    b.clock._when = t0 + timedelta(seconds=61)
+    b._record_cap_skip(b.clock.now(), wake_kind="alarm", count_only=True)
+    second = int(conn.execute(
+        "SELECT value FROM job_state WHERE name='agent.cap_skip.alarm_ticks.20261201'"
+    ).fetchone()[0])
+    assert second == 6, f"跨过 60 秒后应把攒下的 5 次一起落库，实得 {second}"

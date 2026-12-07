@@ -214,8 +214,26 @@ def _turn_budget(cfg, section: str, rounds_default: int, deadline_default: float
 
 
 class AgentMain:
+    #: 通道 B 已满时的计数**最多每 60 秒落库一次**（v0.2.213）。
+    #:
+    #: 闹钟是 2 秒轮询：额度满时每轮都会调 `_record_cap_skip`。原来每次都
+    #: 单独 UPSERT + commit，实测 **2.31 ms/次**，全天约 10800 次 = **25 秒**
+    #: 的共享写锁时间，外加一万个事务。2026-12-07 实测没撞锁，但这是纯浪费：
+    #: 这个计数唯一的消费者只需要"被挡过"和粗粒度次数，不需要 2 秒精度。
+    CAP_FLUSH_S = 60
+    #: 攒够这么多次也立刻落库（不必等 60 秒）：保证"被挡过"这件事在
+    #: 连续被挡时也能尽快反映到库，同时把写入量从"每次一条"降到"每 20 条一条"。
+    #:
+    #: 代价是**计数不再逐次精确**（最多 19 次还在内存里没落库）。这是有意的：
+    #: 这个键唯一的消费者是回访文案里的"被额度挡住"，它只需要"被挡过"和
+    #: 量级，不需要 2 秒精度。首调用仍立即写一次，所以"是否被挡"永远马上可见。
+    CAP_FLUSH_COUNT = 20
+
     def __init__(self, deps, clock=None):
         self.deps = deps
+        # 攒够或超时再落库（key -> 待写增量 / 上次落库时刻）
+        self._cap_buf: dict[str, int] = {}
+        self._cap_last: dict[str, datetime] = {}
         self.clock = clock or SystemClock()
         self.attention = AttentionLayer(deps.conn, deps.cfg, self.clock)
         # 进程启动时集中读一次；运行中改 YAML 不会偷偷切换「是否允许花钱/推送」。
@@ -612,6 +630,26 @@ class AgentMain:
         """
         day = self.clock.today()
         try:
+            counter = ("agent.cap_skip.alarm_ticks" if count_only
+                       else "agent.cap_skip.heartbeat")
+            key = f"{counter}.{day}"
+            # **计数攒着写**（v0.2.213）：见 CAP_FLUSH_S 那段注释。
+            # 用 `getattr` 兜底：仓库里的测试用 `AgentMain.__new__` 造对象，
+            # 不走 `__init__`，直接取属性会 AttributeError。
+            buf = getattr(self, "_cap_buf", None)
+            if buf is None:
+                buf = self._cap_buf = {}
+            stamps = getattr(self, "_cap_last", None)
+            if stamps is None:
+                stamps = self._cap_last = {}
+            buf[key] = buf.get(key, 0) + 1
+            last = stamps.get(key)
+            if (last is not None
+                    and buf[key] < self.CAP_FLUSH_COUNT
+                    and (now - last).total_seconds() < self.CAP_FLUSH_S):
+                return                    # 攒着，别 2 秒写一次共享连接
+            delta = buf.pop(key)
+            stamps[key] = now
             with self.deps.conn:
                 if not count_only:
                     self.deps.conn.execute(
@@ -622,13 +660,11 @@ class AgentMain:
                 # **两个计数必须分开命名**（v0.2.191）：心跳的一次跳过 = 省下一次
                 # 模型调用；闹钟是 2 秒轮询，一次跳过只是"这一轮没跑"。
                 # 混在一个键里会让人以为省了 200 多次调用，实际大部分是轮询次数。
-                counter = ("agent.cap_skip.alarm_ticks" if count_only
-                           else "agent.cap_skip.heartbeat")
                 self.deps.conn.execute(
-                    "INSERT INTO job_state(name, value) VALUES (?, '1')"
+                    "INSERT INTO job_state(name, value) VALUES (?, ?)"
                     " ON CONFLICT(name) DO UPDATE SET"
-                    " value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
-                    (f"{counter}.{day}",))
+                    " value = CAST(CAST(value AS INTEGER) + ? AS TEXT)",
+                    (key, str(delta), delta))
         except Exception:                              # noqa: BLE001
             logging.getLogger("agent").warning("记录通道B已满跳过失败", exc_info=True)
 

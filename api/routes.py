@@ -776,10 +776,20 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         root = _dist.resolve()
         if (full_path and root.is_dir() and asset.is_file()
                 and asset.is_relative_to(root)):
-            return FileResponse(asset)
+            # **缓存策略**（v0.2.216）：构建产物文件名带内容哈希（vite 的
+            # `index-sRSvQdj1.js`），内容一变名字就变，所以可以永久缓存；
+            # `web/dist/assets/` 之外的文件（favicon 之类）保持每次校验。
+            #
+            # SPA 壳必须 `no-cache`：原来完全不给 Cache-Control，浏览器会**启发式**
+            # 缓存 index.html——发版后旧 HTML 指向已被删除的 JS，页面白屏直到用户
+            # 手动硬刷新。这是 SPA 最经典的发版事故，靠"用户知道要刷新"兜不住。
+            if asset.is_relative_to(root / "assets"):
+                return FileResponse(asset, headers={
+                    "Cache-Control": "public, max-age=31536000, immutable"})
+            return FileResponse(asset, headers={"Cache-Control": "no-cache"})
         index = _dist / "index.html"
         if index.exists():
-            return FileResponse(index)
+            return FileResponse(index, headers={"Cache-Control": "no-cache"})
         raise HTTPException(status_code=404, detail="前端产物不存在")
 
 

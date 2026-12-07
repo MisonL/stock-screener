@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+### 静态资源缓存：修掉发版白屏，顺带省掉重复下载
+
+原来 `FileResponse` 完全不带 `Cache-Control`：
+
+- 文件名带内容哈希的 `assets/index-<hash>.js`（60 KB）每次都要重新校验；
+- 更糟的是 `index.html` 会被浏览器**启发式缓存**——发版后旧 HTML 指向已被删除的
+  JS，页面白屏，直到用户手动硬刷新。这是 SPA 最经典的发版事故。
+
+现在：`assets/` 下的哈希文件 `public, max-age=31536000, immutable`；
+SPA 壳与其余静态文件 `no-cache`（每次校验，靠 ETag 走 304）。
+
+新增 3 条用例（哈希资源永久缓存、SPA 壳必须校验、非哈希文件不永久缓存），
+用临时 dist 目录验证（dev 镜像里没有 `web/dist`）。
+故障注入：退回无缓存头，两条用例立刻变红。后端 **1829 passed, 3 skipped**。
+
+## [Unreleased]
+
 ## [0.2.215] - 2026-12-07
 
 ### 通道 B 名额不再在开盘几分钟内烧光

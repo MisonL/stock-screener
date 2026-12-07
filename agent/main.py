@@ -1134,6 +1134,30 @@ class AgentMain:
         except Exception:                              # noqa: BLE001 —— 判不了就是"不是"
             return False
 
+    def _maybe_close_sweep(self, now) -> None:
+        """该收尾就收尾——**在"醒着"和"睡着"两条路径上都要调**（v0.2.222）。
+
+        2026-12-07 的生产现场：通道 B 在 09:2x 就用满，闹钟按设计**不认领**、
+        留在 `pending`；而 `should_wake()` 看到"有到期闹钟"就一直返回 True。
+        收盘清扫只写在 `run()` 的「不醒」分支里，于是**永远轮不到它**：
+
+        - 56 条当日闹钟全部停在 `pending`；
+        - `review.missed_alarms.20261207` 没写，`agent_close.20261207` 没写；
+        - 用户整个下午没有推送，也没有收到"这些回访没跑成"的说明。
+
+        一句话：**通道 B 满会锁死"报告这件事"的机制本身**。所以把它提到两条路径
+        都能走到的地方，并且和 `_close_done` 一样保持"没成功就下一轮重试"。
+
+        这个方法自己不抛：收盘清扫失败不该拖死主循环。
+        """
+        if now.hour < 15 or not self._is_trading_day(now) or self._close_done():
+            return
+        try:
+            if self.close_sweep():
+                self._mark_close_done()
+        except Exception:                          # noqa: BLE001 —— 下一轮重试
+            logging.getLogger("agent").warning("收盘清扫失败（下一轮重试）", exc_info=True)
+
     def _close_done(self) -> bool:
         """今天收尾做完了没。**只读**，不再顺手把标记写上（v0.2.163）。
 
@@ -1161,6 +1185,10 @@ class AgentMain:
             self._open_attempts = 0
         if self.next_heartbeat_at is None:
             self.next_heartbeat_at = next_heartbeat(now, self._hb)
+
+        # **醒着也要检查收尾**（v0.2.222）：通道 B 满导致闹钟一直"到期未跑"时，
+        # 主循环会永远停在醒着的分支，睡着的分支里的收盘清扫就再也走不到。
+        self._maybe_close_sweep(now)
 
         # **`poll()` 必须包住**（v0.2.95 修的 M2）：它排在心跳推进与闹钟循环**之前**，
         # 而且内部 `if not events: return []` 会提前返回。它一旦抛异常
@@ -1410,9 +1438,7 @@ class AgentMain:
                 # `agent_close.<日>`——生产里 20261121/22/28/29 四个周末日全有标记，
                 # 每次都在白烧一轮（`eod` 那边自己是按交易日跳过的，这里漏了）。
                 # 一旦某个周末模型真的开口，就会在非交易日推送分析。
-                if now.hour >= 15 and self._is_trading_day(now) and not self._close_done():
-                    if self.close_sweep():
-                        self._mark_close_done()
+                self._maybe_close_sweep(now)
                 time.sleep(SLEEP_OUT_OF_SESSION_S)
                 continue
             try:

@@ -35,25 +35,33 @@ def test_unreadable_calendar_fails_closed(conn):
 
 
 def test_source_has_the_gate():
-    """**结构化守卫**：`run()` 里调用 `close_sweep` 的那个 `if` 必须同时
-    检查交易日。
+    """**结构化守卫**：调用 `close_sweep` 的那个 `if` 必须同时检查交易日。
 
-    这里不跑 `run()`（死循环），改用 AST 精确断言条件里出现过
-    `_is_trading_day`——比字符串包含可靠：把调用注释掉、改名、或者把
-    `and` 换成 `or` 之外的删改都会让它红。
+    v0.2.222 起这段从 `run()` 挪进了 `_maybe_close_sweep()`（通道 B 满时
+    主循环一直"醒着"，睡着的分支永远轮不到）。守卫跟着挪，判据不变：
+    这些分支的条件里必须出现过 `_is_trading_day`。
+
+    这里不跑死循环，改用 AST 精确断言——比字符串包含可靠：把调用注释掉、
+    改名都会让它红。
     """
     import ast
     import pathlib
 
     tree = ast.parse(pathlib.Path("agent/main.py").read_text(encoding="utf-8"))
-    run = next(n for n in ast.walk(tree)
-               if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "run")
-    # `close_sweep` 在**内层** if 里，交易日闸在外层——所以要看"包含 close_sweep
-    # 的那段代码"整体，而不是只看最内层的 test（第一版就是这么写错的）。
-    containing = [
-        n for n in ast.walk(run)
-        if isinstance(n, ast.If) and "close_sweep" in ast.unparse(n)
-    ]
-    assert containing, "run() 里找不到 close_sweep 的分支"
-    assert any("_is_trading_day" in ast.unparse(n.test) for n in containing), (
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+              and n.name == "_maybe_close_sweep")
+    body = ast.unparse(fn)
+    assert "close_sweep" in body, "_maybe_close_sweep() 没有调用 close_sweep"
+    # 交易日闸现在写成**前置 return**（`if ... _is_trading_day ... return`），
+    # 不再是包裹 close_sweep 的外层 if，所以按"函数里有没有这个判据"来看。
+    guards = [n for n in ast.walk(fn)
+              if isinstance(n, ast.If) and "_is_trading_day" in ast.unparse(n.test)]
+    assert guards, (
         "收盘收尾没有交易日闸：周末会白烧预算并写 agent_close.<非交易日>")
+
+    # 而且这两条路径都要真的调到它（否则守卫存在但没人经过）
+    for name in ("run", "_once"):
+        caller = next(n for n in ast.walk(tree)
+                      if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name)
+        assert "_maybe_close_sweep" in ast.unparse(caller), f"{name}() 没有调用收盘清扫"

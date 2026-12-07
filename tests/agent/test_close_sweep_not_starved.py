@@ -1,0 +1,121 @@
+"""通道 B 满不能锁死"报告这件事"的机制本身（v0.2.222）。
+
+2026-12-07 生产现场：
+- 15 条通道 B 名额在 09:2x 用光；
+- 闹钟按设计不认领，留在 `pending`（56 条）；
+- `should_wake()` 看到"有到期闹钟"就一直返回 True；
+- 收盘清扫只写在 `run()` 的「不醒」分支 → **永远走不到**；
+- 结果：`review.missed_alarms.20261207` 与 `agent_close.20261207` 都没写，
+  用户整个下午没有任何推送，也没收到"这些回访没跑成"的说明。
+"""
+
+from datetime import datetime
+from types import SimpleNamespace
+
+from agent.main import AgentMain
+
+
+class _Clock:
+    def __init__(self, when):
+        self._when = when
+
+    def now(self):
+        return self._when
+
+    def today(self):
+        return int(self._when.strftime("%Y%m%d"))
+
+
+class _Conn:
+    """只回答"当天有没有写标记"，其余一律当没有。"""
+
+    def __init__(self):
+        self.marks = set()
+
+    def execute(self, sql, params=()):
+        if "FROM job_state WHERE name" in sql and "agent_close" not in sql:
+            return self
+        if "SELECT 1 FROM job_state" in sql:
+            return self
+        return self
+
+    def fetchone(self):
+        return None
+
+    def commit(self):
+        pass
+
+
+def _agent(when):
+    b = AgentMain.__new__(AgentMain)
+    b.clock = _Clock(when)
+    b.deps = SimpleNamespace(conn=_Conn())
+    b.calls = []
+
+    def _sweep():
+        b.calls.append("sweep")
+        return True
+
+    def _mark():
+        b.calls.append("mark")
+
+    b.close_sweep = _sweep
+    b._mark_close_done = _mark
+    b._is_trading_day = lambda now: True
+    b._close_done = lambda: False
+    return b
+
+
+def test_sweep_runs_after_close_even_when_awake():
+    """收盘后 15:10，只要还没收尾就必须尝试——与"醒着/睡着"无关。"""
+    b = _agent(datetime(2026, 12, 7, 15, 10))
+    b._maybe_close_sweep(b.clock.now())
+    assert b.calls == ["sweep", "mark"], f"收盘清扫没被触发：{b.calls}"
+
+
+def test_sweep_does_nothing_before_close():
+    b = _agent(datetime(2026, 12, 7, 14, 30))
+    b._maybe_close_sweep(b.clock.now())
+    assert b.calls == [], "收盘前不该跑清扫"
+
+
+def test_sweep_does_nothing_on_non_trading_day():
+    b = _agent(datetime(2026, 12, 6, 15, 10))       # 周日
+    b._is_trading_day = lambda now: False
+    b._maybe_close_sweep(b.clock.now())
+    assert b.calls == [], "非交易日不该跑清扫"
+
+
+def test_sweep_does_not_mark_when_incomplete():
+    """清扫返回 False（数据没好/推送没成功）就不能写标记，下一轮还来。"""
+    b = _agent(datetime(2026, 12, 7, 15, 10))
+    b.close_sweep = lambda: (b.calls.append("sweep"), False)[1]
+    b._maybe_close_sweep(b.clock.now())
+    assert b.calls == ["sweep"], "清扫没完成却写了完成标记，当天再也不会重试"
+
+
+def test_sweep_failure_does_not_raise():
+    """清扫抛异常不能拖死主循环。"""
+    b = _agent(datetime(2026, 12, 7, 15, 10))
+
+    def _boom():
+        raise RuntimeError("数据库锁住了")
+
+    b.close_sweep = _boom
+    b._maybe_close_sweep(b.clock.now())          # 不该抛
+
+
+def test_both_paths_actually_call_the_helper():
+    """原始 bug 不是 helper 坏了，是**没人调它**。
+
+    所以必须钉住调用点：醒着的 `_once` 和睡着的 `run()` 都要有。
+    只测 helper 自身行为会完美地漏掉这个 bug。
+    """
+    import inspect
+
+    once_src = inspect.getsource(AgentMain._once)
+    run_src = inspect.getsource(AgentMain.run)
+    assert "_maybe_close_sweep(" in once_src, (
+        "醒着的路径没有调用收盘清扫——通道 B 满时又会回到 2026-12-07 那种"
+        "永远收不了尾、也不发通知的状态")
+    assert "_maybe_close_sweep(" in run_src, "睡着的路径丢了收盘清扫"

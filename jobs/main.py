@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import inspect
+import os
 import logging
 import signal
 import sqlite3
@@ -72,6 +73,20 @@ log = logging.getLogger("jobs.main")
 def _is_locked(exc: BaseException) -> bool:
     """是否 SQLite 的锁冲突（`database is locked` / `database table is locked`）。"""
     return "locked" in str(exc).lower()
+
+
+def _backup_enabled() -> bool:
+    """备份总开关（2026-12-07 用户决定停用）。
+
+    **不是删代码**：历史备份文件原样留在 `data/backups/`，恢复只需设
+    `SS_BACKUP_ENABLED=1` 再重启。默认关闭，而 job 仍注册在调度器里——
+    调度表能看出"这台机器本来有备份任务"，不会被误认成从来没配过。
+
+    备份健康检查与启动补备也跟着停：备份不跑，它们每天都会报"备份陈旧"，
+    那就是一条必然误报的 P0。
+    """
+    raw = (os.environ.get("SS_BACKUP_ENABLED") or "0").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
 
 
 def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
@@ -477,6 +492,10 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             log.warning("磁盘巡检失败", exc_info=True)
 
     def backup_job():
+        if not _backup_enabled():
+            logging.getLogger("jobs").info(
+                "备份已停用（SS_BACKUP_ENABLED 未开启），本次跳过；历史备份保留")
+            return
         try:
             # **磁盘紧张就少留几份**（v0.2.194）：12-01 水位到 87% 触发 P1，
             # 而库里 86% 是必需行情数据、压不动。只让"本来也会被删的旧备份"
@@ -600,6 +619,9 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # `failed`：`eod_job` 自己已经发过 P0（含重试耗尽的原因），这里不再重复。
 
     def backup_health_job():
+        if not _backup_enabled():
+            logging.getLogger("jobs").info("备份已停用，跳过备份健康检查")
+            return
         """**每天**查备份是否断档 +清半截备份（不看交易日、不看周末）。
 
         为什么独立成 job而不是塞进 `self_check_job`：`self_check()`会拉行情
@@ -1174,17 +1196,22 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
             _pct = disk_used_pct(data_dir)
         except Exception:                          # noqa: BLE001 —— 读不到就按默认值
             _pct = None
-        made = catch_up_missed_backup(conn, data_dir, clock, keep=effective_keep(disk_pct=_pct))
-        if made is not None:
-            out["backup_catch_up"] = str(made)
-            log.warning("启动补备完成：%s", made)
+        # **备份停用时不补备、也不做陈旧检查**（v0.2.218）：备份不跑，
+        # 陈旧检查每天都会报一条"备份过期"的 P0，那是必然的误报。
+        if _backup_enabled():
+            made = catch_up_missed_backup(conn, data_dir, clock,
+                                          keep=effective_keep(disk_pct=_pct))
+            if made is not None:
+                out["backup_catch_up"] = str(made)
+                log.warning("启动补备完成：%s", made)
     except Exception: # noqa: BLE001 ——补备失败不能拖死启动恢复
         log.warning("启动补备失败", exc_info=True)
-    try:
-        with write_lock:
-            check_backup_freshness(conn, data_dir, now=now, dispatcher=dispatcher)
-    except Exception: # noqa: BLE001 ——启动恢复不能被它拖死
-        log.warning("启动时备份陈旧检查失败", exc_info=True)
+    if _backup_enabled():
+        try:
+            with write_lock:
+                check_backup_freshness(conn, data_dir, now=now, dispatcher=dispatcher)
+        except Exception: # noqa: BLE001 ——启动恢复不能被它拖死
+            log.warning("启动时备份陈旧检查失败", exc_info=True)
     
     out["eod_days"] = closed[-5:]
     runner = run_eod

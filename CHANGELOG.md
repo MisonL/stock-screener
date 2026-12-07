@@ -5,10 +5,8 @@
 自动备份停用后，改 schema、批量倒数据这类不可逆操作之前没有任何退路。补一个
 手动入口 `scripts/backup_once.py`：
 
-```
-python3 scripts/backup_once.py --data-dir /app/data
-docker exec stock-screener-jobs-1 python3 /app/scripts/backup_once.py --data-dir /app/data
-```
+- `python3 scripts/backup_once.py --data-dir /app/data`
+- `docker exec stock-screener-jobs-1 python3 /app/scripts/backup_once.py --data-dir /app/data`
 
 走的还是 `jobs.backup.backup_db`——先写 `.tmp`、`PRAGMA integrity_check` 通过才改名，
 所以中途失败不会留下"看着正常"的坏备份。退出码分三种：0 成功、1 失败

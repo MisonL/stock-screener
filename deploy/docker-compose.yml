@@ -96,6 +96,11 @@ services:
       - ${HOME}/.config/stock-screener/llm.env
       - ${HOME}/.config/stock-screener/notify.env
     environment:
+      # **备份已停用**（2026-12-07 用户决定）：本机只有一块盘，独立卷做不到，
+      # 同盘的自动备份价值有限，改为"风险操作前手动备一份"：
+      #   docker exec stock-screener-jobs-1 python3 /app/scripts/backup_once.py --data-dir /app/data
+      # 恢复自动备份：把值改成 "1" 再部署（备份 job、健康检查、启动补备一起恢复）。
+      SS_BACKUP_ENABLED: "0"
       # 全仓库的时间口径都是 Asia/Shanghai（交易日、EOD、预算自然日）；
       # 容器默认 UTC 会让「今天」比人多 8 小时
       TZ: Asia/Shanghai

@@ -292,3 +292,18 @@ def test_api_explicitly_trusts_loopback_for_login_bootstrap():
         "api 没有显式设置 SS_TRUST_LOOPBACK=1：/auth 会一律 403，"
         "而 /api/auth/start 又需要已登录 —— 等于把所有人锁在门外"
     )
+
+
+def test_backup_switch_is_explicit_in_compose():
+    """备份停用要写在 compose 里，不能只藏在代码默认值。
+
+    默认值关掉以后，运维看配置只会看到"没有 SS_BACKUP_ENABLED"，
+    无从判断是"忘了配"还是"故意停用"。显式写 `"0"` 加注释，
+    恢复也只是一行的事。
+    """
+    import yaml
+
+    c = yaml.safe_load(open("deploy/docker-compose.yml"))
+    env = c["services"]["jobs"]["environment"]
+    assert "SS_BACKUP_ENABLED" in env, "compose 里没显式写备份开关，看不出是停用还是漏配"
+    assert str(env["SS_BACKUP_ENABLED"]) == "0"

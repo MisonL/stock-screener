@@ -1,5 +1,26 @@
 ## [Unreleased]
 
+### 停用自动化之后，留一个应急备份口子
+
+自动备份停用后，改 schema、批量倒数据这类不可逆操作之前没有任何退路。补一个
+手动入口 `scripts/backup_once.py`：
+
+```
+python3 scripts/backup_once.py --data-dir /app/data
+docker exec stock-screener-jobs-1 python3 /app/scripts/backup_once.py --data-dir /app/data
+```
+
+走的还是 `jobs.backup.backup_db`——先写 `.tmp`、`PRAGMA integrity_check` 通过才改名，
+所以中途失败不会留下"看着正常"的坏备份。退出码分三种：0 成功、1 失败
+（校验没过/写满/库不存在）、3 另一个备份正在跑（什么都没动）。
+
+**库不存在必须非零退出**：静默成功会让运维以为备好了，实际什么都没有。
+
+新增 2 条用例（库缺失时吵闹地失败、产出的备份能打开且内容完整）。
+后端 **1837 passed, 3 skipped**。
+
+## [Unreleased]
+
 ## [0.2.219] - 2026-12-07
 
 ### 停用备份（用户决定，可一键恢复）

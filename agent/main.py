@@ -611,9 +611,66 @@ class AgentMain:
             cap = int(self.deps.cfg.agent.channel_b_daily_cap)
             from notify.policy import channel_b_today
             used = channel_b_today(self.deps.conn, self.clock.today())
+            morning_cap = self._morning_cap(cap)
         except Exception:                              # noqa: BLE001
             return False
+        # **上午要给下午留额度**（v0.2.215）：2026-12-07 实测 15 条名额在
+        # 09:2x 那几分钟就全用光，之后 2854 次闹钟轮询全被挡——下午 13:00-15:00
+        # 才是行情真正的活跃时段，却一条提示都发不出去，而且用户要到 15:05
+        # 收盘汇总才知道。这里在 13:00 前用更小的上限，把剩下的留给下午。
+        if self.clock.now().hour < 13:
+            cap = min(cap, morning_cap)
         return used >= cap
+
+    def _morning_cap(self, total: int) -> int:
+        """上午（13:00 前）可用的通道 B 条数。
+
+        默认取 `channel_b_daily_cap` 的一半多一点（15 → 8），但**永远不超过总量**，
+        且读不到配置就退回总量（宁可多发，也不能因为配置读失败把盯盘关掉）。
+        配 `channel_b_morning_cap: 0` 表示不预留，退回老行为。
+        """
+        try:
+            v = int(getattr(self.deps.cfg.agent, "channel_b_morning_cap", total))
+        except Exception:                              # noqa: BLE001
+            return total
+        if v <= 0:
+            return total
+        return min(v, total)
+
+    def _notify_cap_exhausted(self, now) -> None:
+        """通道 B 当天第一次满额时发一条提示（**每个自然日至多一次**）。
+
+        走豁免通道（`exempt_from_total_cap=True, critical=True`）：它必须在额度已满
+        的情况下仍能发出去，否则等于没加。同文件 `_flush_give_up` 已是这个用法。
+
+        **必须看返回值**：`agent_note` 在"额度满/发送失败"时都返回 `None`。
+        没发出去就不写幂等键，下一次被挡时重试——否则库里记成"已经通知过"，
+        用户却什么都没收到（v0.2.177 那次踩过的坑）。
+        """
+        try:
+            from agent.decision import TurnDecision
+            day = self.clock.today()
+            key = f"agent.cap_notice.{day}"
+            if self.deps.conn.execute(
+                    "SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone() is not None:
+                return                            # 今天已经通知过
+            pusher = getattr(self.deps, "pusher", None)
+            if pusher is None:
+                return                            # 测试/影子期没有推送通道：不写键，将来能发就发
+            cap = int(self.deps.cfg.agent.channel_b_daily_cap)
+            body = (f"今天通道 B 的 {cap} 条名额已用完，后续便签会压到明天。"
+                    f"这不是故障，是防止刷屏的日上限；要调整改 config/agent.yaml 的"
+                    f" channel_b_daily_cap。")
+            decision = TurnDecision(kind="speak", speak=True, level="P2", body=body)
+            seq = pusher.agent_note(decision, None, None, None,
+                                    exempt_from_total_cap=True, critical=True)
+            if not seq:
+                return                            # 没发出去：不写键，下次被挡时再试
+            with self.deps.conn:
+                self.deps.conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')", (key,))
+        except Exception:                          # noqa: BLE001 —— 通知失败绝不能影响主循环
+            logging.getLogger("agent").warning("通道B满额通知失败", exc_info=True)
 
     def _record_cap_skip(self, now, *, wake_kind: str, count_only: bool = False) -> None:
         """记一行「通道 B 已满，心跳/闹钟让路」——不调模型，只落库。
@@ -643,6 +700,11 @@ class AgentMain:
             if stamps is None:
                 stamps = self._cap_last = {}
             buf[key] = buf.get(key, 0) + 1
+            # **额度刚满时立刻说一声**（v0.2.215）：原来要等到 15:05 收盘汇总里的
+            # 「通道 B 日上限在盘中就已用满」，用户整个下午都以为只是"今天没消息"。
+            # 这一天第一次被挡时发一条豁免推送，把"静默"变成"已知状态"。
+            if buf[key] == 1:
+                self._notify_cap_exhausted(now)
             last = stamps.get(key)
             if (last is not None
                     and buf[key] < self.CAP_FLUSH_COUNT

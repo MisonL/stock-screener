@@ -209,3 +209,82 @@ def test_cap_skip_flushes_after_time_gap(conn):
         "SELECT value FROM job_state WHERE name='agent.cap_skip.alarm_ticks.20261201'"
     ).fetchone()[0])
     assert second == 6, f"跨过 60 秒后应把攒下的 5 次一起落库，实得 {second}"
+
+
+# ---- 上午要给下午留额度（v0.2.215）------------------------------------------
+#
+# 2026-12-07 实测：15 条名额在 09:2x 那几分钟全用光，之后 2854 次闹钟轮询全被挡，
+# 下午 13:00-15:00 一条提示都发不出去，用户到 15:05 才知道。
+
+
+def _morning_boss(conn, cap=15, morning=8, when=None):
+    b = _boss(conn, cap=cap, when=when or datetime(2026, 12, 1, 10, 0, tzinfo=SH))
+    b.deps.cfg.agent.channel_b_morning_cap = morning
+    return b
+
+
+def test_morning_cap_blocks_before_noon(conn):
+    """上午只用掉 8 条就算满——剩下 7 条留给下午。"""
+    b = _morning_boss(conn, cap=15, morning=8, when=datetime(2026, 12, 1, 10, 0, tzinfo=SH))
+    for i in range(8):
+        _note(conn, f"m{i}")
+    assert b._channel_b_full() is True, "上午 8 条已满却没拦住，下午会被继续吃掉"
+
+
+def test_morning_cap_does_not_block_afternoon(conn):
+    """下午回到 15 条总量：8 条不该拦住下午的行情。"""
+    b = _morning_boss(conn, cap=15, morning=8, when=datetime(2026, 12, 1, 14, 0, tzinfo=SH))
+    for i in range(8):
+        _note(conn, f"a{i}")
+    assert b._channel_b_full() is False, "下午被上午的小上限误拦，等于把额度白扔"
+
+
+def test_morning_cap_never_exceeds_total(conn):
+    """配置写成比总量还大时不能突破总量。"""
+    b = _morning_boss(conn, cap=5, morning=99, when=datetime(2026, 12, 1, 10, 0, tzinfo=SH))
+    assert b._morning_cap(5) == 5
+
+
+def test_morning_cap_zero_means_no_reserve(conn):
+    """`channel_b_morning_cap: 0` 退回老行为（上午也用满总量）。"""
+    b = _morning_boss(conn, cap=15, morning=0, when=datetime(2026, 12, 1, 10, 0, tzinfo=SH))
+    assert b._morning_cap(15) == 15
+
+
+def test_cap_exhausted_is_announced_once(conn):
+    """当天第一次被挡时发一条豁免通知；同一天不再重复。"""
+    b = _morning_boss(conn)
+    pushed = []
+
+    class _Pusher:
+        def agent_note(self, decision, *_a, **_k):
+            pushed.append(decision.body)
+            return "seq-1"
+
+    b.deps.pusher = _Pusher()
+    now = b.clock.now()
+    for _ in range(5):
+        b._record_cap_skip(now, wake_kind="alarm", count_only=True)
+    assert len(pushed) == 1, f"应只通知一次，实际 {len(pushed)} 次"
+    assert "15 条名额已用完" in pushed[0]
+
+
+def test_cap_exhausted_notice_retries_when_send_fails(conn):
+    """发送失败不能写幂等键：否则库里记着"通知过"，用户什么都没收到。"""
+    b = _morning_boss(conn)
+    calls = []
+
+    class _Pusher:
+        def agent_note(self, decision, *_a, **_k):
+            calls.append(1)
+            return None                      # 发送失败
+
+    b.deps.pusher = _Pusher()
+    now = b.clock.now()
+    b._record_cap_skip(now, wake_kind="alarm", count_only=True)
+    b.clock._when = datetime(2026, 12, 1, 10, 2, tzinfo=SH)
+    b._record_cap_skip(b.clock.now(), wake_kind="alarm", count_only=True)
+    assert len(calls) >= 2, "发送失败后没有重试，通知永远到不了"
+    row = conn.execute(
+        "SELECT 1 FROM job_state WHERE name='agent.cap_notice.20261201'").fetchone()
+    assert row is None, "发送失败却写了幂等键"

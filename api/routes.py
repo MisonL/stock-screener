@@ -99,6 +99,19 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             beat.stop()
 
     app = FastAPI(title="stock-screener", lifespan=lifespan)
+    # **响应压缩**（v0.2.214）：2026-12-07 实测 `/api/signals` 返回 40 KB 且
+    # 完全没有压缩，而 Signals 页是**每 10 秒轮询一次**——开着这个页面一小时
+    # 就是 14.4 MB 流量，手机端几乎全是白跑。
+    #
+    # 用 Starlette 自带的 GZipMiddleware，不引第三方库（AGENTS.md §10：能不加
+    # 依赖就不加）。`minimum_size=2048` 让健康检查、状态这类小响应原样返回，
+    # 不值得为几百字节付压缩开销，也避免 Content-Length 语义变化。
+    #
+    # 本项目没有 SSE / 流式响应（全仓搜不到 `StreamingResponse`），所以不存在
+    # 「压缩破坏实时推送」的问题——这一点是加之前专门确认的。
+    from starlette.middleware.gzip import GZipMiddleware
+
+    app.add_middleware(GZipMiddleware, minimum_size=2048)
     # **访问口令**：`SS_WEB_PASS` 配了才生效；/healthz 与 /auth 免鉴权
     # （healthcheck 不带凭据；/auth 是登录入口本身）。
     from api.auth import make_middleware as _make_auth

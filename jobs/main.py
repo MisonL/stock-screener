@@ -507,20 +507,9 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             with _write_lock(loops):
                 dispatcher.alert("backup", "备份失败或完整性校验未通过", "P0")
             return
-        # **备份和库在同一块盘上，要说出来**（v0.2.209）：AGENTS.md §8 要求
-        # 备份独立卷，这台机器只有一块盘，做不到。但"做不到"和"不知道"是两件事——
-        # 同盘意味着一次盘故障/一次写满/一次误删 `data/` 会把库和备份一起带走。
-        # 每次备份成功都判一次，靠 dispatcher 自带的 30 分钟去重，不刷屏。
-        if path is not None and dispatcher is not None:
-            from jobs.backup import backup_on_same_device
-            same = backup_on_same_device(Path(data_dir))
-            if same:
-                with _write_lock(loops):
-                    dispatcher.alert(
-                        "backup_same_disk",
-                        "备份与生产库在同一块盘上：盘故障或误删 data/ 会同时失去两者。"
-                        "AGENTS.md §8 要求备份独立卷，本机只有一块盘。",
-                        "P2")
+        # 同盘检查已移除（v0.2.218，用户决定）：这台机器只有一块盘，独立卷做不到，
+        # 与其每天报一次改不了的事，不如不报。备份任务本身照常运行。
+        # 若将来加了独立卷，需要重新评估的是 `jobs/backup.py` 的落盘位置，不是告警。
 
     def gap_heal_job():
         """**自动补 `gap_pending` 里的缺口**（v0.2.183）。

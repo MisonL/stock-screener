@@ -394,7 +394,6 @@ _ALERT_TITLE = {
     "disk_unknown": "磁盘水位无法读取",
     "backup": "备份失败",
     # v0.2.209：备份与生产库同盘（AGENTS.md §8 要求独立卷，本机做不到）
-    "backup_same_disk": "备份与库同盘",
     "members": "成分股刷新失败",
     "archive": "agent_turn 归档失败",
     "self_check": "自检失败",

@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.2.216] - 2026-12-07
+
 ### 静态资源缓存：修掉发版白屏，顺带省掉重复下载
 
 原来 `FileResponse` 完全不带 `Cache-Control`：

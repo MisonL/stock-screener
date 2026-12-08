@@ -397,12 +397,20 @@ class AgentMain:
                                           result.grounded, reason=reason)
         if result.decision.schedule_next:
             due = self.clock.now() + timedelta(minutes=result.decision.schedule_next)
-            # **标的必须传**：target 为 NULL 的闹钟醒来后无从知道要回访哪只票
-            schedule_alarm(self.deps.conn, turn_id, due.isoformat(),
-                           trigger.market or "cn_main",
-                           getattr(trigger, "target", None) or _first_target(trigger),
-                           result.decision.schedule_note or "",
-                           now=self.clock.now())
+            if self._alarm_room(due):
+                # **标的必须传**：target 为 NULL 的闹钟醒来后无从知道要回访哪只票
+                schedule_alarm(self.deps.conn, turn_id, due.isoformat(),
+                               trigger.market or "cn_main",
+                               getattr(trigger, "target", None) or _first_target(trigger),
+                               result.decision.schedule_note or "",
+                               now=self.clock.now())
+            else:
+                # **队列满了就不再排**（v0.2.224）：2026-12-07/08 实测每天排
+                # 74/81 条回访、只跑到 18/30 条，其余次日静默作废，收盘还要
+                # confess 一次「51 条没跑成」。这不是额度不够，是**排期超过产能**：
+                # 通道 B 一天只有 15 个名额，排 80 条注定有 60 多条是空头承诺。
+                # 宁可少排、让模型在排期时做取舍，也不要每天欠一屁股还不完的账。
+                self._note_schedule_refused()
         # **这里刻意不写任何预算状态**（v0.2.100）：判定只在
         # `_once()` 开头由 `_budget_exhausted_now()` 从库里重算一次。
         # 回合结束再写一遍是冗余且测不到的（第四轮评审实测：删掉照样全绿）。
@@ -675,6 +683,36 @@ class AgentMain:
                     "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')", (key,))
         except Exception:                          # noqa: BLE001 —— 通知失败绝不能影响主循环
             logging.getLogger("agent").warning("通道B满额通知失败", exc_info=True)
+
+    def _alarm_room(self, due) -> bool:
+        """当天还排得下新的回访吗——**排队量不许超过通道 B 的日上限**。
+
+        `due` 是这次要排的到期时间；按它的**日期**分期计数：今天排今天的、
+        明天排明天的，互不挤占。读不到配置就当有位置（宁可多排，也不能因为
+        读配置失败把回访能力关掉）。
+        """
+        try:
+            cap = int(self.deps.cfg.agent.channel_b_daily_cap)
+            day = due.astimezone(SH).strftime("%Y-%m-%d") if getattr(due, "tzinfo", None) \
+                else due.strftime("%Y-%m-%d")
+            used = self.deps.conn.execute(
+                "SELECT count(*) FROM agent_schedule"
+                " WHERE status = 'pending' AND substr(due_at, 1, 10) = ?", (day,)).fetchone()[0]
+        except Exception:                          # noqa: BLE001
+            return True
+        return int(used) < cap
+
+    def _note_schedule_refused(self) -> None:
+        """记一行「想排但排不下」——不刷屏，按天累计，收盘说明里能查到。"""
+        try:
+            key = f"agent.schedule.refused.{self.clock.today()}"
+            self.deps.conn.execute(
+                "INSERT INTO job_state(name, value) VALUES (?, '1')"
+                " ON CONFLICT(name) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+                (key,))
+            self.deps.conn.commit()
+        except Exception:                          # noqa: BLE001 —— 记账失败不影响主流程
+            pass
 
     def _record_cap_skip(self, now, *, wake_kind: str, count_only: bool = False) -> None:
         """记一行「通道 B 已满，心跳/闹钟让路」——不调模型，只落库。

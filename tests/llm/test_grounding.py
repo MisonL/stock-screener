@@ -128,3 +128,25 @@ def test_kline_real_path_is_data_bars():
                                        "bars": [{"close": 11.2}]}}]}
     assert not check(c("11.2（get_kline.data.bars.0.close）"), returns)
     assert check(c("11.2（get_kline.data.0.close）"), returns)[0].reason == "path_missing"
+
+
+# ---- 占位句必须留下诊断样本（v0.2.225）------------------------------------
+#
+# 2026-12-08：当天 24 条推送里 9 条（37%）带「数据校验失败」。原始句子被替换
+# 之后**再也看不到**，想查是哪类数字对不上无从查起。这里钉住"留下样本"。
+
+
+async def test_replaced_sentence_is_logged_for_diagnosis(caplog):
+    import logging
+
+    async def rewrite(text, bad):
+        return text                                 # 重写无效，进兜底分支
+
+    with caplog.at_level(logging.WARNING, logger="grounding"):
+        out = await grounding.enforce("涨了 99.9（get_market_breadth.data.up）",
+                                      {"get_market_breadth": [{"data": {"up": 2618}}]},
+                                      rewrite)
+    assert out.failed is True
+    msgs = " ".join(r.getMessage() for r in caplog.records)
+    assert "占位句替换" in msgs, "替换了句子却没留诊断样本，37% 的根因永远查不出来"
+    assert "原句" in msgs and "真值" in msgs

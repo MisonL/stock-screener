@@ -207,6 +207,19 @@ async def enforce(text: str, returns: dict[str, list[dict]],
     still = _with_sentences(retried, check(claims2, returns))
     if still:
         # 重写一次仍然对不上：把出问题的句子换成固定文案，别把错数字发出去
+        # **留下诊断样本**（v0.2.225）：2026-12-08 当天 24 条推送里 9 条（37%）
+        # 带占位句，但原始句子被替换后**再也看不到**——想查是哪类数字对不上
+        # 无从查起。这里把「被替换的原句 + 工具里的真值 + 原因」记进进程日志，
+        # 只打前 3 条（一轮最多几条），不落库、不带正文全文。
+        try:
+            import logging as _log
+
+            _lg = _log.getLogger("grounding")
+            for _m in still[:3]:
+                _lg.warning("占位句替换：原因=%s 原句=%r 真值=%r",
+                            _m.reason, (_m.sentence or "")[:80], _m.actual)
+        except Exception:                          # noqa: BLE001 —— 诊断不能影响正文
+            pass
         out = retried
         for m in still:
             if m.sentence:

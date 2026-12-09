@@ -660,7 +660,12 @@ class AgentMain:
         try:
             from agent.decision import TurnDecision
             day = self.clock.today()
-            key = f"agent.cap_notice.{day}"
+            # **上午和下午分别通知，键分开**（v0.2.226，评审 P1）：上午 13:00 前
+            # 只花 `channel_b_morning_cap` 条（v0.2.215），那时说「今天 15 条用完」
+            # 是假话——2026-12-08 09:52 就真发了这么一条，而当天 13:00 后又推了 6 条。
+            # 更糟的是键写死，真正 15 条耗尽时**再也不会通知**。所以按半天分键。
+            morning = self.clock.now().astimezone(SH).hour < 13
+            key = f"agent.cap_notice.{day}.{'am' if morning else 'pm'}"
             if self.deps.conn.execute(
                     "SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone() is not None:
                 return                            # 今天已经通知过
@@ -668,9 +673,17 @@ class AgentMain:
             if pusher is None:
                 return                            # 测试/影子期没有推送通道：不写键，将来能发就发
             cap = int(self.deps.cfg.agent.channel_b_daily_cap)
-            body = (f"今天通道 B 的 {cap} 条名额已用完，后续便签会压到明天。"
-                    f"这不是故障，是防止刷屏的日上限；要调整改 config/agent.yaml 的"
-                    f" channel_b_daily_cap。")
+            if morning:
+                mc = int(getattr(self.deps.cfg.agent, "channel_b_morning_cap", cap) or 0)
+                used_cap = mc if 0 < mc < cap else cap
+                # 说清楚"上午的额度"，并明确下午还有多少——别让用户以为今天没戏了
+                body = (f"上午通道 B 的 {used_cap} 条名额已用完，下午 13:00 后还有"
+                        f" {cap - used_cap} 条。这不是故障，是给下午留额度的设计；"
+                        f"要调整改 config/agent.yaml 的 channel_b_morning_cap。")
+            else:
+                body = (f"今天通道 B 的 {cap} 条名额已用完，后续便签会压到明天。"
+                        f"这不是故障，是防止刷屏的日上限；要调整改 config/agent.yaml 的"
+                        f" channel_b_daily_cap。")
             decision = TurnDecision(kind="speak", speak=True, level="P2", body=body)
             seq = pusher.agent_note(decision, None, None, None,
                                     exempt_from_total_cap=True,

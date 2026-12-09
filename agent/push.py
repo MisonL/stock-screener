@@ -15,6 +15,8 @@ from __future__ import annotations
 import contextlib
 import re
 
+from core.clock import SH
+
 import json
 import logging
 import os
@@ -344,8 +346,25 @@ class AgentPusher:
             #
             # 这类通知按设计**每天各至多一条**（`_flush_give_up` / 收盘清扫 /
             # 满额提示），不存在刷屏风险；挡掉它们只会把故障变成静默。
-            if (not exempt_from_channel_b_cap
-                    and used_b >= cap + (extra if critical else 0)):
+            # **上午封顶必须在这里生效**（v0.2.226，评审 P1）：`_channel_b_full()`
+            # 只被 heartbeat / alarm 两条路径调用，而**事件路径**（`agent/loop.py`
+            # 的 event B）是直接调 `agent_note` 的。于是 v0.2.215 的「上午只花 8 条、
+            # 剩下的留给下午」对事件完全无效——而上午恰恰是事件最密集的时候。
+            # Codex 用临时库+假 ntfy 实测：10:00、cap=15、morning=8，事件 accepted 15/15。
+            # 放在这里才是**唯一收口处**：所有通道 B 便签都要过这道判断。
+            # 运维性通知（`exempt_from_channel_b_cap`）不受上午封顶约束——
+            # 它们本来就绕开日上限，且每天各至多一条。
+            morning_cap = cap
+            if not exempt_from_channel_b_cap:
+                try:
+                    if self.clock.now().astimezone(SH).hour < 13:
+                        mc = int(getattr(self.cfg.agent, "channel_b_morning_cap", cap) or 0)
+                        if 0 < mc < cap:
+                            morning_cap = mc
+                except Exception:                  # noqa: BLE001 —— 读不到就不额外收紧
+                    morning_cap = cap
+            limit = morning_cap + (extra if critical else 0)
+            if (not exempt_from_channel_b_cap and used_b >= limit):
                 # **超限时只写 agent_turn，不写 push_log**：写 suppressed 行会污染 seq 计数
                 conn.rollback()
                 self._audit_cap("通道 B 日上限")

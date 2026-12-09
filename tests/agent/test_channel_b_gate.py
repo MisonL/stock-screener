@@ -266,7 +266,10 @@ def test_cap_exhausted_is_announced_once(conn):
     for _ in range(5):
         b._record_cap_skip(now, wake_kind="alarm", count_only=True)
     assert len(pushed) == 1, f"应只通知一次，实际 {len(pushed)} 次"
-    assert "15 条名额已用完" in pushed[0]
+    # v0.2.226 起键按半天分（`.am`/`.pm`），上午的文案说的是上午额度，
+    # 不再谎称"今天 15 条用完"——那会误导用户以为下午没推送了。
+    assert "上午" in pushed[0] and "8 条" in pushed[0]
+    assert "15 条名额已用完" not in pushed[0]
 
 
 def test_cap_exhausted_notice_retries_when_send_fails(conn):

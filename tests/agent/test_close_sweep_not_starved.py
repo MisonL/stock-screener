@@ -103,6 +103,10 @@ def test_sweep_failure_does_not_raise():
 
     b.close_sweep = _boom
     b._maybe_close_sweep(b.clock.now())          # 不该抛
+    # **断言当前为空，不只看"没抛"**（v0.2.226，评审指出）：原来这条没有任何
+    # 断言，把 except 分支误写成 `_mark_close_done()` 也照样绿——那会把"清扫失败"
+    # 记成"已完成"，当天再也不会重试。
+    assert b.calls == [], f"清扫抛异常却留下了动作：{b.calls}"
 
 
 def test_both_paths_actually_call_the_helper():

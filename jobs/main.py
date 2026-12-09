@@ -85,8 +85,12 @@ def _backup_enabled() -> bool:
     备份健康检查与启动补备也跟着停：备份不跑，它们每天都会报"备份陈旧"，
     那就是一条必然误报的 P0。
     """
-    raw = (os.environ.get("SS_BACKUP_ENABLED") or "0").strip().lower()
-    return raw not in ("", "0", "false", "no", "off")
+    # **只认明确写成真值的**（v0.2.226，评审 P2）：原来是"不在假值清单里就算启用"，
+    # 于是拼错一个字母（`ture`、`enabled`、`on`）就会**悄悄把自动备份打开**。
+    # 对一个"什么时候跑要可解释"的开关，fail-open 是错的方向：宁可少跑一次，
+    # 也不要因为笔误在没人预期的时候拷 1.3 GB。
+    raw = (os.environ.get("SS_BACKUP_ENABLED") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,

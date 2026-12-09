@@ -306,4 +306,7 @@ def test_backup_switch_is_explicit_in_compose():
     c = yaml.safe_load(open("deploy/docker-compose.yml"))
     env = c["services"]["jobs"]["environment"]
     assert "SS_BACKUP_ENABLED" in env, "compose 里没显式写备份开关，看不出是停用还是漏配"
-    assert str(env["SS_BACKUP_ENABLED"]) == "0"
+    # v0.2.226 起必须是**插值**：硬编码 "0" 会覆盖宿主环境变量，文档承诺的
+    # `SS_BACKUP_ENABLED=1` 恢复路径实际无效。同时不设时必须仍是关闭。
+    value = str(env["SS_BACKUP_ENABLED"])
+    assert value == "${SS_BACKUP_ENABLED:-0}", f"恢复路径失效：{value}"

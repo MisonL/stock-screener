@@ -81,3 +81,61 @@ def test_refusal_is_recorded(conn):
     row = conn.execute(
         "SELECT value FROM job_state WHERE name='agent.schedule.refused.20261208'").fetchone()
     assert int(row[0]) == 2
+
+
+# ---- 接线：`_run` 必须真的走「排不下就拒绝」这条分支（v0.2.227，评审）---------
+#
+# 原来只测 `_alarm_room` 这个 helper，把 `main.py` 里 `if self._alarm_room(due)`
+# 的接线删掉仍全绿——而用户真正依赖的正是那条接线（模型承诺的回访要么排上、
+# 要么留下被拒的痕迹）。
+
+
+def _stub_turn(monkeypatch, decision):
+    from types import SimpleNamespace
+
+    async def _fake_run(trigger, deps):
+        return SimpleNamespace(decision=decision,
+                               grounded=SimpleNamespace(text=decision.body or ""), why="")
+
+    monkeypatch.setattr("agent.main.run_with_deadline", _fake_run)
+    monkeypatch.setattr("agent.main.journal_record", lambda *a, **k: 1)
+
+
+def _decision():
+    from agent.decision import TurnDecision
+
+    return TurnDecision(kind="speak", speak=True, level="P2", body="稍后回访",
+                        schedule_next=30, schedule_note="回访")
+
+
+async def test_run_refuses_schedule_when_queue_is_full(conn, monkeypatch):
+    """队列满时跑一轮带 schedule_next 的回合：不写 agent_schedule，refused+1。"""
+    _queue(conn, 15)
+    b = _boss(conn, cap=15)
+    b.deps.pusher = None
+    b.deps.cfg.enabled_markets = lambda: ["cn_main"]
+    _stub_turn(monkeypatch, _decision())
+
+    await b._run(b._trigger("alarm", rounds=1, deadline=10))
+
+    assert conn.execute("SELECT count(*) FROM agent_schedule").fetchone()[0] == 15, \
+        "队列已满仍排了新回访——排期又超过产能"
+    row = conn.execute(
+        "SELECT value FROM job_state WHERE name='agent.schedule.refused.20261208'").fetchone()
+    assert row is not None and int(row[0]) == 1, "排期被拒却没有留痕"
+
+
+async def test_run_schedules_when_there_is_room(conn, monkeypatch):
+    """对照：队列有空位时正常排上，且不写被拒计数。"""
+    _queue(conn, 1)
+    b = _boss(conn, cap=15)
+    b.deps.pusher = None
+    b.deps.cfg.enabled_markets = lambda: ["cn_main"]
+    _stub_turn(monkeypatch, _decision())
+
+    await b._run(b._trigger("alarm", rounds=1, deadline=10))
+
+    assert conn.execute("SELECT count(*) FROM agent_schedule").fetchone()[0] == 2, \
+        "队列有空位却没排上回访"
+    assert conn.execute(
+        "SELECT 1 FROM job_state WHERE name='agent.schedule.refused.20261208'").fetchone() is None

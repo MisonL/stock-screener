@@ -140,3 +140,59 @@ def test_ops_and_regular_notes_get_different_seq_ids(conn):
     regular = p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="x"),
                            None, None, None)
     assert ops and regular and ops != regular, f"seq 撞号：{ops!r} / {regular!r}"
+
+
+# ---- 三个调用点必须真的带上豁免（v0.2.227 评审：原来只测 pusher 参数，
+#      删掉 main.py 里的 flag 仍全绿）----------------------------------------
+
+
+def _recording_boss(conn, when):
+    """返回记录每次 agent_note 关键字参数的 AgentMain。"""
+    from types import SimpleNamespace
+    from agent.main import AgentMain
+
+    calls = []
+
+    class _Pusher:
+        def agent_note(self, decision, *a, **kw):
+            calls.append((decision.body, kw))
+            return "seq-1"
+
+    b = AgentMain.__new__(AgentMain)
+    b.deps = SimpleNamespace(
+        conn=conn, pusher=_Pusher(),
+        cfg=SimpleNamespace(agent=SimpleNamespace(channel_b_daily_cap=15,
+                                                  channel_b_morning_cap=8)))
+    b.clock = _Clock(when)
+    return b, calls
+
+
+def test_cap_notice_call_site_is_exempt(conn):
+    b, calls = _recording_boss(conn, datetime(2026, 12, 7, 17, 50, tzinfo=SH))
+    b._notify_cap_exhausted(b.clock.now())
+    assert calls, "满额通知没发"
+    assert calls[0][1].get("exempt_from_channel_b_cap") is True, \
+        "满额通知自己占了一个行情名额，最需要它的时候正好发不出去"
+
+
+def test_give_up_notice_call_site_is_exempt():
+    """`_flush_give_up` 的计数器由生产路径推导，测试不能手设（见
+    `test_no_manual_internal_state`）；这里用 AST 钉住它的调用参数。
+
+    删掉 `main.py` 里的 `exempt_from_channel_b_cap=True` 立刻红——
+    原来的用例只测 pusher 参数，正是这个洞。
+    """
+    import ast
+    import pathlib
+
+    tree = ast.parse(pathlib.Path("agent/main.py").read_text(encoding="utf-8"))
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.FunctionDef) and n.name == "_flush_give_up")
+    calls = [n for n in ast.walk(fn)
+             if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and n.func.attr == "agent_note"]
+    assert calls, "_flush_give_up 没有调用 agent_note"
+    assert any(k.arg == "exempt_from_channel_b_cap"
+               and isinstance(k.value, ast.Constant) and k.value.value is True
+               for c in calls for k in c.keywords), \
+        "放弃回访的通知没有显式豁免通道 B（会占行情名额）"

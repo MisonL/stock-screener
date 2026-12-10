@@ -22,9 +22,21 @@ def _boss(conn):
 
 
 def test_weekend_is_not_a_trading_day(conn):
-    """2026-11-28 是周六，必须判成非交易日。"""
+    """2026-11-27（周五）必须判成交易日，2026-11-28（周六）判成非交易日。
+
+    ⚠️ v0.2.227 评审：原来只断言周六是 False，而空库下 `TradingCalendar`
+    恒 False——把 `_is_trading_day` 改成 `return False` 也照样绿。必须先 seed
+    一个真交易日，让正例把"恒 False"挡在门外。
+    """
+    with conn:
+        conn.execute(
+            "INSERT INTO daily_bars(code, date, open, high, low, close, volume, amount, source)"
+            " VALUES ('sh000300', 20261127, 3000, 3000, 3000, 3000, 0, 0, 't')")
     b = _boss(conn)
-    assert b._is_trading_day(datetime(2026, 11, 28, 16, 0, tzinfo=SH)) is False
+    assert b._is_trading_day(datetime(2026, 11, 27, 16, 0, tzinfo=SH)) is True, \
+        "真交易日被判成休市：收盘清扫永远不跑"
+    assert b._is_trading_day(datetime(2026, 11, 28, 16, 0, tzinfo=SH)) is False, \
+        "周六被判成交易日：周末白烧预算并写 agent_close.<非交易日>"
 
 
 def test_unreadable_calendar_fails_closed(conn):

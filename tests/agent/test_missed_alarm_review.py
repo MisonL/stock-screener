@@ -110,6 +110,7 @@ def test_missed_alarms_are_answered_after_close(conn):
     assert "2 条回访没跑成" in body
     assert "飞利信 收 4.01" in body
     assert kw.get("exempt_from_total_cap") is True, "收尾通知不该挤占行情额度"
+    assert kw.get("exempt_from_channel_b_cap") is True, "收尾通知仍占通道 B 行情名额"
 
 
 def test_answer_is_idempotent(conn):

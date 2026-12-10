@@ -319,3 +319,68 @@ def test_close_sweep_reports_not_ready(conn):
         conn.execute("INSERT INTO daily_bars(code, date, open, high, low, close, volume, amount, source)"
                      " VALUES ('sz300287', 20261127, 3.69, 4.05, 3.69, 4.01, 1, 1, 't')")
     assert boss.close_sweep() is True, "数据到了仍说没完成"
+
+
+# ---- 被拒的排期不能静默（v0.2.227，评审 P1）--------------------------------
+#
+# `_note_schedule_refused()` 原来只写 `agent.schedule.refused.<日>`，全仓无人
+# 读取：模型在正文里可能已经答应"稍后回访"，而那条回访根本没排上，用户永远
+# 等不到，收盘摘要也只字不提。
+
+
+def _refused(conn, day, n):
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                     (f"agent.schedule.refused.{day}", str(n)))
+
+
+def test_refusals_are_reported_in_the_close_summary(conn):
+    """当天有补答时，摘要里必须带上「N 条没排上」。"""
+    _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")
+    _refused(conn, 20261127, 3)
+    pushed = []
+    _boss(conn, pushed)._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 30, tzinfo=SH), 20261127)
+
+    assert len(pushed) == 1, "没有推补答"
+    body = pushed[0][0]
+    assert "3 条" in body and "排期" in body, f"被拒的排期没有报出来：{body}"
+
+
+def test_refusals_are_reported_without_pending_alarms(conn):
+    """一条 pending 都没有、但有回访被拒时，也要单独说一声——否则就是静默。"""
+    _refused(conn, 20261127, 2)
+    pushed = []
+    status = _boss(conn, pushed)._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 30, tzinfo=SH), 20261127)
+
+    assert status == "done"
+    assert len(pushed) == 1, "被拒的回访没有任何通知"
+    assert "2 条" in pushed[0][0] and "排期" in pushed[0][0]
+
+
+def test_refusal_notice_is_idempotent(conn):
+    """同一份「排期被拒」说明每天只发一次。"""
+    _refused(conn, 20261127, 1)
+    pushed = []
+    boss = _boss(conn, pushed)
+    now = datetime(2026, 11, 27, 15, 30, tzinfo=SH)
+    boss._answer_missed_alarms(now, 20261127)
+    boss._answer_missed_alarms(now, 20261127)
+    assert len(pushed) == 1, f"重复推送了 {len(pushed)} 次"
+
+
+def test_refusal_notice_retries_when_send_fails(conn):
+    """推送失败不能写幂等键：下一轮还要再试。"""
+    _refused(conn, 20261127, 1)
+
+    class _Silent:
+        def agent_note(self, *a, **k):
+            return None
+
+    m = _boss(conn, [])
+    m.deps = SimpleNamespace(conn=conn, pusher=_Silent())
+    now = datetime(2026, 11, 27, 15, 30, tzinfo=SH)
+    assert m._answer_missed_alarms(now, 20261127) == "wait"
+    assert conn.execute("SELECT 1 FROM job_state WHERE name = 'review.schedule_refused.20261127'"
+                        ).fetchone() is None, "发送失败却写了幂等键"

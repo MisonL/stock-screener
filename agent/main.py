@@ -727,6 +727,48 @@ class AgentMain:
         except Exception:                          # noqa: BLE001 —— 记账失败不影响主流程
             pass
 
+    def _schedule_refused_today(self, today: int) -> int:
+        """当天被排期拒绝的回访数（读不到就当 0，绝不影响收尾）。"""
+        try:
+            row = self.deps.conn.execute(
+                "SELECT value FROM job_state WHERE name = ?",
+                (f"agent.schedule.refused.{today}",)).fetchone()
+        except Exception:                          # noqa: BLE001
+            return 0
+        if row is None or not str(row[0]).isdigit():
+            return 0
+        return int(row[0])
+
+    def _report_schedule_refusals(self, today: int, n: int) -> str:
+        """当天没有 pending 可补答、但有排期被拒时，单独说一声。
+
+        **不能静默**（v0.2.227，评审 P1）：`_note_schedule_refused()` 原来只
+        累计、没人读；模型正文里的"稍后回访"就这样变成了空头承诺。
+        与补答同一套豁免通道：运维性通知不占行情额度。
+        """
+        conn = self.deps.conn
+        key = f"review.schedule_refused.{today}"
+        if conn.execute("SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone():
+            return "done"
+        pusher = getattr(self.deps, "pusher", None)
+        if pusher is None:
+            return "wait"
+        from agent.decision import TurnDecision
+
+        decision = TurnDecision(
+            kind="speak", speak=True, level="P2",
+            body=(f"今天有 {n} 条回访因为排期已满没有排上。"
+                  f"如果之前的回复里答应过回访，那几条不会发生——"
+                  f"这是通道 B 日上限的保护，不是漏发。"))
+        seq = pusher.agent_note(decision, None, None, None,
+                                exempt_from_total_cap=True,
+                                exempt_from_channel_b_cap=True, critical=True)
+        if not seq:
+            return "wait"                # 没发出去：不写键，下一轮重试
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')", (key,))
+        return "done"
+
     def _record_cap_skip(self, now, *, wake_kind: str, count_only: bool = False) -> None:
         """记一行「通道 B 已满，心跳/闹钟让路」——不调模型，只落库。
 
@@ -994,7 +1036,13 @@ class AgentMain:
             "SELECT id, target, note FROM agent_schedule"
             " WHERE substr(due_at, 1, 10) = ? AND status = 'pending'"
             " ORDER BY due_at", (now.date().isoformat(),)).fetchall()
+        refused = self._schedule_refused_today(today)
         if not rows:
+            # **被拒的回访不能静默**（v0.2.227，评审 P1）：没有 pending 时原来
+            # 直接返回 done，而 `agent.schedule.refused.<日>` 全仓无人读取——
+            # 模型可能在正文里已经答应"稍后回访"，用户却永远等不到。
+            if refused:
+                return self._report_schedule_refusals(today, refused)
             return "done"
         # **必须等当日日线落库**（v0.2.163，Codex 审查发现）：`close_sweep` 在
         # 15:00 就被 `now.hour >= 15` 触发，而 `run_eod` 的定时是 **15:05**。
@@ -1037,6 +1085,11 @@ class AgentMain:
             if bad_row is not None and str(bad_row[0]).isdigit() and int(bad_row[0]) > 0:
                 body = (f"{body}今日另有 {int(bad_row[0])} 条提醒因数据未通过校验没有推送"
                         f"（不是漏发，是校验后没剩下可读内容）。")
+            # **被排期拒绝的回访也要报**（v0.2.227，评审 P1）：它们不占 pending，
+            # 却可能是模型已经答应过的那几次回访。
+            if refused:
+                body = (f"{body}另有 {refused} 条回访因排期已满没有排上"
+                        f"（模型可能已经答应过回访，这些不会发生）。")
         except Exception:                            # noqa: BLE001 —— 说明文字不该影响推送
             why = ""
         decision = TurnDecision(

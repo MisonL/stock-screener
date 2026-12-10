@@ -1245,7 +1245,9 @@ class AgentMain:
 
         # **醒着也要检查收尾**（v0.2.222）：通道 B 满导致闹钟一直"到期未跑"时，
         # 主循环会永远停在醒着的分支，睡着的分支里的收盘清扫就再也走不到。
-        self._maybe_close_sweep(now)
+        # **放线程里跑**（v0.2.227，评审 P1）：清扫含推送，ntfy 默认 10 秒超时；
+        # 同步调会把心跳/闹钟/事件一起拖住。
+        await asyncio.to_thread(self._maybe_close_sweep, now)
 
         # **`poll()` 必须包住**（v0.2.95 修的 M2）：它排在心跳推进与闹钟循环**之前**，
         # 而且内部 `if not events: return []` 会提前返回。它一旦抛异常
@@ -1362,7 +1364,11 @@ class AgentMain:
                     # **通道 B 满了就别再调模型**：这次便签无论如何都会被日上限丢掉，
                     # 花钱生成一个注定丢弃的文本是最纯粹的浪费。
                     # 有 `retry` 事件时照跑（那是事件级，可能触发 critical 额外额度）。
-                    self._record_cap_skip(now, wake_kind="heartbeat")
+                    # **满额通知含推送，必须离开事件循环**（v0.2.227，评审 P1）：
+                    # `agent_note` → `ntfy.publish` 默认 10 秒超时，而这里是 2 秒
+                    # 一轮的路径；同步调会把心跳/闹钟一起卡住。
+                    await asyncio.to_thread(self._record_cap_skip, now,
+                                            wake_kind="heartbeat")
                 elif not self.budget_exhausted and self._paced_out(now) and not retry:
                     # **心跳让路**：额度花得比时间进度快时，上午的心跳不再消耗预算，
                     # 把额度留给下午的真行情。有 `retry` 事件时照跑（那是事件级）。
@@ -1438,7 +1444,9 @@ class AgentMain:
         if cap_full and due_alarms(self.deps.conn, now):
             # **必须 count_only**：闹钟 2 秒轮询一次，写明细会在一小时内
             # 灌进 1800 行 `agent_turn`，直接越过 watchdog 的空转阈值（1000/小时）。
-            self._record_cap_skip(now, wake_kind="alarm", count_only=True)
+            # 同心跳：满额通知含推送，放线程里跑（v0.2.227）。
+            await asyncio.to_thread(self._record_cap_skip, now,
+                                    wake_kind="alarm", count_only=True)
         elif paced and due_alarms(self.deps.conn, now):
             self._record_paced_skip(now, wake_kind="alarm", count_only=True)
         for alarm in ([] if (self.budget_exhausted or paced or cap_full)
@@ -1462,7 +1470,8 @@ class AgentMain:
                                           note=alarm.get("note") or ""))
 
         # 额度不足取消的闹钟合并成一条通知（理由见 `_flush_budget_give_up`）
-        self._flush_give_up()
+        # 该通知同样走 ntfy（10 秒超时），放线程里跑（v0.2.227，评审 P1 同类路径）。
+        await asyncio.to_thread(self._flush_give_up)
 
         # **开盘回合也要有次数上限**（v0.2.90 的 S2 同源问题）：
         # `_open_turn_done()` 判断的是"当天有没有 open 行"，而回合若在
@@ -1495,7 +1504,8 @@ class AgentMain:
                 # `agent_close.<日>`——生产里 20261121/22/28/29 四个周末日全有标记，
                 # 每次都在白烧一轮（`eod` 那边自己是按交易日跳过的，这里漏了）。
                 # 一旦某个周末模型真的开口，就会在非交易日推送分析。
-                self._maybe_close_sweep(now)
+                # 清扫含推送，放线程里跑（v0.2.227，评审 P1）。
+                await asyncio.to_thread(self._maybe_close_sweep, now)
                 time.sleep(SLEEP_OUT_OF_SESSION_S)
                 continue
             try:

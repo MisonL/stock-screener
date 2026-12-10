@@ -119,7 +119,37 @@ def test_both_paths_actually_call_the_helper():
 
     once_src = inspect.getsource(AgentMain._once)
     run_src = inspect.getsource(AgentMain.run)
-    assert "_maybe_close_sweep(" in once_src, (
+    # v0.2.227 起调用改成 `asyncio.to_thread(self._maybe_close_sweep, now)`，
+    # 不再带左括号；"是否放线程"由下面的 AST 用例单独钉住。
+    assert "_maybe_close_sweep" in once_src, (
         "醒着的路径没有调用收盘清扫——通道 B 满时又会回到 2026-12-07 那种"
         "永远收不了尾、也不发通知的状态")
-    assert "_maybe_close_sweep(" in run_src, "睡着的路径丢了收盘清扫"
+    assert "_maybe_close_sweep" in run_src, "睡着的路径丢了收盘清扫"
+
+
+def test_close_sweep_is_offloaded_from_the_loop():
+    """收盘清扫含推送（ntfy 默认 10 秒超时），两条路径都不能同步跑在主循环上。
+
+    v0.2.227 评审 P1：`_maybe_close_sweep` 在 `_once()` 里同步调用，
+    15:00-15:05 窗口内一次慢推送就能把心跳/闹钟一起卡住。
+    """
+    import ast
+    import pathlib
+
+    tree = ast.parse(pathlib.Path("agent/main.py").read_text(encoding="utf-8"))
+    for name in ("_once", "run"):
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  and n.name == name)
+        threaded = set()
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (isinstance(func, ast.Attribute) and func.attr == "to_thread"):
+                continue
+            first = node.args[0] if node.args else None
+            if isinstance(first, ast.Attribute):
+                threaded.add(first.attr)
+        assert "_maybe_close_sweep" in threaded, (
+            f"{name}() 仍在事件循环里同步跑收盘清扫（含推送），没放 asyncio.to_thread")

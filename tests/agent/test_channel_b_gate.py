@@ -107,7 +107,9 @@ def test_heartbeat_and_alarm_both_gated():
     src = pathlib.Path("agent/main.py").read_text(encoding="utf-8")
     assert src.count("self._channel_b_full()") >= 2, "只接了一条路径"
     # 心跳：cap 判断必须在 `_run(self._trigger("heartbeat"` 之前
-    hb = src.index('_cap_skip(now, wake_kind="heartbeat")')
+    # v0.2.227 起调用包进 `asyncio.to_thread(self._record_cap_skip, now, ...)`，
+    # 字符串里不再有 `_cap_skip(now` 这个形状；按 wake_kind 定位。
+    hb = src.index('wake_kind="heartbeat"')
     run_hb = src.index('await self._run(self._trigger("heartbeat"')
     assert hb < run_hb, "心跳的闸门放在了调模型之后，等于没接"
 
@@ -249,6 +251,34 @@ def test_morning_cap_zero_means_no_reserve(conn):
     """`channel_b_morning_cap: 0` 退回老行为（上午也用满总量）。"""
     b = _morning_boss(conn, cap=15, morning=0, when=datetime(2026, 12, 1, 10, 0, tzinfo=SH))
     assert b._morning_cap(15) == 15
+
+
+def test_cap_skip_and_give_up_are_offloaded_from_the_loop():
+    """满额通知与放弃回访都含推送，必须在工作线程里跑（v0.2.227，评审 P1）。
+
+    `ntfy.publish` 默认超时 10 秒。`_record_cap_skip` 挂在 2 秒一轮的 `_once()`
+    上：额度一满，每轮都可能同步发一条满额通知，主循环被拖住，
+    心跳/闹钟/事件一起停摆。`_flush_give_up` 同类。
+    """
+    import ast
+    import pathlib
+
+    tree = ast.parse(pathlib.Path("agent/main.py").read_text(encoding="utf-8"))
+    once = next(n for n in ast.walk(tree)
+                if isinstance(n, ast.AsyncFunctionDef) and n.name == "_once")
+    threaded = set()
+    for node in ast.walk(once):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if not (isinstance(fn, ast.Attribute) and fn.attr == "to_thread"):
+            continue
+        first = node.args[0] if node.args else None
+        if isinstance(first, ast.Attribute):
+            threaded.add(first.attr)
+    for name in ("_record_cap_skip", "_flush_give_up"):
+        assert name in threaded, (
+            f"{name} 仍在事件循环里同步推送（ntfy 一次可阻塞 10 秒），没放 asyncio.to_thread")
 
 
 def test_cap_exhausted_is_announced_once(conn):

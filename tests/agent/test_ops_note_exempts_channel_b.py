@@ -131,6 +131,27 @@ def test_ops_note_does_not_open_the_gap_throttle(conn):
     assert seq, "运维通知之后的第一条普通便签被间隔节流挡掉了"
 
 
+def test_ops_note_does_not_eat_the_total_notify_cap(conn):
+    """运维通知也不该占 `notify.daily_cap`(60) 的最后一个名额。
+
+    v0.2.227 只修了通道 B；独立评审指出同一缺陷还在总额度上：
+    59 条行情 + 1 条运维 → `pushed_today` 数到 60，下一条普通便签被压。
+    而 60 那份额度是保护 P1/P0 不被淹没的（`agent/push.py` 自己的注释）。
+    """
+    _fill(conn, 59)
+    p = _pusher(conn, cap=1000, notify_cap=60)
+    assert p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="ops"),
+                        None, None, None, exempt_from_total_cap=True,
+                        exempt_from_channel_b_cap=True, critical=True), "运维通知没发出去"
+
+    regular = p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="x"),
+                           None, None, None)
+    assert regular, "运维通知占掉了推送总额度的最后一个名额，下一条普通便签被压"
+    blocked = p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="y"),
+                           None, None, None)
+    assert blocked is None, "总额度真的满了却仍放行——豁免不能把日上限整体取消"
+
+
 def test_ops_and_regular_notes_get_different_seq_ids(conn):
     """seq 编号必须覆盖两种 kind：撞号会让 ntfy 把一条通知当成另一条的更新。"""
     p = _pusher(conn, cap=15)

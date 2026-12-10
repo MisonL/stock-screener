@@ -21,7 +21,7 @@ import json
 import logging
 import os
 
-from notify.policy import (NON_PUSH_KINDS, agent_notes_today, channel_b_today,
+from notify.policy import (QUOTA_EXEMPT_KINDS, agent_notes_today, channel_b_today,
                            last_agent_note_at,
                            pushed_today, recent_independent_push)
 from notify.templates import Message, render_confirm_card
@@ -398,7 +398,7 @@ class AgentPusher:
             if not exempt_from_total_cap:
                 total_cap = int(self.cfg.notify.daily_cap)
                 used = pushed_today(conn, channel=None, exclude_segments=(2,),
-                                    exclude_kinds=NON_PUSH_KINDS, day=today)
+                                    exclude_kinds=QUOTA_EXEMPT_KINDS, day=today)
                 if used >= total_cap:
                     conn.rollback()
                     self._audit_cap("推送总日上限")

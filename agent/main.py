@@ -1315,8 +1315,10 @@ class AgentMain:
 
         # **醒着也要检查收尾**（v0.2.222）：通道 B 满导致闹钟一直"到期未跑"时，
         # 主循环会永远停在醒着的分支，睡着的分支里的收盘清扫就再也走不到。
-        # **放线程里跑**（v0.2.227，评审 P1）：清扫含推送，ntfy 默认 10 秒超时；
-        # 同步调会把心跳/闹钟/事件一起拖住。
+        # **放工作线程里跑**（v0.2.227）：清扫含推送，ntfy 默认 10 秒超时，
+        # 不该在事件循环线程里做阻塞 I/O。注意 agent 主循环只有 `run()` 一个
+        # 协程，`await to_thread` 期间这一轮仍会等它返回——收益是循环线程
+        # 不被阻塞调用占住，不是"主循环不等待"（v0.2.228 评审更正）。
         await asyncio.to_thread(self._maybe_close_sweep, now)
 
         # **`poll()` 必须包住**（v0.2.95 修的 M2）：它排在心跳推进与闹钟循环**之前**，
@@ -1434,9 +1436,10 @@ class AgentMain:
                     # **通道 B 满了就别再调模型**：这次便签无论如何都会被日上限丢掉，
                     # 花钱生成一个注定丢弃的文本是最纯粹的浪费。
                     # 有 `retry` 事件时照跑（那是事件级，可能触发 critical 额外额度）。
-                    # **满额通知含推送，必须离开事件循环**（v0.2.227，评审 P1）：
-                    # `agent_note` → `ntfy.publish` 默认 10 秒超时，而这里是 2 秒
-                    # 一轮的路径；同步调会把心跳/闹钟一起卡住。
+                    # **满额通知含推送，放工作线程**（v0.2.227）：`agent_note`
+                    # → `ntfy.publish` 默认 10 秒超时，不该在事件循环线程里做
+                    # 阻塞 I/O。主循环是单协程，await 期间这一轮仍会等待
+                    # （v0.2.228 评审更正；不要据此以为调度不会被延迟）。
                     await asyncio.to_thread(self._record_cap_skip, now,
                                             wake_kind="heartbeat")
                 elif not self.budget_exhausted and self._paced_out(now) and not retry:

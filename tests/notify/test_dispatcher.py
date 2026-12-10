@@ -681,6 +681,27 @@ def test_p0_alert_is_not_blocked_by_the_daily_cap(env):
     assert row and row[0] == "accepted", f"P0 告警被抑制成 {row[0] if row else '无行'}"
 
 
+def test_ops_rows_do_not_count_toward_the_total_cap(env):
+    """运维通知不能占 `notify.daily_cap` 的名额（v0.2.228，独立评审）。
+
+    `_capped()` 是 P1/P0 不被淹没的闸门；`agent_note_ops` 是运维说明，
+    按设计豁免总额度。原来只豁免"它自己被挡"，没豁免"它占名额"：
+    cap-1 条行情 + 1 条运维之后，下一条 P1 会被 suppressed。
+    """
+    cap = int(env.cfg.notify.daily_cap)
+    for i in range(cap - 1):
+        write_push_log(env.conn, code=f"7{i:05d}", kind="alert", ts=T0.isoformat(),
+                       level="P1", seq_id=f"fill-{i}")
+    env.conn.execute(
+        "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, body,"
+        " trade_date, status) VALUES (?,?,?,?,?,?,?,?,'accepted')",
+        (T0.isoformat(), None, "agent_note_ops", "P2", "ops-1", 1, "运维", 20261030))
+    env.conn.commit()
+
+    assert env.disp._capped() is False, (
+        "运维通知占掉了总额度：下一条 P1 会被 suppressed")
+
+
 def test_close_digest_does_not_count_audit_rows_as_pushed(env):
     """收盘摘要的"已推送 N 条"不能把 `confirm_result` 审计行算进去。
 

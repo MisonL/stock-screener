@@ -1,5 +1,24 @@
 ## [Unreleased]
 
+### 运维通知不再占推送总额度（独立评审 Important）
+
+v0.2.227 修了通道 B 的 15 条名额，但 `pushed_today` 仍把 `agent_note_ops`
+算进 `notify.daily_cap`(60)：59 条行情 + 1 条运维之后，下一条 P1 会被
+dispatcher 压掉——正是 `agent/push.py` 自己记录的 v0.2.101 现场。
+
+- 新增 `QUOTA_EXEMPT_KINDS`（确认卡/审计行/运维通知），`agent_note` 的总额度
+  检查、dispatcher 的 `_capped()` 与收盘统计统一用它；
+- 新增 2 条行为用例（pusher 侧、dispatcher 侧），改前均红。
+
+### 更正 v0.2.227 的说明（独立评审 Important）
+
+`asyncio.to_thread` 把 ntfy 网络调用移出了事件循环线程，但 agent 主循环只有
+`run()` 一个协程，`await` 期间这一轮仍会等推送返回——**不能说"不卡主循环"**。
+代码保留（与 `agent/loop.py` 的推送写法一致，避免在循环线程里做阻塞 I/O），
+注释与测试文档已改正。收益是循环线程不被阻塞调用占住，不是调度零延迟。
+
+后端 **1908 passed, 3 skipped**。
+
 ## [0.2.227] - 2026-12-10
 
 ### 豁免通知不再反占行情额度（评审 P1）

@@ -15,6 +15,11 @@ from dataclasses import dataclass
 
 PUSHED_STATUS = ("pending", "accepted")
 NON_PUSH_KINDS = ("confirm_card", "confirm_result")
+#: 不占**推送总上限**（`notify.daily_cap`）的行。交互卡与审计行不是推送；
+#: 运维通知（`agent_note_ops`）按设计豁免——但原来只豁免"它自己被挡"，
+#: 没有豁免"它占名额"：59 条行情 + 1 条运维之后，`pushed_today` 数到 60，
+#: 下一条 P1 被 dispatcher 压掉（v0.2.228，独立评审）。
+QUOTA_EXEMPT_KINDS = (*NON_PUSH_KINDS, "agent_note_ops")
 CHANNEL_A_KINDS = ("breakout", "breakdown")
 #: 通道 B 便签的两种 kind。行情便签占额度；运维通知（收盘清扫、放弃回访、
 #: 满额提示）不占——但两者共用一套 seq 编号，撞号会让 ntfy 把新通知当成

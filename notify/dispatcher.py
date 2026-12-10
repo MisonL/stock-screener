@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 
 from notify.hmac_sign import ensure_secret
 
-from notify.policy import NON_PUSH_KINDS, pushed_today, recent_independent_push
+from notify.policy import QUOTA_EXEMPT_KINDS, pushed_today, recent_independent_push
 from notify.drill import drill_skip
 from notify.templates import (BriefRow, CloseStats, Message, SigRow, render_alert, render_batch,
                               render_breakdown, render_breakout, render_close_digest,
@@ -182,7 +182,7 @@ class Dispatcher:
         # 日熔断会被提前触发。
         # 口径与批2 共用 policy 一份：只计「新通知」——第二段是同一 seq 的更新、
         # 确认卡是交互卡、confirm_result 是审计行，三者都不占额度
-        n = pushed_today(self.conn, exclude_segments=(2,), exclude_kinds=NON_PUSH_KINDS,
+        n = pushed_today(self.conn, exclude_segments=(2,), exclude_kinds=QUOTA_EXEMPT_KINDS,
                          day=day)
         return n >= self.cfg.notify.daily_cap
 
@@ -465,7 +465,7 @@ class Dispatcher:
         day = self.clock.today()
         # 按 seq_id 去重：合并批的成员行是同一「条」，按行数算等于把 1 条算成 N 条
         pushed = pushed_today(self.conn, exclude_segments=(2,),
-                              exclude_kinds=NON_PUSH_KINDS, day=day)
+                              exclude_kinds=QUOTA_EXEMPT_KINDS, day=day)
         suppressed = self.conn.execute(
             "SELECT count(*) FROM push_log WHERE trade_date=? AND status='suppressed'", (day,)).fetchone()[0]
         by_kind = {r[0]: r[1] for r in self.conn.execute(

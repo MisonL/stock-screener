@@ -33,6 +33,11 @@ _CRITICAL_EXTRA_DEFAULT = 3
 _NOTE_GAP_DEFAULT = 45
 
 AGENT_NOTE_KIND = "agent_note"       # channel_b_today / recent_independent_push 都按它识别
+#: 运维性通知单独一种 kind（v0.2.227，评审 P1）：它们绕开通道 B 上限，但原来
+#: 仍以 `agent_note` 记账，于是 `channel_b_today()` 照样把它们数进去——8 条普通
+#: + 1 条豁免之后，当天只剩 6 个行情名额，白丢一个。分开 kind 后，额度计数
+#: 与间隔节流（`last_agent_note_at`）天然只认 `agent_note`。
+AGENT_NOTE_OPS_KIND = "agent_note_ops"
 CONFIRM_KIND = "confirm_card"
 OPEN_SEQ = "open-{trade_date}"
 DRILL_ENV = "SS_DRILL"
@@ -299,6 +304,11 @@ class AgentPusher:
 
         之所以能安全豁免：这类便签由 `_flush_give_up()` 按原因每天最多各一条，
         且仍然受 `channel_b_daily_cap`(15) 约束——不存在刷屏风险。
+
+        `exempt_from_channel_b_cap`：**运维性通知**（收盘清扫、放弃回访、满额提示）
+        不占通道 B 的行情名额，落库时用 `agent_note_ops` 这个独立 kind，
+        因此 `channel_b_today()` 与 `last_agent_note_at()` 都不会把它算进去
+        （v0.2.227，评审 P1：原来只绕上限、照样计数，白丢一个行情名额）。
         """
         if self._drill_skip("agent_note", code=code, target=target):
             return None
@@ -412,7 +422,11 @@ class AgentPusher:
 
             text = getattr(grounded, "text", None) or getattr(decision, "body", "") or ""
             seq_id = self._note_seq(code, target, today)
-            row_id = self._insert(code=code6_of(code) if code else None, kind=AGENT_NOTE_KIND,
+            # **运维通知不进行情额度的账**（v0.2.227）：计数口径只认
+            # `agent_note`，所以豁免行必须用另一个 kind 落库。seq 编号仍
+            # 共用 `agent_notes_today`（它数两种 kind），不会撞号。
+            kind = AGENT_NOTE_OPS_KIND if exempt_from_channel_b_cap else AGENT_NOTE_KIND
+            row_id = self._insert(code=code6_of(code) if code else None, kind=kind,
                                   level="P2", seq_id=seq_id, segment=1, body=text,
                                   event_id=None, signal_id=None, trade_date=today)
             if own_tx:

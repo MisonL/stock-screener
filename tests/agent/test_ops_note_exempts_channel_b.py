@@ -13,6 +13,7 @@ import pytest
 
 from agent.push import AgentPusher
 from agent.decision import TurnDecision
+from notify.policy import channel_b_today
 from tests.helpers import SH
 from datetime import datetime
 
@@ -28,7 +29,7 @@ class _Clock:
         return int(self._when.strftime("%Y%m%d"))
 
 
-def _pusher(conn, cap=15, extra=0, notify_cap=60):
+def _pusher(conn, cap=15, extra=0, notify_cap=60, gap=0):
     from core.config import load_config
     from pathlib import Path
 
@@ -38,7 +39,7 @@ def _pusher(conn, cap=15, extra=0, notify_cap=60):
     cfg = SimpleNamespace(
         agent=SimpleNamespace(channel_b_daily_cap=cap,
                               channel_b_critical_extra=extra,
-                              agent_note_min_gap_s=0),
+                              agent_note_min_gap_s=gap),
         notify=SimpleNamespace(daily_cap=notify_cap),
         enabled_markets=lambda: ["cn_main"],
     )
@@ -76,3 +77,66 @@ def test_ops_note_passes_when_explicitly_exempt(conn):
                        None, None, None, exempt_from_total_cap=True,
                        exempt_from_channel_b_cap=True, critical=True)
     assert seq, "运维性通知仍被通道 B 上限挡住，收盘清扫会永远 wait"
+
+
+# ---- 豁免通知不能反占行情额度（v0.2.227，评审 P1）-------------------------
+#
+# 原来的实现只是让运维通知**绕过**上限，它照样以 `kind='agent_note'` 写进
+# `push_log`，于是 `channel_b_today()` 也把它数进去：8 条普通 + 1 条豁免之后，
+# 当天只剩 6 个普通名额——白丢一个。修法是给豁免行单独的 kind，让它天然
+# 不进行情额度的计数；间隔节流与 seq 编号也必须跟着分开看。
+
+
+def test_ops_note_does_not_eat_a_channel_b_slot(conn):
+    """8 条普通 + 1 条运维之后，普通便签还能再发 7 条（而不是 6 条）。"""
+    _fill(conn, 8)
+    p = _pusher(conn, cap=15)
+    assert p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="ops"),
+                        None, None, None, exempt_from_total_cap=True,
+                        exempt_from_channel_b_cap=True, critical=True), "运维通知没发出去"
+
+    accepted = 0
+    for _ in range(10):
+        if p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="x"),
+                        None, None, None):
+            accepted += 1
+    assert accepted == 7, (
+        f"运维通知吃掉了行情额度：8 条普通之后只发出 {accepted} 条（应为 7）")
+
+
+def test_ops_note_is_stored_with_its_own_kind(conn):
+    """运维通知必须与行情便签分开记账，计数才知道该排除谁。"""
+    _fill(conn, 1)
+    p = _pusher(conn, cap=15)
+    p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="ops"),
+                 None, None, None, exempt_from_total_cap=True,
+                 exempt_from_channel_b_cap=True, critical=True)
+    kind = conn.execute("SELECT kind FROM push_log ORDER BY id DESC LIMIT 1").fetchone()[0]
+    assert kind == "agent_note_ops", f"运维通知仍记成行情便签：{kind}"
+    assert channel_b_today(conn, 20261207) == 1, "运维通知被算进了通道 B 计数"
+
+
+def test_ops_note_does_not_open_the_gap_throttle(conn):
+    """运维通知不能把普通便签的间隔节流打开。
+
+    `last_agent_note_at()` 只该看行情便签：收盘清扫的通知刚发完，用户下一句
+    真正需要看的行情提醒不该因此被静默 45 秒。
+    """
+    p = _pusher(conn, cap=15, gap=600)
+    assert p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="ops"),
+                        None, None, None, exempt_from_total_cap=True,
+                        exempt_from_channel_b_cap=True, critical=True)
+    seq = p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="y"),
+                       None, None, None)
+    assert seq, "运维通知之后的第一条普通便签被间隔节流挡掉了"
+
+
+def test_ops_and_regular_notes_get_different_seq_ids(conn):
+    """seq 编号必须覆盖两种 kind：撞号会让 ntfy 把一条通知当成另一条的更新。"""
+    p = _pusher(conn, cap=15)
+    ops = p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="ops"),
+                       None, None, None, exempt_from_total_cap=True,
+                       exempt_from_channel_b_cap=True, critical=True)
+    regular = p.agent_note(TurnDecision(kind="speak", speak=True, level="P2", body="x"),
+                           None, None, None)
+    assert ops and regular and ops != regular, f"seq 撞号：{ops!r} / {regular!r}"

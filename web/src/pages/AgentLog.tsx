@@ -161,6 +161,8 @@ const PUSH_KIND: Record<string, string> = {
   breakout: "突破",
   breakdown: "跌破",
   agent_note: "agent 便签",
+  // 运维通知（收盘清扫/放弃回访/满额提示）不占行情额度，单独显示便于对账
+  agent_note_ops: "运维通知",
   open_brief: "开盘简报",
   close_digest: "收盘摘要",
   confirm_card: "确认卡",

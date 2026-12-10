@@ -16,6 +16,10 @@ from dataclasses import dataclass
 PUSHED_STATUS = ("pending", "accepted")
 NON_PUSH_KINDS = ("confirm_card", "confirm_result")
 CHANNEL_A_KINDS = ("breakout", "breakdown")
+#: 通道 B 便签的两种 kind。行情便签占额度；运维通知（收盘清扫、放弃回访、
+#: 满额提示）不占——但两者共用一套 seq 编号，撞号会让 ntfy 把新通知当成
+#: 旧消息的更新，所以 `agent_notes_today()` 必须把两种都数上。
+AGENT_NOTE_KINDS = ("agent_note", "agent_note_ops")
 
 
 @dataclass
@@ -94,10 +98,12 @@ def pushed_today(conn, kinds=None, channel: str | None = None, exclude_segments=
 
 
 def last_agent_note_at(conn, day: int | None = None) -> str | None:
-    """今天最后一条**已发出**的通道 B 便签时间（无则 `None`）。
+    """今天最后一条**已发出的行情便签**时间（无则 `None`）。
 
     与 `channel_b_today()` 同一口径（`agent_note` / `segment=1` / pending|accepted）：
     计数与间隔判断必须看同一批行，否则"算进去但不算间隔"会让节流忽紧忽松。
+    **运维通知（`agent_note_ops`）不算**：它们不占行情额度，也不该把用户
+    真正需要看的行情提醒静默 45 秒（v0.2.227，评审 P1）。
     """
     today = day if day is not None else _today()
     row = conn.execute(
@@ -124,15 +130,17 @@ def channel_b_today(conn, day: int | None = None) -> int:
 
 
 def agent_notes_today(conn, day: int | None = None) -> int:
-    """今天写过的通道 B 条目数（**含被压的**）：`seq_id` 的 `n` 用它的下一号。
+    """今天写过的便签条目数（**含被压的、含运维通知**）：`seq_id` 的 `n` 用它的下一号。
 
-    与 `channel_b_today` 口径不同是有意的：序号必须单调，否则被压条目会和后来者
-    撞同一个 `seq_id`；而「今天推了几条」只看真的推出去的。
+    与 `channel_b_today` 口径不同是有意的：序号必须单调且**跨 kind 唯一**，
+    否则被压条目会撞号，运维通知也会和行情便签撞号——ntfy 会按同一 seq
+    覆盖消息，用户看到的是两条通知互相顶掉。
     """
     today = day if day is not None else _today()
+    marks = ",".join("?" * len(AGENT_NOTE_KINDS))
     row = conn.execute(
-        "SELECT count(*) FROM push_log WHERE kind = 'agent_note' AND trade_date = ?",
-        (today,)).fetchone()
+        f"SELECT count(*) FROM push_log WHERE kind IN ({marks}) AND trade_date = ?",
+        (*AGENT_NOTE_KINDS, today)).fetchone()
     return int(row[0]) if row else 0
 
 

@@ -63,6 +63,29 @@ def default_morning_cap(total: int) -> int:
     return min(total, total // 2 + 1) if total else 0
 
 
+def channel_b_morning_cap(agent_cfg, total: int) -> int:
+    """上午（13:00 前）实际可用的通道 B 条数。**算法只有一份**（v0.2.230）。
+
+    - 缺键 → `default_morning_cap(total)`（15 → 8）；
+    - 显式配 `0` 或负数 → 不预留，退回 `total`（那是运维的选择）；
+    - 配坏值（`None` / 文本）→ 读失败，退回 `total`：宁可多发，
+      也不能因为配置写错把盯盘的开口能力关掉；
+    - 无论配多少，**永远不超过 `total`**。
+
+    原来 `agent/main.py::_morning_cap` 与 `agent/push.py::agent_note` 各写一遍同样的
+    判断（两处恰好等价），上下文再要显示「今天最多还能兑现几条回访」就是第三份——
+    三份迟早分家，分家的表现是「告诉模型还能排，push 侧把它丢掉」。
+    """
+    total = max(0, int(total))
+    try:
+        val = int(getattr(agent_cfg, "channel_b_morning_cap", default_morning_cap(total)))
+    except (TypeError, ValueError):
+        return total
+    if val <= 0:
+        return total
+    return min(val, total)
+
+
 _COLS = "id, ts, code, kind, level, seq_id, segment, status, trade_date, event_id"
 
 

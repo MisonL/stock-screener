@@ -20,7 +20,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from agent.schedule import review_room, schedule_day
+from agent.schedule import followup_room
 
 
 DEFAULT_MAX_CHARS = 6000
@@ -179,7 +179,7 @@ def _history_block(conn, now: datetime, limit: int) -> tuple[str, list[dict]]:
 
 
 def _review_room(conn, cfg, now: datetime) -> tuple[str, dict | None]:
-    """「今天还能排几条回访」那一行，以及它的原始数据。
+    """「今天最多还能兑现几条回访」那一行，以及它的原始数据。
 
     **为什么必须有这一行**（v0.2.230）：v0.2.224 加排期闸门时的原话是
     「宁可少排、让模型在排期时做取舍」，但那个数从来没进过上下文——模型每轮照常
@@ -187,22 +187,27 @@ def _review_room(conn, cfg, now: datetime) -> tuple[str, dict | None]:
     2026-12-09/10 各有 **33 / 24** 次排期被拒，每一条都是一句已经发出去、
     并且不会兑现的话。收盘说明只是事后承认，用户当时已经被骗过一次。
 
-    名额读不到（`review_room` 返回 None）时**整行不写**：按「不注入任何阈值数值」
-    的老规矩，宁可模型不知道，也不能给它一个编出来的数当事实引用。
+    取的数来自 `agent.schedule.followup_room`：排期名额**和**通道 B 推送额度取小的
+    那个——上午只花 8 条，额度花完时回访照样跑、便签却被丢掉，光报排期余量等于
+    换一种方式放空承诺。
 
-    数字给的是**今天**这一期。跨过零点的排期（`schedule_next` 上千分钟）在闸门那边
-    算的是明天的名额，两者会差一天——盘后没有心跳（`next_heartbeat` 直接跳到次日
-    09:15），这条路实际走不到，真要支持再按天分开报。
+    名额读不到（返回 None）时**整行不写**：按「不注入任何阈值数值」的老规矩，
+    宁可模型不知道，也不能给它一个编出来的数当事实引用。
+
+    跨零点的排期（`schedule_next` 上千分钟）在闸门那边算的是明天的名额，这里报的是
+    今天——盘后没有心跳（`next_heartbeat` 直接跳到次日 09:15），这条路走不到。
     """
-    room = review_room(conn, getattr(getattr(cfg, "agent", None), "channel_b_daily_cap", None),
-                       schedule_day(now))
+    room = followup_room(conn, getattr(cfg, "agent", None), now)
     if room is None:
         return "", None
+    detail = f"已排 {room['scheduled']}/{room['cap']}"
+    if room["pushed"] is not None:
+        detail += f"，推送已用 {room['pushed']}/{room['push_cap']}"
     if room["left"] <= 0:
-        return (f"【回访容量】今日待触发回访 {room['used']}/{room['cap']} 已排满 —— "
+        return (f"【回访容量】今天回访名额已用完（{detail}）—— "
                 "不要承诺稍后回访，把结论现在说完"), room
-    return (f"【回访容量】今日待触发回访 {room['used']}/{room['cap']}，"
-            f"还能再排 {room['left']} 条 —— 超过这个数的回访不要承诺"), room
+    return (f"【回访容量】今天最多还能兑现 {room['left']} 次回访（{detail}）"
+            f"—— 超过 {room['left']} 次不要承诺，引用出处写 ctx.review_room.left"), room
 
 
 def _confirm_block(conn, now: datetime) -> tuple[str, list[dict]]:

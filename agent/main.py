@@ -26,7 +26,7 @@ from agent.loop import (BUDGET_EXHAUSTED_WHY, BUDGET_TOO_LARGE_WHY,
 from agent.schedule import (after_alarm, due_alarms, next_heartbeat, release_alarm, review_room,
                             schedule_alarm, schedule_day, set_fired_turn)
 from core.clock import SH, SystemClock, TradingCalendar
-from notify.policy import default_morning_cap
+from notify.policy import channel_b_morning_cap
 
 SLEEP_OUT_OF_SESSION_S = 60
 LOOP_EVERY_S = 2
@@ -646,15 +646,12 @@ class AgentMain:
 
         **缺键与读失败是两件事**（v0.2.229）：缺键用 `default_morning_cap()`
         （15 → 8，站点 `agent.yaml` 是保留文件、没有这个键）；读失败才退回总量。
+
+        判断本身抽到了 `notify.policy.channel_b_morning_cap`（v0.2.230）：
+        `agent/push.py::agent_note` 与喂模型的容量提示都按同一个数走，
+        三份写法分家时的表现是"告诉模型还能排、推送侧把它丢掉"。
         """
-        try:
-            v = int(getattr(self.deps.cfg.agent, "channel_b_morning_cap",
-                            default_morning_cap(total)))
-        except Exception:                              # noqa: BLE001
-            return total
-        if v <= 0:
-            return total
-        return min(v, total)
+        return channel_b_morning_cap(self.deps.cfg.agent, total)
 
     def _notify_cap_exhausted(self, now) -> None:
         """通道 B 当天第一次满额时发一条提示（**每个自然日至多一次**）。
@@ -683,9 +680,7 @@ class AgentMain:
                 return                            # 测试/影子期没有推送通道：不写键，将来能发就发
             cap = int(self.deps.cfg.agent.channel_b_daily_cap)
             if morning:
-                mc = int(getattr(self.deps.cfg.agent, "channel_b_morning_cap",
-                                 default_morning_cap(cap)) or 0)
-                used_cap = mc if 0 < mc < cap else cap
+                used_cap = channel_b_morning_cap(self.deps.cfg.agent, cap)
                 # 说清楚"上午的额度"，并明确下午还有多少——别让用户以为今天没戏了
                 body = (f"上午通道 B 的 {used_cap} 条名额已用完，下午 13:00 后还有"
                         f" {cap - used_cap} 条。这不是故障，是给下午留额度的设计；"

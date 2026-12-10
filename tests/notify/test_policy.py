@@ -150,3 +150,40 @@ def test_all_production_calls_pass_explicit_day():
             if not has_day:
                 offenders.append(f"{path}:{node.lineno} {name}()")
     assert offenders == [], f"这些调用没显式传 day：{offenders}"
+
+
+# ---- 上午封顶只有一份算法（v0.2.230） ---------------------------------------
+# `agent/main.py::_morning_cap` 与 `agent/push.py::agent_note` 原来各写一遍
+# "缺键 → 一半多一点、0 → 不预留、读失败 → 退回总量"。上下文要显示"今天最多还能
+# 兑现几条回访"就必须用同一个数，否则会出现"告诉模型还能排、push 侧把它丢掉"。
+
+def _agent_cfg(**kw):
+    from types import SimpleNamespace
+    return SimpleNamespace(**kw)
+
+
+def test_morning_cap_missing_key_defaults_to_half_plus_one():
+    from notify.policy import channel_b_morning_cap
+
+    assert channel_b_morning_cap(_agent_cfg(), 15) == 8
+
+
+def test_morning_cap_zero_means_no_reserve():
+    from notify.policy import channel_b_morning_cap
+
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=0), 15) == 15
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=-3), 15) == 15
+
+
+def test_morning_cap_never_exceeds_total():
+    from notify.policy import channel_b_morning_cap
+
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=99), 15) == 15
+
+
+def test_morning_cap_unreadable_falls_back_to_total():
+    """`None` / 文本这类坏值是"读失败"，退回总量：宁可多发，不能把盯盘关掉。"""
+    from notify.policy import channel_b_morning_cap
+
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=None), 15) == 15
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap="abc"), 15) == 15

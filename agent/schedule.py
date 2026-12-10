@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from core.clock import SH
+from notify.policy import channel_b_morning_cap, channel_b_today
 
 #: 心跳节奏的**默认值**。真实来源是 `config/agent.yaml::heartbeat`，
 #: 由 `next_heartbeat(now, hb)` 的 `hb` 参数传入；这些常量只是"没传就用它们"，
@@ -250,4 +251,40 @@ def review_room(conn, cap, day: str) -> dict | None:
         return None
     used = pending_count(conn, day)
     return {"day": day, "used": used, "cap": cap, "left": max(0, cap - used)}
+
+
+def _hour(now: datetime) -> int:
+    """按上海时区取小时；**naive 时间就按它自己的小时**（不假设本机时区）。"""
+    return now.astimezone(SH).hour if getattr(now, "tzinfo", None) else now.hour
+
+
+def followup_room(conn, agent_cfg, now: datetime) -> dict | None:
+    """今天**最多还能兑现几条回访** = 排期名额与通道 B 推送额度的较小者。
+
+    只看排期名额不够（v0.2.230，评审 P2）：上午真正的天花板是
+    `channel_b_morning_cap`（15 → 8）。额度花完后 `agent_note` 会把便签直接丢掉——
+    回访照样跑，只是跑完说不出话。这时对模型说「还能再排 10 条」，只是把
+    空头承诺从「排不上」换成「说了等于没说」，比原来更像保证。
+
+    返回 `{'day','scheduled','cap','schedule_left','pushed','push_cap','push_left','left'}`；
+    日上限读不出来时返回 None（调用方整行不写，别编数字）。
+    老库里没有 `push_log` 表时只给排期那一半：`push_cap=None`、`left == schedule_left`。
+    """
+    day = schedule_day(now)
+    room = review_room(conn, getattr(agent_cfg, "channel_b_daily_cap", None), day)
+    if room is None:
+        return None
+    total = room["cap"]
+    try:
+        pushed = channel_b_today(conn, int(day.replace("-", "")))
+    except Exception:                          # noqa: BLE001 —— 批1 库可能没有 push_log
+        pushed = None
+        push_cap = None
+    else:
+        push_cap = channel_b_morning_cap(agent_cfg, total) if _hour(now) < 13 else max(0, total)
+    push_left = None if pushed is None else max(0, push_cap - pushed)
+    left = room["left"] if push_left is None else min(room["left"], push_left)
+    return {"day": day, "scheduled": room["used"], "cap": total,
+            "schedule_left": room["left"], "pushed": pushed, "push_cap": push_cap,
+            "push_left": push_left, "left": left}
 

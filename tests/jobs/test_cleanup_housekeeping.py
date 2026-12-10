@@ -13,10 +13,20 @@ from datetime import datetime, timedelta
 
 from core.clock import FixedClock
 from core.db import connect, migrate
-from jobs.cleanup import JOB_STATE_DAILY_PREFIXES, cleanup
+from jobs.cleanup import cleanup
 from tests.helpers import SH
 
 NOW = datetime(2026, 11, 29, 16, 0, tzinfo=SH)
+
+#: 代表性前缀（**不是**实现里的白名单）：清理逻辑现在按"名字里有没有日期段"
+#: 兜底，任何没登记过的新按天键也会被清掉——见下面的未登记键用例。
+SAMPLE_PREFIXES = (
+    "agent_close", "eod", "sector_members", "review.missed_alarms",
+    "agent.paced_skip", "push.dropped", "alarm_give_up", "llm_failover.count",
+    "agent.cap_skip", "alerted.actions_failed", "agent.note.unverified",
+    "pool.candidates", "cleanup.last", "agent.cap_notice",
+    "agent.schedule.refused", "review.schedule_refused",
+)
 
 
 class _Alerts:
@@ -38,7 +48,7 @@ def test_dated_job_state_keys_are_pruned(tmp_path):
     old = (NOW - timedelta(days=45)).strftime("%Y%m%d")
     fresh = (NOW - timedelta(days=2)).strftime("%Y%m%d")
     with c:
-        for prefix in JOB_STATE_DAILY_PREFIXES:
+        for prefix in SAMPLE_PREFIXES:
             c.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
                       (f"{prefix}.{old}",))
             c.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
@@ -53,7 +63,7 @@ def test_dated_job_state_keys_are_pruned(tmp_path):
     cleanup(c, FixedClock(NOW), dispatcher=None, data_dir=str(tmp_path))
 
     left = {r[0] for r in c.execute("SELECT name FROM job_state")}
-    for prefix in JOB_STATE_DAILY_PREFIXES:
+    for prefix in SAMPLE_PREFIXES:
         assert f"{prefix}.{old}" not in left, f"{prefix} 的过期键没被清"
         assert f"{prefix}.{fresh}" in left, f"{prefix} 的新键被误删"
     # **`alarm_give_up.<原因>.<日期>` 是按天键，过期就该删**（原来这条断言写反了：
@@ -61,6 +71,38 @@ def test_dated_job_state_keys_are_pruned(tmp_path):
     # 真正要守住的是"完全不含 8 位日期段的键不许碰"，用下面这条来测。
     assert "alarm_give_up.额度不足" in left, "无日期段的键被误删了"
     assert "alarm_give_up.额度不足.20251101" not in left, "过期的按天键没被清"
+
+
+def test_unregistered_dated_keys_are_still_pruned(tmp_path):
+    """**没登记过前缀的新按天键也必须被清掉**（v0.2.229，评审 Minor）。
+
+    原来的实现只扫 `JOB_STATE_DAILY_PREFIXES` 白名单：新加一个按天键
+    忘了登记，就永远留在库里。生产已实测到三个漏网的
+    （`agent.schedule.refused` / `agent.cap_notice` / `review.schedule_refused`）。
+    现在按"名字里有没有像日期的 8 位段"兜底，白名单不再是唯一防线。
+    """
+    c = _conn(tmp_path)
+    old = (NOW - timedelta(days=45)).strftime("%Y%m%d")
+    fresh = (NOW - timedelta(days=2)).strftime("%Y%m%d")
+    with c:
+        for name in (f"brand.new.daily.{old}", f"another.key.{old}.am",
+                     f"brand.new.daily.{fresh}"):
+            c.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')", (name,))
+        # 8 位但不是日期（2026-13-01 不存在）：绝不能删
+        c.execute("INSERT OR REPLACE INTO job_state(name, value)"
+                  " VALUES ('anomaly.batch.20261301', '1')")
+        # 纯数字 ID，不是日期：绝不能删
+        c.execute("INSERT OR REPLACE INTO job_state(name, value)"
+                  " VALUES ('anomaly.batch.12345678', '1')")
+
+    cleanup(c, FixedClock(NOW), dispatcher=None, data_dir=str(tmp_path))
+
+    left = {r[0] for r in c.execute("SELECT name FROM job_state")}
+    assert f"brand.new.daily.{old}" not in left, "未登记的过期按天键没被清"
+    assert f"another.key.{old}.am" not in left, "日期在中间的未登记键没被清"
+    assert f"brand.new.daily.{fresh}" in left, "未登记的新键被误删"
+    assert "anomaly.batch.20261301" in left, "无效日期段被当成日期删了"
+    assert "anomaly.batch.12345678" in left, "纯数字 ID 被当成日期删了"
 
 
 def test_gap_backlog_raises_an_alert(tmp_path):

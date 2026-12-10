@@ -22,6 +22,11 @@ SCHEMA_DIR = Path(__file__).parent / "schema"
 
 
 def connect(path: Path | None = None, readonly: bool = False) -> sqlite3.Connection:
+    # **跨线程使用的前提**（agent 主循环，v0.2.229 评审 Minor）：这条连接是
+    # `check_same_thread=False` 的共享连接，`agent/main.py` 里所有
+    # `asyncio.to_thread(...)` 调用都**必须被 await**。一旦有人改成
+    # fire-and-forget 的并发任务，同一连接上的事务会交错，抛
+    # `cannot start a transaction within a transaction`——本仓库为它修过两次。
     if path is None:
         path = Path(os.environ.get("SS_DB_PATH", str(DEFAULT_DB_PATH)))
     path = Path(path)

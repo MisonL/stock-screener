@@ -54,61 +54,44 @@ def _has_table(conn, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
-#: `job_state` 里**按天记账**的键前缀（`<前缀>.<YYYYMMDD>`）。
-#:
-#: 这些键是"今天这件事做完了"的幂等标记，过几天就没有意义了，但原来**从不删除**：
-#: 生产实测 53 个带日期的键（`agent_close` 20 / `eod` 14 / `sector_members` 13 …），
-#: 每天 +3、永远增长。表小，但它是"只增不减"的，容器跑一年就是上千行。
-JOB_STATE_DAILY_PREFIXES = (
-    "agent_close",
-    "eod",
-    "sector_members",
-    "review.missed_alarms",
-    "open_done",
-    "auction_done",
-    # 下面四个是**每天都在新增**的（原来不在表里，等于"只增不减"只修了一半）：
-    "agent.paced_skip",          # 每天 1 条
-    "push.dropped",              # 每天若干条，日期在**中间**
-    "alarm_give_up",             # 每天若干条，日期在**中间**
-    "llm_failover.count",        # 每天 1 条
-    # **以下几组是 v0.2.198 期间新加的，差点又变成"只增不减"**：
-    # 实测生产有 5 个带日期的键不在名单里（谁写的都有，就是没人删）。
-    "agent.cap_skip",            # 通道 B 满额计数：`alarm_ticks` / `heartbeat` 各 1 条/天
-    "alerted.actions_failed",    # 除权失败告警的按天去重键，1 条/天
-    "agent.note.unverified",     # 「整条校验失败」被拦下的便签计数，1 条/天
-    "pool.candidates",           # 每天每个市场 1 条（`pool.candidates.<market>.<日期>`）
-    "cleanup.last",              # 每次清理 1 条，记录淘汰总行数
-)
+def _date_segment(name: str) -> int | None:
+    """名字里**像日期**的 8 位段（2020-2099 年、月 1-12、日 1-31）；没有则 `None`。
+
+    纯数字 ID（`12345678`）与无效日期（`20261301`）都不算，避免误删。
+    """
+    for part in name.split("."):
+        if len(part) != 8 or not part.isdigit():
+            continue
+        year, month, day = int(part[:4]), int(part[4:6]), int(part[6:])
+        if 2020 <= year <= 2099 and 1 <= month <= 12 and 1 <= day <= 31:
+            return int(part)
+    return None
 
 
 def _prune_dated_job_state(conn, now, keep_days: int) -> int:
-    """删掉 `keep_days` 天前的按天 `job_state` 键，返回删除行数。"""
+    """删掉 `keep_days` 天前的按天 `job_state` 键，返回删除行数。
+
+    这些键是"今天这件事做完了"的幂等标记，过几天就没有意义了，但原来**从不删除**：
+    生产实测 53 个带日期的键，每天 +3、永远增长。
+
+    **不靠前缀白名单**（v0.2.229，独立评审 Minor）：凡名字里含过期日期段的键
+    一律删，所以新加的按天键漏登记也不会只增不减。生产已实测漏过三个
+    （`agent.schedule.refused` / `agent.cap_notice` / `review.schedule_refused`），
+    原先的守卫用例是硬编码清单，新键永远查不出来。
+    日期可能在任意一段（`push.dropped.<日>.<原因>`、`alarm_give_up.<原因>.<日>`）。
+    """
     cutoff = int((now - timedelta(days=keep_days)).strftime("%Y%m%d"))
-    removed = 0
-    # **必须在事务里**（v0.2.177，审查发现）：原来这三行裸 DELETE 会隐式开启写事务
+    # **必须在事务里**（v0.2.177，审查发现）：原来裸 DELETE 会隐式开启写事务
     # 并一直挂着，紧接着 `cleanup` 里的 `dispatcher.alert()` 第一句就是
     # `BEGIN IMMEDIATE` → 抛 `cannot start a transaction within a transaction`，
     # 于是整轮 cleanup 报失败，而 `gap_backlog` 那条告警**一次都落不了库**。
     with conn:
-        for prefix in JOB_STATE_DAILY_PREFIXES:
-            rows = conn.execute(
-                "SELECT name FROM job_state WHERE name LIKE ?", (f"{prefix}.%",)).fetchall()
-            stale = []
-            for (name,) in rows:
-                # **日期可能不在最后一段**：`push.dropped.<日>.<原因>`、
-                # `alarm_give_up.<原因>.<日>` 都是这种形状，只看后缀永远匹配不上，
-                # 于是"清理按天键"这件事只对一半的键成立。这里扫描**任意一段**。
-                parts = name.split(".")
-                day = next((p for p in parts if len(p) == 8 and p.isdigit()), None)
-                if day is not None and int(day) < cutoff:
-                    stale.append(name)
-                elif day is None and len(parts) > 1 and parts[-1].isdigit() \
-                        and len(parts[-1]) != 8:
-                    continue                       # 非日期后缀（如 `额度不足`）不碰
-            for name in stale:
-                conn.execute("DELETE FROM job_state WHERE name = ?", (name,))
-            removed += len(stale)
-    return removed
+        rows = conn.execute("SELECT name FROM job_state").fetchall()
+        stale = [name for (name,) in rows
+                 if (day := _date_segment(name)) is not None and day < cutoff]
+        for name in stale:
+            conn.execute("DELETE FROM job_state WHERE name = ?", (name,))
+    return len(stale)
 
 
 def cleanup(conn, clock, dispatcher=None, data_dir: str = "/app/data") -> dict[str, int]:

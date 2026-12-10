@@ -36,14 +36,15 @@ class _Ntfy:
 
 
 def _pusher(conn, when, cap=15, morning=8, extra=0):
-    cfg = SimpleNamespace(
-        agent=SimpleNamespace(channel_b_daily_cap=cap,
-                              channel_b_morning_cap=morning,
-                              channel_b_critical_extra=extra,
-                              agent_note_min_gap_s=0),
-        notify=SimpleNamespace(daily_cap=60),
-        enabled_markets=lambda: ["cn_main"],
-    )
+    agent = SimpleNamespace(channel_b_daily_cap=cap,
+                            channel_b_critical_extra=extra,
+                            agent_note_min_gap_s=0)
+    # `morning=None`：模拟**站点 agent.yaml 没有这个键**（生产实测就是这种）
+    if morning is not None:
+        agent.channel_b_morning_cap = morning
+    cfg = SimpleNamespace(agent=agent,
+                          notify=SimpleNamespace(daily_cap=60),
+                          enabled_markets=lambda: ["cn_main"])
     return AgentPusher(conn, _Ntfy(), cfg, _Clock(when))
 
 
@@ -89,3 +90,17 @@ def test_ops_note_ignores_morning_cap(conn):
                        None, None, None, exempt_from_total_cap=True,
                        exempt_from_channel_b_cap=True, critical=True)
     assert seq
+
+
+def test_missing_morning_cap_key_defaults_to_8(conn):
+    """站点 agent.yaml 没有这个键时，默认按「一半多一点」预留（15 → 8）。
+
+    2026-12-10 生产核实：站点配置确实没有该键，而原来的
+    `getattr(..., cap)` 回落等于"完全不预留"——v0.2.215 的说明与实现相反，
+    上午封顶一直没生效。
+    """
+    _fill(conn, 8)
+    p = _pusher(conn, datetime(2026, 12, 9, 10, 0, tzinfo=SH), morning=None)
+    assert _note(p) is None, "缺键时没有预留上午额度"
+    # 下午回到全量：同一条便签 14:00 能发出去
+    assert _note(_pusher(conn, datetime(2026, 12, 9, 14, 0, tzinfo=SH), morning=None))

@@ -35,11 +35,22 @@ class _Pusher:
 def _boss(conn, when, cap=15, morning=8, seq="seq-1"):
     b = AgentMain.__new__(AgentMain)
     p = _Pusher()
+    agent = SimpleNamespace(channel_b_daily_cap=cap)
+    if morning is not None:
+        agent.channel_b_morning_cap = morning
     b.deps = SimpleNamespace(conn=conn, pusher=p,
-                             cfg=SimpleNamespace(agent=SimpleNamespace(
-                                 channel_b_daily_cap=cap, channel_b_morning_cap=morning)))
+                             cfg=SimpleNamespace(agent=agent))
     b.clock = _Clock(when)
     return b, p
+
+
+def test_missing_morning_cap_key_notifies_the_default(conn):
+    """缺键时满额通知说的是默认预留值（8/7），不是总量（15）。"""
+    b, p = _boss(conn, datetime(2026, 12, 9, 10, 0, tzinfo=SH), morning=None)
+    b._notify_cap_exhausted(b.clock.now())
+    body = p.bodies[0]
+    assert "8 条" in body and "下午 13:00 后还有 7 条" in body, (
+        f"缺键时通知口径退回了总量：{body}")
 
 
 def test_morning_notice_states_the_morning_cap(conn):

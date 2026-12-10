@@ -50,6 +50,19 @@ def _rows(conn, sql: str, params) -> list[PushRow]:
             for r in conn.execute(sql, params).fetchall()]
 
 
+def default_morning_cap(total: int) -> int:
+    """缺键时的上午封顶：**一半多一点**（15 → 8），与 `config/agent.yaml` 一致。
+
+    2026-12-10 生产核实：站点 `agent.yaml` 是保留文件、没有这个键，而
+    `load_config()` 不会用 `_EMPTY_AGENT` 补齐——原来 `getattr(..., total)`
+    的回落等于"完全不预留"，与 v0.2.215 写下的说明相反，上午封顶一直没生效。
+
+    显式配 `0` 仍然表示不预留（那是运维的选择，不是缺键）。
+    """
+    total = max(0, int(total))
+    return min(total, total // 2 + 1) if total else 0
+
+
 _COLS = "id, ts, code, kind, level, seq_id, segment, status, trade_date, event_id"
 
 

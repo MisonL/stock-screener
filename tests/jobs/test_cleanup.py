@@ -230,36 +230,20 @@ def test_fetch_log_prune_never_deletes_backfill_resume_markers(conn):
     assert "<>" in extra or "!=" in extra, "条件写反了会只删 backfill、保留其余"
 
 
-def test_every_dated_job_state_key_has_a_prune_rule():
-    """**每个"按天记账"的 `job_state` 键都必须有清理规则**（v0.2.199）。
+def test_dated_key_detection_rejects_non_dates():
+    """按名字里的 8 位段兜底清理，但**不能把非日期当成日期**（v0.2.229）。
 
-    这个仓库反复吃过"只增不减"的亏：`JOB_STATE_DAILY_PREFIXES` 本来就是为它建的，
-    但新加的键常常忘记登记。生产实测（2026-12-03）有 5 个带日期的键不在名单里：
-    `agent.cap_skip.alarm_ticks/heartbeat.<日>`、`alerted.actions_failed.<日>`，
-    以及当时还没开始写的 `pool.candidates.<market>.<日>`。
-
-    这里不查数据库（单测没有生产数据），而是**把源码里所有 "写按天键" 的
-    f-string 形状抓出来**，逐个确认前缀已登记。
+    原来的守卫用例是硬编码清单，新键永远查不出来（独立评审 Minor）。
+    现在清理逻辑自己兜底，这里钉住"日期判定"这条唯一的边界。
     """
-    import re
-    from pathlib import Path
+    from jobs.cleanup import _date_segment
 
-    from jobs.cleanup import JOB_STATE_DAILY_PREFIXES
-
-    # 已知的、在源码里以 f-string 拼日期的 job_state 键前缀
-    expected = [
-        "agent.cap_skip",          # agent/main.py::_record_cap_skip
-        "alerted.actions_failed",  # jobs/main.py 除权失败告警去重
-        "pool.candidates",         # core/strategy/pool.py 候选数留痕
-        "agent.note.unverified",   # agent/push.py 拦下"整条校验失败"的便签计数
-    ]
-    for prefix in expected:
-        assert any(prefix == p or prefix.startswith(p + ".")
-                   or p.startswith(prefix + ".") for p in JOB_STATE_DAILY_PREFIXES), (
-            f"{prefix}.* 会每天新增，但不在 JOB_STATE_DAILY_PREFIXES 里")
-    # 顺带确认清理函数真的会处理"日期在中间"的形状
-    src = Path("jobs/cleanup.py").read_text(encoding="utf-8")
-    assert "parts = name.split" in src, "只按后缀解析日期，会漏掉日期在中间的键"
+    assert _date_segment("agent_close.20261210") == 20261210
+    assert _date_segment("push.dropped.20261210.通道 B 日上限") == 20261210
+    assert _date_segment("another.key.20261210.am") == 20261210
+    assert _date_segment("anomaly.batch.12345678") is None      # 纯数字 ID
+    assert _date_segment("anomaly.batch.20261301") is None      # 13 月
+    assert _date_segment("refresh_actions.cycle_done") is None
 
 
 def test_successful_cleanup_leaves_a_trace():
@@ -276,10 +260,10 @@ def test_successful_cleanup_leaves_a_trace():
     assert "report = cleanup(" in body, "清理结果被丢掉了"
     assert "每日清理：" in body, "成功路径没有日志"
     assert "cleanup.last." in body, "没有落 `job_state`，事后无法核对"
-    # 留痕键必须自己有清理规则，否则又是一条只增不减
-    from jobs.cleanup import JOB_STATE_DAILY_PREFIXES
+    # 留痕键带日期，会被"日期段兜底"清理（v0.2.229 起不再依赖前缀白名单）
+    from jobs.cleanup import _date_segment
 
-    assert any(p == "cleanup.last" for p in JOB_STATE_DAILY_PREFIXES)
+    assert _date_segment("cleanup.last.20261203") == 20261203
 
 
 def test_cleanup_log_counts_rows_not_percentages():

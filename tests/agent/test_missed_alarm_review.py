@@ -385,3 +385,25 @@ def test_refusal_notice_retries_when_send_fails(conn):
     assert m._answer_missed_alarms(now, 20261127) == "wait"
     assert conn.execute("SELECT 1 FROM job_state WHERE name = 'review.schedule_refused.20261127'"
                         ).fetchone() is None, "发送失败却写了幂等键"
+
+
+def test_refusal_is_not_reported_twice(conn):
+    """先单独通知、后又有补答摘要时，同一计数不能再报一次。
+
+    15:00 窗口内可能先走「无 pending」分支，15:01-15:05 又排进一条今天到期
+    的回访；15:06 补答摘要若无条件追加计数，用户会收到同一个数字两次。
+    """
+    _refused(conn, 20261127, 2)
+    pushed = []
+    boss = _boss(conn, pushed)
+    assert boss._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 0, tzinfo=SH), 20261127) == "done"
+    assert len(pushed) == 1, "被拒计数没有单独通知"
+
+    _add_alarm(conn, "2026-11-27T15:01:00", "看飞利信能否收回 3.9954")
+    assert boss._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 6, tzinfo=SH), 20261127) == "done"
+
+    assert len(pushed) == 2, "补答摘要没发出"
+    assert "另有 2 条回访因排期已满" not in pushed[1][0], (
+        f"同一次被拒计数被报了两次：{pushed[1][0]}")

@@ -253,6 +253,19 @@ def test_morning_cap_zero_means_no_reserve(conn):
     assert b._morning_cap(15) == 15
 
 
+def test_missing_morning_cap_key_defaults_to_half_plus_one(conn):
+    """站点 agent.yaml 缺键时默认预留：15 → 8（2026-12-10 生产核实缺键）。
+
+    `_morning_cap` 的 docstring 一直写着"默认一半多一点（15 → 8）"，
+    但 `getattr(..., total)` 的回落是"不预留"——两处对不上。
+    """
+    b = _boss(conn, cap=15, when=datetime(2026, 12, 1, 10, 0, tzinfo=SH))
+    assert b._morning_cap(15) == 8, "缺键时没有预留上午额度，注释说的默认值没生效"
+    for i in range(8):
+        _note(conn, f"d{i}")
+    assert b._channel_b_full() is True, "上午 8 条用完后没有拦住"
+
+
 def test_cap_skip_and_give_up_are_offloaded_from_the_loop():
     """满额通知与放弃回访都含推送，必须在工作线程里跑（v0.2.227，评审 P1）。
 

@@ -153,3 +153,20 @@ async def test_replaced_sentence_is_logged_for_diagnosis(caplog):
     assert "涨了 99.9" not in msgs, "assistant 原句被写进日志——截断不是脱敏"
     # 但诊断信息要够定位：声明值、出处、真值
     assert "声明值" in msgs and "真值" in msgs and "get_market_breadth" in msgs
+
+
+async def test_calc_expression_text_is_not_logged(caplog):
+    """计算式也可能是模型原文（失败时未经 AST 校验），不能整段写日志。"""
+    import logging
+
+    async def rewrite(text, bad):
+        return text                                 # 重写无效，进兜底分支
+
+    with caplog.at_level(logging.WARNING, logger="grounding"):
+        out = await grounding.enforce(
+            "仓位 99.9%（计算：我的成本价 12.345 乘以 2）",
+            {"get_quote": [{"data": {"price": 1.0}}]}, rewrite)
+    assert out.failed is True
+    msgs = " ".join(r.getMessage() for r in caplog.records)
+    assert "成本价" not in msgs, "计算式原文（可能含用户内容）被写进日志"
+    assert "声明值" in msgs, "连声明值都没留，诊断价值也没了"

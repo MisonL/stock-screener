@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### 缺 `channel_b_morning_cap` 的站点不再静默跳过上午封顶
+
+`_morning_cap()` 的说明写着"默认一半多一点（15 → 8）"，实现却是
+`getattr(..., total)`——缺键等于不预留。生产站点 `agent.yaml` 没有这个键
+（2026-12-10 在容器内核实为 `MISSING`），所以 v0.2.215 的上午封顶在线上
+一直没生效。
+
+- 缺键时统一走 `default_morning_cap()`（15 → 8）；显式配 `0` 仍表示不预留；
+- 满额通知、`_channel_b_full`、`agent_note` 三处口径一致。
+- **部署后线上行为变化**：下次上午起通道 B 上午只花 8 条、留 7 条给下午。
+  要改回旧行为，在站点 `agent.yaml` 显式写 `channel_b_morning_cap: 0`。
+
+### 按天 `job_state` 键改为按日期段兜底清理
+
+清理只扫 `JOB_STATE_DAILY_PREFIXES` 白名单，新键漏登记就只增不减
+（生产实测已漏 `agent.schedule.refused` / `agent.cap_notice` /
+`review.schedule_refused`）。
+
+- 凡名字里含过期日期段的键一律删；纯数字 ID 与无效日期不删；
+- 去掉白名单常量；原守卫用例是硬编码清单（查不出新键），换成行为断言。
+
+### 评审 Minor 其余三项
+
+- `grounding` 计算类声明的 `expr` 不再整段写日志（失败时未经 AST 校验，可能含用户内容）；
+- 先单独通知过的被拒计数，不在收盘摘要里重复报；
+- `agent_note` 两个豁免 flag 的关系写进 docstring；`core/db.connect` 注明
+  "所有 `to_thread` 必须 await"这一共享连接不变量。
+
+后端 **1914 passed, 3 skipped**。
+
 ## [0.2.228] - 2026-12-10
 
 ### 运维通知不再占推送总额度（独立评审 Important）

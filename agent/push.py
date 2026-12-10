@@ -22,7 +22,7 @@ import logging
 import os
 
 from notify.policy import (QUOTA_EXEMPT_KINDS, agent_notes_today, channel_b_today,
-                           last_agent_note_at,
+                           default_morning_cap, last_agent_note_at,
                            pushed_today, recent_independent_push)
 from notify.templates import Message, render_confirm_card
 
@@ -309,6 +309,11 @@ class AgentPusher:
         不占通道 B 的行情名额，落库时用 `agent_note_ops` 这个独立 kind，
         因此 `channel_b_today()` 与 `last_agent_note_at()` 都不会把它算进去
         （v0.2.227，评审 P1：原来只绕上限、照样计数，白丢一个行情名额）。
+
+        **两个 flag 通常一起传**（运维通知）。kind 由
+        `exempt_from_channel_b_cap` 决定：只传 `exempt_from_total_cap` 的调用方
+        仍按行情便签记账、仍受通道 B 上限约束——那是"只豁免总额度"，
+        不是"运维通知"（v0.2.229 评审澄清）。
         """
         if self._drill_skip("agent_note", code=code, target=target):
             return None
@@ -368,7 +373,8 @@ class AgentPusher:
             if not exempt_from_channel_b_cap:
                 try:
                     if self.clock.now().astimezone(SH).hour < 13:
-                        mc = int(getattr(self.cfg.agent, "channel_b_morning_cap", cap) or 0)
+                        mc = int(getattr(self.cfg.agent, "channel_b_morning_cap",
+                                     default_morning_cap(cap)) or 0)
                         if 0 < mc < cap:
                             morning_cap = mc
                 except Exception:                  # noqa: BLE001 —— 读不到就不额外收紧

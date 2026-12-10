@@ -220,7 +220,15 @@ async def enforce(text: str, returns: dict[str, list[dict]],
                 # assistant 原话可能带着用户上下文——截断不等于脱敏。
                 # 诊断需要的是「哪个工具的哪个字段、声明值、真值」，够定位。
                 _claim = _m.claim
-                _where = _claim.path or _claim.expr or ""
+                # **计算式也不能原样记**（v0.2.229 评审 Minor）：`expr` 是从
+                # 模型输出里切出来的，校验失败时未经 AST 白名单，可能就是
+                # 用户内容；只记长度。
+                if _claim.path:
+                    _where = _claim.path
+                elif _claim.expr:
+                    _where = f"计算式(长度 {len(_claim.expr)})"
+                else:
+                    _where = ""
                 _lg.warning("占位句替换：原因=%s 声明值=%r 出处=%s.%s 真值=%r 句长=%d",
                             _m.reason, _claim.value, _claim.tool, _where, _m.actual,
                             len(_m.sentence or ""))

@@ -228,6 +228,10 @@ class AgentMain:
     #: 这个键唯一的消费者是回访文案里的"被额度挡住"，它只需要"被挡过"和
     #: 量级，不需要 2 秒精度。首调用仍立即写一次，所以"是否被挡"永远马上可见。
     CAP_FLUSH_COUNT = 20
+    #: 收盘清扫失败后的重试间隔（秒）。`_once()` 是 2 秒一轮，15:00 日线还没
+    #: 落库时原来每轮都重查、重拼正文、重试推送；退避到 60 秒足够等到 EOD
+    #: （15:05），也不会让"数据一直没到"变成静默（v0.2.227，评审 P2）。
+    CLOSE_RETRY_S = 60
 
     def __init__(self, deps, clock=None):
         self.deps = deps
@@ -1248,24 +1252,37 @@ class AgentMain:
         """该收尾就收尾——**在"醒着"和"睡着"两条路径上都要调**（v0.2.222）。
 
         2026-12-07 的生产现场：通道 B 在 09:2x 就用满，闹钟按设计**不认领**、
-        留在 `pending`；而 `should_wake()` 看到"有到期闹钟"就一直返回 True。
-        收盘清扫只写在 `run()` 的「不醒」分支里，于是**永远轮不到它**：
+        留在 `pending`。收盘清扫只写在 `run()` 的「不醒」分支里，而
+        `in_session` 到 15:05 才硬停——当时真正漏掉的是 15:00-15:05 这个
+        仍在"醒着"的窗口（15:05 之后睡着的分支仍会走到清扫）。
 
         - 56 条当日闹钟全部停在 `pending`；
         - `review.missed_alarms.20261207` 没写，`agent_close.20261207` 没写；
         - 用户整个下午没有推送，也没有收到"这些回访没跑成"的说明。
 
-        一句话：**通道 B 满会锁死"报告这件事"的机制本身**。所以把它提到两条路径
-        都能走到的地方，并且和 `_close_done` 一样保持"没成功就下一轮重试"。
+        **更正（v0.2.227 评审 P2）**：原来的说明写成「`should_wake()` 看到
+        "有到期闹钟"就一直返回 True」——这是错的。`should_wake()` 只看
+        `in_session()` 与是否交易日，**根本不看闹钟**。代码本身无害
+        （双路径调用 + 双键幂等），但按错误理解去改会改坏。
+
+        所以把它提到两条路径都能走到的地方，并且和 `_close_done` 一样保持
+        "没成功就下一轮重试"（失败退避 `CLOSE_RETRY_S`）。
 
         这个方法自己不抛：收盘清扫失败不该拖死主循环。
         """
         if now.hour < 15 or not self._is_trading_day(now) or self._close_done():
             return
+        last = getattr(self, "_close_retry_at", None)
+        if last is not None and (now - last).total_seconds() < self.CLOSE_RETRY_S:
+            return
         try:
             if self.close_sweep():
                 self._mark_close_done()
+                self._close_retry_at = None
+            else:
+                self._close_retry_at = now
         except Exception:                          # noqa: BLE001 —— 下一轮重试
+            self._close_retry_at = now
             logging.getLogger("agent").warning("收盘清扫失败（下一轮重试）", exc_info=True)
 
     def _close_done(self) -> bool:

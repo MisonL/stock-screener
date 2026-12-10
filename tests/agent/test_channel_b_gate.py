@@ -318,6 +318,8 @@ def test_cap_exhausted_notice_retries_when_send_fails(conn):
     b.clock._when = datetime(2026, 12, 1, 10, 2, tzinfo=SH)
     b._record_cap_skip(b.clock.now(), wake_kind="alarm", count_only=True)
     assert len(calls) >= 2, "发送失败后没有重试，通知永远到不了"
+    # v0.2.227 补：键已按半天拆成 `.am`/`.pm`，原来只查写死的旧键，
+    # 断言恒真——发送失败却写了 `.am` 也照样绿。
     row = conn.execute(
-        "SELECT 1 FROM job_state WHERE name='agent.cap_notice.20261201'").fetchone()
+        "SELECT 1 FROM job_state WHERE name LIKE 'agent.cap_notice.%'").fetchone()
     assert row is None, "发送失败却写了幂等键"

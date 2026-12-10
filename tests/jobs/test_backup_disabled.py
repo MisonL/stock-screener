@@ -65,3 +65,14 @@ def test_freshness_check_is_gated_too(monkeypatch, CFG, conn, tmp_path):
     monkeypatch.setenv("SS_BACKUP_ENABLED", "1")
     job()
     assert calls == [1], "备份启用后陈旧检查没跑，开关把正常路径也挡住了"
+
+
+def test_health_job_keeps_its_docstring(CFG, conn, tmp_path):
+    """提前 return 不能写在 docstring 之前（v0.2.227 评审 P2）。
+
+    函数体第一句若是 `if ...: return`，后面的字符串字面量就不再是 docstring，
+    `__doc__` 变 None——帮助、审计和"这个 job 为什么存在"的说明一起消失。
+    """
+    job = _health_job(CFG, conn, tmp_path)
+    assert job.__doc__ and "备份" in job.__doc__, \
+        f"backup_health_job 的 docstring 丢了：{job.__doc__!r}"

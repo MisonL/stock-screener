@@ -216,8 +216,14 @@ async def enforce(text: str, returns: dict[str, list[dict]],
 
             _lg = _log.getLogger("grounding")
             for _m in still[:3]:
-                _lg.warning("占位句替换：原因=%s 原句=%r 真值=%r",
-                            _m.reason, (_m.sentence or "")[:80], _m.actual)
+                # **不记录原句**（v0.2.227 评审 P2）：`chat` 也走这条路径，
+                # assistant 原话可能带着用户上下文——截断不等于脱敏。
+                # 诊断需要的是「哪个工具的哪个字段、声明值、真值」，够定位。
+                _claim = _m.claim
+                _where = _claim.path or _claim.expr or ""
+                _lg.warning("占位句替换：原因=%s 声明值=%r 出处=%s.%s 真值=%r 句长=%d",
+                            _m.reason, _claim.value, _claim.tool, _where, _m.actual,
+                            len(_m.sentence or ""))
         except Exception:                          # noqa: BLE001 —— 诊断不能影响正文
             pass
         out = retried

@@ -45,3 +45,26 @@ def test_backup_creates_a_verifiable_file(tmp_path):
     conn = sqlite3.connect(made[0])
     assert conn.execute("SELECT v FROM t").fetchone()[0] == "x"
     conn.close()
+
+
+def test_keep_zero_is_rejected_before_anything_is_written(tmp_path):
+    """`--keep 0/负数` 必须在动手前拒绝（v0.2.227 评审 P2）。
+
+    原来的顺序是：写 `.tmp` → 校验 → `os.replace` 成正式备份 → `_prune`
+    才抛 ValueError。用户看到 traceback，而一份"刚写好又被删/没删"的备份
+    已经落盘，退出码还说不清到底成没成。
+    """
+    _make_db(tmp_path)
+    r = _run("--data-dir", str(tmp_path), "--keep", "0")
+    assert r.returncode == 2, f"应当按用法错误退出（2），实际 {r.returncode}：{r.stderr}"
+    assert "--keep" in r.stderr
+    assert not list((tmp_path / "backups").glob("market-*.db")), \
+        "校验发生在备份写完之后，已经产出了一份文件"
+    assert "Traceback" not in r.stderr
+
+
+def test_keep_negative_is_rejected_too(tmp_path):
+    _make_db(tmp_path)
+    r = _run("--data-dir", str(tmp_path), "--keep", "-1")
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert not list((tmp_path / "backups").glob("market-*.db"))

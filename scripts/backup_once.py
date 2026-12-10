@@ -37,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keep", type=int, default=BACKUP_KEEP,
                     help=f"保留最近几份（默认 {BACKUP_KEEP}）")
     args = ap.parse_args(argv)
+    # **必须在备份之前拒绝**（v0.2.227 评审 P2）：原来的顺序是写 `.tmp` →
+    # 校验 → `os.replace` 成正式备份 → `_prune` 才抛 ValueError。用户看到
+    # traceback，而一份备份已经落盘，退出码也说不清到底成没成。
+    if args.keep < 1:
+        ap.error("--keep 必须 >= 1（0 或负数会在备份写好后把刚写的那份也删掉）")
 
     data_dir = Path(args.data_dir)
     db = data_dir / "market.db"

@@ -149,4 +149,7 @@ async def test_replaced_sentence_is_logged_for_diagnosis(caplog):
     assert out.failed is True
     msgs = " ".join(r.getMessage() for r in caplog.records)
     assert "占位句替换" in msgs, "替换了句子却没留诊断样本，37% 的根因永远查不出来"
-    assert "原句" in msgs and "真值" in msgs
+    # **原句不能进日志**（v0.2.227 评审）：chat 也走这条路径，截断不等于脱敏。
+    assert "涨了 99.9" not in msgs, "assistant 原句被写进日志——截断不是脱敏"
+    # 但诊断信息要够定位：声明值、出处、真值
+    assert "声明值" in msgs and "真值" in msgs and "get_market_breadth" in msgs

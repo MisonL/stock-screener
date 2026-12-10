@@ -153,3 +153,23 @@ def test_close_sweep_is_offloaded_from_the_loop():
                 threaded.add(first.attr)
         assert "_maybe_close_sweep" in threaded, (
             f"{name}() 仍在事件循环里同步跑收盘清扫（含推送），没放 asyncio.to_thread")
+
+
+def test_failed_sweep_backs_off_instead_of_retrying_every_2s():
+    """清扫没完成时不要每 2 秒重试一次（v0.2.227 评审 P2）。
+
+    `_once()` 是 2 秒一轮；15:00 日线还没落库时，`close_sweep()` 每轮都会
+    重新查库、拼正文、尝试推送——直到 15:05 数据落地。退避 ≥60 秒。
+    """
+    from datetime import timedelta
+
+    b = _agent(datetime(2026, 12, 7, 15, 10))
+    b.close_sweep = lambda: (b.calls.append("sweep"), False)[1]
+    t0 = b.clock.now()
+
+    b._maybe_close_sweep(t0)
+    b._maybe_close_sweep(t0 + timedelta(seconds=30))
+    assert b.calls == ["sweep"], f"30 秒内又重试了一次：{b.calls}"
+
+    b._maybe_close_sweep(t0 + timedelta(seconds=61))
+    assert b.calls == ["sweep", "sweep"], "退避 60 秒后仍未重试"

@@ -623,15 +623,18 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # `failed`：`eod_job` 自己已经发过 P0（含重试耗尽的原因），这里不再重复。
 
     def backup_health_job():
-        if not _backup_enabled():
-            logging.getLogger("jobs").info("备份已停用，跳过备份健康检查")
-            return
         """**每天**查备份是否断档 +清半截备份（不看交易日、不看周末）。
 
         为什么独立成 job而不是塞进 `self_check_job`：`self_check()`会拉行情
         快照、发 ntfy、跑一次 LLM；周末这些都没意义。备份在23:30跑、库7×24
         在写，检查它没有理由跟着交易日走——但也不该顺带把别的探测带进周末。
+
+        ⚠️ docstring 必须在**第一句**（v0.2.227 评审 P2）：原来开关的提前
+        return 写在它前面，这个字符串就不再是 docstring，`__doc__` 变 None。
         """
+        if not _backup_enabled():
+            logging.getLogger("jobs").info("备份已停用，跳过备份健康检查")
+            return
         try:
             gone = prune_orphan_tmp(Path(data_dir) / "backups")
             if gone:

@@ -35,7 +35,9 @@ EMIT_DECISION_TOOL: dict[str, Any] = {
                 "title": {"type": "string", "description": "标题；direction 为 none 时才用"},
                 "body": {"type": "string", "description": "要说的话，数字须带出处标记"},
                 "why_silent": {"type": "string", "description": "沉默的一句话理由；speak=false 必填"},
-                "schedule_next": {"type": "integer", "description": "下次回访距今分钟数"},
+                "schedule_next": {"type": "integer",
+                                  "description": "下次回访距今分钟数；"
+                                                 "上下文【回访容量】显示已排满时留空"},
                 "schedule_note": {"type": "string", "description": "回访要看什么"},
                 "evidence": {"type": "array", "items": {"type": "string"},
                              "description": "依据的工具路径"},

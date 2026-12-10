@@ -23,8 +23,8 @@ from agent.loop import (BUDGET_EXHAUSTED_WHY, BUDGET_TOO_LARGE_WHY,
                         MIN_TURN_EST_IN, ROUNDS_EXHAUSTED_WHY,
                      _max_out,
                         Deps, Trigger, render_trigger, run_with_deadline)
-from agent.schedule import (after_alarm, due_alarms, next_heartbeat, release_alarm, schedule_alarm,
-                            set_fired_turn)
+from agent.schedule import (after_alarm, due_alarms, next_heartbeat, release_alarm, review_room,
+                            schedule_alarm, schedule_day, set_fired_turn)
 from core.clock import SH, SystemClock, TradingCalendar
 from notify.policy import default_morning_cap
 
@@ -713,17 +713,18 @@ class AgentMain:
         `due` 是这次要排的到期时间；按它的**日期**分期计数：今天排今天的、
         明天排明天的，互不挤占。读不到配置就当有位置（宁可多排，也不能因为
         读配置失败把回访能力关掉）。
+
+        **计数口径与上下文同源**（v0.2.230）：模型在回合里看到的「今日还能再排 N 条」
+        由 `agent/context._review_room` 用同一个 `review_room()` 算出。原来闸门只闷头
+        拒排、模型毫不知情，于是每轮照旧承诺「稍后回访」——生产实测每天 24/33 次排期
+        被静默丢弃，全都是一句已经发出去、又不会兑现的话。
         """
         try:
-            cap = int(self.deps.cfg.agent.channel_b_daily_cap)
-            day = due.astimezone(SH).strftime("%Y-%m-%d") if getattr(due, "tzinfo", None) \
-                else due.strftime("%Y-%m-%d")
-            used = self.deps.conn.execute(
-                "SELECT count(*) FROM agent_schedule"
-                " WHERE status = 'pending' AND substr(due_at, 1, 10) = ?", (day,)).fetchone()[0]
+            room = review_room(self.deps.conn, self.deps.cfg.agent.channel_b_daily_cap,
+                               schedule_day(due))
         except Exception:                          # noqa: BLE001
             return True
-        return int(used) < cap
+        return room is None or room["left"] > 0
 
     def _note_schedule_refused(self) -> None:
         """记一行「想排但排不下」——不刷屏，按天累计，收盘说明里能查到。"""

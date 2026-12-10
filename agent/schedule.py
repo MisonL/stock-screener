@@ -2,6 +2,7 @@
 
 `next_heartbeat`：自适应心跳间隔，S-A18 统一口径。
 `schedule_alarm` / `after_alarm`：模型自排的闹钟。
+`review_room` / `schedule_day`：某一天的回访容量（闸门与喂模型的上下文共用一份口径）。
 """
 from __future__ import annotations
 
@@ -214,3 +215,39 @@ def set_fired_turn(conn, alarm_id: int, turn_id: int) -> None:
     conn.execute("UPDATE agent_schedule SET fired_turn = ?"
                  " WHERE id = ? AND fired_turn IS NULL", (turn_id, alarm_id))
     conn.commit()
+
+
+def schedule_day(when: datetime) -> str:
+    """`due_at` 归属哪一天（`YYYY-MM-DD`）。带时区就先换到上海时区再取日期。
+
+    抽出来只有一份：排期闸门（`AgentMain._alarm_room`）和喂给模型的容量提示
+    （`agent/context.py`）必须算同一天，否则「告诉模型还剩 3 条」和「实际拦掉它」
+    会分家——那比完全不给数更糟。
+    """
+    if getattr(when, "tzinfo", None) is not None:
+        return when.astimezone(SH).strftime("%Y-%m-%d")
+    return when.strftime("%Y-%m-%d")
+
+
+def pending_count(conn, day: str) -> int:
+    """那天还排着多少条待触发的回访。"""
+    row = conn.execute(
+        "SELECT count(*) FROM agent_schedule WHERE status = 'pending'"
+        " AND substr(due_at, 1, 10) = ?", (day,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def review_room(conn, cap, day: str) -> dict | None:
+    """某一天的回访容量 `{'day','used','cap','left'}`；**名额读不到时返回 None**。
+
+    `cap` 是通道 B 的日上限（`agent.channel_b_daily_cap`）。返回 None 的只有
+    「配置读不出整数」这一种：宁可不告诉模型，也不能编一个数让它当成事实讲出去。
+    `cap <= 0` 不是读不到 —— 那是「通道 B 关着」，照实给出 `left = 0`。
+    """
+    try:
+        cap = int(cap)
+    except (TypeError, ValueError):
+        return None
+    used = pending_count(conn, day)
+    return {"day": day, "used": used, "cap": cap, "left": max(0, cap - used)}
+

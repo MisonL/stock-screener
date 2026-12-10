@@ -9,12 +9,18 @@
 
 仍超预算 → **只留前两段**，`truncated=True`。宁可少说，也不能把第一段裁掉——
 模型会拿着半截上下文一本正经地讲另一件事。
+
+第一段（事件行 / 心跳摘要行）里还捎一句**今日回访容量**（`_review_room`）：
+它必须跟着不可裁剪的那段走，否则模型在事件最多的那些回合里又变成"看不见名额"，
+照旧承诺排不下的回访。
 """
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+
+from agent.schedule import review_room, schedule_day
 
 
 DEFAULT_MAX_CHARS = 6000
@@ -172,6 +178,33 @@ def _history_block(conn, now: datetime, limit: int) -> tuple[str, list[dict]]:
     return "\n".join(lines), [{"id": r[0], "ts": r[1], "why": r[2]} for r in rows]
 
 
+def _review_room(conn, cfg, now: datetime) -> tuple[str, dict | None]:
+    """「今天还能排几条回访」那一行，以及它的原始数据。
+
+    **为什么必须有这一行**（v0.2.230）：v0.2.224 加排期闸门时的原话是
+    「宁可少排、让模型在排期时做取舍」，但那个数从来没进过上下文——模型每轮照常
+    承诺「我 30 分钟后再来看」，`_run()` 在推送**之后**静默拒排。生产实测
+    2026-12-09/10 各有 **33 / 24** 次排期被拒，每一条都是一句已经发出去、
+    并且不会兑现的话。收盘说明只是事后承认，用户当时已经被骗过一次。
+
+    名额读不到（`review_room` 返回 None）时**整行不写**：按「不注入任何阈值数值」
+    的老规矩，宁可模型不知道，也不能给它一个编出来的数当事实引用。
+
+    数字给的是**今天**这一期。跨过零点的排期（`schedule_next` 上千分钟）在闸门那边
+    算的是明天的名额，两者会差一天——盘后没有心跳（`next_heartbeat` 直接跳到次日
+    09:15），这条路实际走不到，真要支持再按天分开报。
+    """
+    room = review_room(conn, getattr(getattr(cfg, "agent", None), "channel_b_daily_cap", None),
+                       schedule_day(now))
+    if room is None:
+        return "", None
+    if room["left"] <= 0:
+        return (f"【回访容量】今日待触发回访 {room['used']}/{room['cap']} 已排满 —— "
+                "不要承诺稍后回访，把结论现在说完"), room
+    return (f"【回访容量】今日待触发回访 {room['used']}/{room['cap']}，"
+            f"还能再排 {room['left']} 条 —— 超过这个数的回访不要承诺"), room
+
+
 def _confirm_block(conn, now: datetime) -> tuple[str, list[dict]]:
     """我提过的写操作里，**已被用户确认执行**的那几条。
 
@@ -214,7 +247,11 @@ def render_event(group, conn, clock, cfg) -> Rendered:
     now = clock.now()
     anchor = clock.today()
     e_block, e_rows = _event_block(group)
+    room_line, room = _review_room(conn, cfg, now)
+    # 容量跟着**第一段**走：超预算裁剪时第一段不会被裁，模型也就永远看得见它。
     head = f"【事件】{group.market} {group.kind}（{len(group.events)} 条）"
+    if room_line:
+        head += "\n" + room_line
     bars_block, bars_ctx = _bars_block(conn, group, anchor)
 
     first_two = head + "\n" + e_block + "\n\n" + bars_block
@@ -233,6 +270,9 @@ def render_event(group, conn, clock, cfg) -> Rendered:
         sec_rows, hist_rows, conf_rows = [], [], []
     ctx = {"event": e_rows, "stock": bars_ctx, "sector_events": sec_rows,
            "own_history": hist_rows, "confirmed": conf_rows}
+    if room is not None:
+        # 出处校验能按 `ctx.review_room.left` 引用它（`agent/loop.py` 把 ctx 当信封传入）
+        ctx["review_room"] = room
     return Rendered(text=text, chars=len(text), truncated=truncated, ctx=ctx)
 
 
@@ -257,7 +297,13 @@ def render_heartbeat(window_start, conn, clock, cfg) -> Rendered:
         "SELECT code, pos_in_box FROM pool WHERE trade_date = (SELECT max(trade_date) FROM pool)"
         " AND pos_in_box >= 0.99 ORDER BY pos_in_box DESC LIMIT 10")]
 
-    parts = [f"【自上次心跳以来】{len(rows)} 条事件"]
+    room_line, room = _review_room(conn, cfg, now)
+    # 容量跟在**第一行**里：超预算时 `parts[:1]` 是唯一被保留的一段，
+    # 单列一段会在裁剪后消失，而「排不下还承诺回访」恰恰多发于事件很多的那些回合。
+    summary = f"【自上次心跳以来】{len(rows)} 条事件"
+    if room_line:
+        summary += "\n" + room_line
+    parts = [summary]
     for r in rows[:20]:
         parts.append(f"- {r['code']} {r['kind']} 显著度{r['salience']:.2f}（{r['ts']}）")
     if near:
@@ -280,4 +326,6 @@ def render_heartbeat(window_start, conn, clock, cfg) -> Rendered:
         hist_rows, conf_rows = [], []
     ctx = {"events": rows, "near_breakout": near, "pending_retry": retry,
            "own_history": hist_rows, "confirmed": conf_rows}
+    if room is not None:
+        ctx["review_room"] = room
     return Rendered(text=text, chars=len(text), truncated=truncated, ctx=ctx)

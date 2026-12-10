@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.2.228] - 2026-12-10
+
 ### 运维通知不再占推送总额度（独立评审 Important）
 
 v0.2.227 修了通道 B 的 15 条名额，但 `pushed_today` 仍把 `agent_note_ops`

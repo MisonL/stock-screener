@@ -478,51 +478,7 @@ WAL 模式下也不能用 `cp` 热拷——未 checkpoint 的数据在 `-wal` �
 ls data/backups/          # 期望：market-YYYYMMDD.db，≤ 5 份
 ```
 
-> 备份落在同一块盘上挡不住磁盘故障。**必须配异地副本**，见 §9.1.1。
-
-### 9.1.1 异地副本（`scripts/backup_offsite.py`）
-
-单盘机器上的 `data/backups/` 和生产库同生共死，所以另有一份推到别处。脚本跑在
-**宿主机**上（容器里既没有 rsync/ssh，也不该有宿主机的私钥），只推最新一份，
-推完校验 sha256，再按份数轮转。
-
-**目标怎么选**：另一台能 ssh 的机器（`user@host:/绝对路径`），或挂载到本机的
-另一块盘/U 盘（`/mnt/...` 绝对路径）。不要指向本机同一块盘上的目录——那不叫异地。
-
-```bash
-# 1) 先 dry-run，看它准备推什么、删什么
-ssh qdm@<目标机> 'mkdir -p /srv/stock-backups'         # 首次
-SS_OFFSITE_DEST=qdm@<目标机>:/srv/stock-backups \
-    python3 scripts/backup_offsite.py --data-dir data --keep 7 --dry-run
-
-# 2) 真跑一次
-SS_OFFSITE_DEST=qdm@<目标机>:/srv/stock-backups SS_OFFSITE_KEEP=7 \
-    python3 scripts/backup_offsite.py --data-dir data
-# 期望：已推送 market-YYYYMMDD.db → ...；第二次跑显示「已经是最新（sha256 一致）」
-```
-
-**定时**（沿用本机既有 cron 惯例；装在哪台由目标决定，建议在生产机上）：
-
-```cron
-# 每日 04:17，避开 23:30 的备份与 03:xx 其它项目的任务
-17 4 * * * cd /home/qdm/stock-screener && flock -n /tmp/ss-offsite.lock \
-    env SS_OFFSITE_DEST=qdm@<目标机>:/srv/stock-backups SS_OFFSITE_KEEP=7 \
-    python3 scripts/backup_offsite.py --data-dir data >> data/backups/offsite.log 2>&1
-```
-
-要点与边界：
-
-- **没配 `--dest` / `SS_OFFSITE_DEST` 时退出 3**，不会静默成功——"装了定时任务却忘了配目标"
-  必须在日志里一眼看见。
-- 最新备份超过 48 小时会在 stderr 告警：`SS_BACKUP_ENABLED` 没开时，**推上去的一直是旧的那份**。
-- 传输先写 `.<名字>.offsite-tmp`，sha256 对上才改成正式名；校验不过就删掉远端那份并退出 2，
-  半截文件永远不会以正式名存在。
-- 清理**只删**目标目录下整名匹配 `market-YYYYMMDD.db`、超出 `--keep` 的普通文件；
-  `-shm`/`-wal`/`.pre-upgrade`/别人的文件一概不动。`--dry-run` 会先列出要删的。
-- 恢复：从目标机把 `market-YYYYMMDD.db` 取回 `data/backups/`，按 §7.5 走。
-
-**当前状态（2026-12-11）**：脚本已就绪，但**还没有配置目标**（本机没有第二块盘、
-也没有可用的对象存储凭据）。配好目标并跑通一次之后，再按上面的 cron 装上。
+> 备份落在同一块盘上挡不住磁盘故障，定期把 `data/backups/` 同步到另一台机。
 
 ### 9.2.1 不可逆迁移前会自动备份
 

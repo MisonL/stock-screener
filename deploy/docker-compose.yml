@@ -100,8 +100,6 @@ services:
       # 同盘的自动备份价值有限，改为"风险操作前手动备一份"：
       #   docker exec stock-screener-jobs-1 python3 /app/scripts/backup_once.py --data-dir /app/data
       # 恢复自动备份：把值改成 "1" 再部署（备份 job、健康检查、启动补备一起恢复）。
-      # 异地副本由宿主机上的 `scripts/backup_offsite.py` 负责（见 RUNBOOK §9.1.1）——
-      # 它只推最新那份，和这里的开关独立：关着的时候推上去的会一直是旧备份（脚本会告警）。
       # **用插值而不是硬编码 "0"**（v0.2.226，评审 P2）：写死的话，宿主环境
       # 里设 `SS_BACKUP_ENABLED=1` 会被 compose 的 environment 覆盖掉，
       # 文档承诺的"改一个环境变量就能恢复"实际无效。`:-0` 保证不设时仍是关闭。

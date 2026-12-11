@@ -66,6 +66,23 @@ def test_published_private_ip_is_allowed():
     assert find("ssh qdm@172.16.81.4") == []
 
 
+def test_published_test_sample_ips_are_allowed():
+    """CI 全历史扫描还会扫到**未合并分支**里的 trusted-proxy 测试样本。
+
+    这些地址只作为白名单样本存在：老的提交里写着 `_is_trusted_peer(...)`，
+    重写公开历史收不回来。逐条精确放行，下面的邻居用例照常抓——
+    尤其不能因为放了 `10.0.0.7` 就把整个 10/8 变盲区。
+    """
+    from scripts.scan_secrets import _ALLOWED_PRIVATE_IPS
+
+    assert {"172.20.0.3", "172.20.0.0", "172.18.0.5", "10.0.0.7"} <= _ALLOWED_PRIVATE_IPS
+    for ip in ("172.20.0.3", "172.20.0.0", "172.18.0.5", "10.0.0.7"):
+        assert find(f'_is_trusted_peer("{ip}")') == []
+    # 邻居照报（拼接构造：字面量会命中「仓库自检」，见上面的说明）
+    for ip in ("172.20.0." + "4", "172.18.0." + "6", "10.0.0." + "8"):
+        assert find(f'_is_trusted_peer("{ip}")'), f"漏报：{ip}"
+
+
 def test_neighbouring_private_ips_are_still_caught():
     """同一个 /24 的邻居、以及别的私网段，一律照报。
 

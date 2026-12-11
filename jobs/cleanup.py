@@ -137,8 +137,12 @@ def cleanup(conn, clock, dispatcher=None, data_dir: str = "/app/data") -> dict[s
         # 这里统一成"3 个自然日之前的 due_at"。
         if _has_table(conn, "agent_schedule"):
             stale_day = (now - timedelta(days=3)).date().isoformat()
+            # 同样要写原因（2026-12-11）：这一轮的 DELETE 随后就会把这些行删掉，
+            # 但「先记原因再删」在 DELETE 条件将来被放宽/收紧时仍然成立，
+            # 也让两条作废路径的口径一致（sweep 写『跨交易日』，这里写『清理』）。
             out["agent_schedule.cancelled"] = conn.execute(
-                "UPDATE agent_schedule SET status='cancelled'"
+                "UPDATE agent_schedule SET status='cancelled',"
+                " cancelled_reason='超过 3 天未触发（清理任务作废）'"
                 " WHERE status='pending' AND substr(due_at, 1, 10) < ?",
                 (stale_day,)).rowcount
             out["agent_schedule"] = conn.execute(

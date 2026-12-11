@@ -618,9 +618,11 @@ class AgentMain:
         第 16 条发出后仍有 **93 个**开口回合（45 心跳 + 40 闹钟 + 8 事件）在空转，
         每次约 14.4k 输入 + 312 输出 token——当天真正的浪费。
 
-        **只用 `channel_b_daily_cap` 判断，不含 `critical_extra`**：心跳/闹钟拿不到
-        critical，所以额外额度对它们无意义；事件回合不走这道门（它们可能是极端行情）。
-        读不到配置就**不拦**（宁可多花，也不能因为读配置失败把盯盘关掉）。
+        **以 `channel_b_daily_cap` 为上限，13:00 前再收紧到 `channel_b_morning_cap`**
+        （v0.2.215，见下面的实现与 `_morning_cap`）；不含 `critical_extra`：
+        心跳/闹钟拿不到 critical，所以额外额度对它们无意义；事件回合不走这道门
+        （它们可能是极端行情）。读不到配置就**不拦**（宁可多花，也不能因为
+        读配置失败把盯盘关掉）。
         """
         try:
             cap = int(self.deps.cfg.agent.channel_b_daily_cap)
@@ -1015,8 +1017,12 @@ class AgentMain:
         # 顺带说明：原来用 `max(当天零点, now - 1小时)` 做阈值时，盘中 `now - 1h`
         # 恒晚于零点，零点那个分支是**死代码**——写着两条判据，实际只有一条在跑。
         today_iso = now.date().isoformat()
+        # **必须写原因**（2026-12-11）：生产 7 天内 103 条 `cancelled` 的
+        # `cancelled_reason` 全是 NULL —— 能看出"这条没跑"，看不出"为什么"。
+        # 作废是静默的（没有通知、没有回合），原因字段是唯一线索。
         cur = self.deps.conn.execute(
-            "UPDATE agent_schedule SET status = 'cancelled'"
+            "UPDATE agent_schedule SET status = 'cancelled',"
+            " cancelled_reason = '跨交易日作废（到期日早于今天）'"
             " WHERE status = 'pending' AND substr(due_at, 1, 10) < ?", (today_iso,))
         self.deps.conn.commit()
         return cur.rowcount

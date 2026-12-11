@@ -126,13 +126,16 @@ def _sector_block(conn, group, anchor: int, cfg=None) -> tuple[str, list[dict]]:
     industries = {e.industry for e in group.events if getattr(e, "industry", None)}
     seen = {e.id for e in group.events}
     rows = []
+    # 同一屏的候选里同板块的代码会重复出现（两个板块的外层循环也会重复查同一个
+    # 代码），缓存一次省掉 N 次查询。**必须建在循环外**（2026-12-11）：
+    # 原来写在 `for r in ...` 的循环体里，每行重建一个空 dict，永远命中不了，
+    # 一次渲染实际打了「板块数 × 候选行数」条 stock_meta 查询。
+    _ind_cache: dict = {}
     for ind in industries:
         for r in conn.execute(
                 "SELECT id, ts, target, kind, payload, salience FROM event_log"
                 " WHERE trade_date = ? AND kind = ? ORDER BY salience DESC LIMIT ?",
                 (anchor, group.events[0].kind, limit * 2)):
-            # 同一屏的候选里同板块的代码会重复出现，缓存一次省掉 N 次查询
-            _ind_cache: dict = {}
             if r[0] in seen:
                 continue
             try:

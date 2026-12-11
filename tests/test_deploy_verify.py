@@ -919,17 +919,39 @@ def test_build_cache_prune_caps_total_size(monkeypatch):
 
 
 def test_deploy_reclaims_build_cache_only_when_disk_is_high(monkeypatch, capsys):
-    """**越线才动**：80% 以上才回收构建缓存。
+    """**逼近写满才做紧急回收**（>=95% 压到 5GB）。
 
-    构建缓存无法按项目筛，会牵连同机其它项目；平时清纯属自找麻烦。
+    构建缓存无法按项目筛，会牵连同机其它项目；紧急回收留得很小，
+    平时清纯属自找麻烦（见下面两档的用例）。
     """
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 96.0)
+    seen = []
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), "9.9GB")[1])
+     lambda h, keep_gb=5: (calls.append("cache"), seen.append(keep_gb), "9.9GB")[2])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
     assert "cache" in calls, "磁盘96%却没回收构建缓存"
     assert "9.9GB" in capsys.readouterr().out
+    assert seen == [5], f"紧急档应压到 5GB，实际 {seen}"
+
+
+def test_deploy_caps_build_cache_at_moderate_pressure(monkeypatch):
+    """**磁盘越过 75% 就做常规封顶**（压到 20GB，不是紧急档的 5GB）。
+
+    2026-12-11：原来只有一个 95% 的紧急档，实测构建缓存长到 32.87GB
+    （22.84GB 可回收）而从不回收——docker 的 builder 缓存默认**没有上限**，
+    部署越多涨得越大，等 95% 才动手时其它项目已经在写满的边缘。
+    常规档保留 20GB（最近若干次构建的层都在），把增长封在可预期范围内；
+    重建代价只落在"上一版之后就没再用过"的旧层上。
+    """
+    calls = _patch_common(monkeypatch, verify="OK")
+    monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 80.0)
+    seen = []
+    monkeypatch.setattr(deploy, "prune_build_cache",
+     lambda h, keep_gb=5: (calls.append("cache"), seen.append(keep_gb), "3.2GB")[2])
+    assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
+    assert "cache" in calls, "磁盘80%却没做常规封顶 —— 缓存会继续无上限增长"
+    assert seen == [20], f"常规档应压到 20GB，实际 {seen}"
 
 
 def test_deploy_does_not_reclaim_cache_when_disk_is_fine(monkeypatch):
@@ -943,14 +965,21 @@ def test_deploy_does_not_reclaim_cache_when_disk_is_fine(monkeypatch):
 
 
 def test_deploy_does_not_reclaim_cache_at_steady_state(monkeypatch):
-    """**稳态 90% 绝不能清缓存**：本机常年 85~90%，这是"每次发版都满核重建"
-    那条坑的回归锁。清缓存换磁盘 = 用 CPU 尖峰换几个 GB，方向就错了。"""
+    """90% 走**常规封顶**，不再像以前那样完全不动。
+
+    这条测试原来钉的是"稳态 85~90%，绝不能清缓存"——那个前提已经过时：
+    2026-12-11 实测稳态 68%，而构建缓存长到 32.87GB / 22.84GB 可回收。
+    真正要守住的底线没变：**90% 不能按紧急档清到 5GB**（那会让下次发版
+    满核重建）；温和封顶到 20GB 不影响最近构建的层，同时把增长封住。
+    """
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 90.0)
+    seen = []
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), "9.9GB")[1])
+     lambda h, keep_gb=5: (calls.append("cache"), seen.append(keep_gb), "9.9GB")[2])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
-    assert "cache" not in calls, "稳态90%就清缓存，会让每次发版都满核重建"
+    assert seen == [20], (
+        f"90% 应按常规档压到 20GB（不是紧急档 5GB），实际 {seen}")
 
 
 def test_failed_deploy_does_not_reclaim_cache(monkeypatch):

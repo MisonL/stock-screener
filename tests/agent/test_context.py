@@ -57,6 +57,55 @@ def test_sector_events_capped_at_eight_highest(conn):
     assert out.chars <= CFG.agent.context.max_chars
 
 
+def test_sector_block_looks_up_each_code_once(conn):
+    """同板块候选的行业查询必须**每个代码只查一次**（缓存建在循环外）。
+
+    2026-12-11：`_ind_cache` 原来写在 `for r in conn.execute(...)` 的循环体里，
+    每取一行就重新建一个空 dict —— 缓存永远命中不了，一次渲染要打
+    「板块数 × 候选行数」条 `stock_meta` 查询。注释写着"缓存一次省掉 N 次查询"，
+    实际一行都没省。这类"看起来优化过"的死代码评审很难看出来，用查询计数钉住。
+
+    注意 payload 里**不能带 industry**：带了就走 `payload.get("industry")`，
+    根本不会碰 `stock_meta`（生产上 `attach_industry` 也只写内存对象、不落库，
+    所以这条路径正是生产实际走的那条）。
+    """
+    from agent.context import _sector_block
+
+    for code, ind in (("sh600519", "白酒"), ("sh600000", "银行")):
+        conn.execute(
+            "INSERT INTO stock_meta(code, name, market, industry, updated_at)"
+            " VALUES (?,?,?,?,?)", (code, code, "cn_main", ind, T0.isoformat()))
+    conn.commit()
+
+    # 组内两个板块 → `_sector_block` 的外层 for 会跑两轮
+    g1 = _ev(100, industry="白酒")
+    g2 = _ev(101, industry="银行")
+    group = WakeGroup(id="g", market="cn_main", kind="merged", events=[g1, g2],
+                      channel="A", salience=0.5)
+    # 5 条候选、2 个不同代码，payload **不带 industry** → 必须走 stock_meta
+    for i, code in ((1, "sh600519"), (2, "sh600519"), (3, "sh600519"),
+                    (4, "sh600000"), (5, "sh600000")):
+        e = _ev(i, code=code)
+        e.payload = {"code": code}          # 去掉 industry
+        _insert(conn, e)
+
+    stmts: list[str] = []
+    conn.set_trace_callback(stmts.append)
+    try:
+        text, rows = _sector_block(conn, group, DAY, CFG)
+    finally:
+        conn.set_trace_callback(None)
+
+    meta_q = [s for s in stmts if "FROM stock_meta" in s]
+    assert len(meta_q) == 2, (
+        f"同板块候选查了 {len(meta_q)} 次 stock_meta，应为 2 个不同代码各一次 —— "
+        f"缓存没有跨行生效（{'；'.join(meta_q[:4])}）")
+    # 行为不变：两个板块的事件都应被找出来
+    codes = {d["code"] for d in rows}
+    assert codes == {"sh600519", "sh600000"}, f"同板块事件漏了：{codes}"
+    assert "【同板块事件】" in text
+
+
 def test_own_history_trimmed_to_five(conn):
     for i in range(15):
         conn.execute(

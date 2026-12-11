@@ -310,25 +310,33 @@ def main(argv: list[str]) -> int:
     #
     # 用 `HEAD` 而不是分支名：查分支名要额外跑 `rev-parse`，而它在各种
     # 测试桩/非常规状态下都可能失败，把一条简单的推送变成新的失败点。
+    #
+    # **commit 和 tag 必须在同一条 push 里、且带 `--atomic`**（2026-12-11）：
+    # 原来分两条命令推，分支那条一落地就触发 CI，而 CI 的 checkout 只要
+    # 抢在 tag 的第二条 push 之前跑到「读 tag」那一步，版本门禁就报
+    # 「没有 tag」——v0.2.182 起连续 40+ 次 main 变红全是这个竞态，
+    # 本地看 tag 明明在、重跑就绿，排查方向被彻底带偏。
+    # `--atomic` 让服务端把两个 ref 放在一个事务里更新，工作流在事务提交后
+    # 才触发，checkout 看到的 tag 一定已经存在。GitHub 支持 atomic push；
+    # 若远端不支持，git 会直接报错（而不是静默降级成两条），符合"错了要响"。
+    push_cmd = f"git push --atomic origin HEAD {tag}"
     if args.no_push:
         print(f"\n已提交并打 tag {tag}（`--no-push`：**未推送**）。")
         print(f"⚠️  不推送的话 CI 的版本门禁会红。上线还需：")
-        print(f"      git push origin HEAD")
-        print(f"      git push origin {tag}")
+        print(f"      {push_cmd}")
         return 0
 
     try:
-        _git("push", "origin", "HEAD")
-        _git("push", "origin", tag)
+        _git("push", "--atomic", "origin", "HEAD", tag)
     except ReleaseError as e:
         # commit 与 tag 都已在本地生成 —— 状态是完好的，**不要重置**。
         # 这里只补上"接下来该做什么"，而不是抛 traceback。
         print(f"\n⚠️  commit 与 tag 已在**本地**生成，但推送失败：{e}", file=sys.stderr)
         print("    本地状态是完好的（别 reset、别重跑）。修好网络/权限后补推：",
               file=sys.stderr)
-        print("      git push origin HEAD", file=sys.stderr)
-        print(f"      git push origin {tag}", file=sys.stderr)
-        print("    ⚠️  只推了 commit 没推 tag，版本门禁同样会红。", file=sys.stderr)
+        print(f"      {push_cmd}", file=sys.stderr)
+        print("    ⚠️  两个 ref 要么一起上去、要么都没上去；只补推其中一个"
+              "会让版本门禁变红。", file=sys.stderr)
         return 1
 
     print(f"\n已提交、打 tag 并推送 {tag}。")

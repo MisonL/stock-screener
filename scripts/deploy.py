@@ -863,19 +863,26 @@ def prune_old_images(host: str) -> str | None:
     return str(n)
 
 
-#: 磁盘越过这个百分比才回收构建缓存。**平时不主动清**：
-#: 清掉缓存只是让下次构建变慢，没坏处但也没好处——只在真有压力时动手。
+#: **紧急回收**线：磁盘越过这个百分比，构建缓存压到 `CACHE_KEEP_GB_EMERGENCY`。
 #:
-#: **不能定得比稳态水位低**：本机常年 85~90%，定 80 等于每次部署都去清
-#: 同机 WeKnora/selfhost/langbot 的缓存（构建缓存无法按项目筛）。
-#:
-#: **更不能随便清**：清缓存会连带删掉本项目的 pip/npm/vite 层，下次
-#: 部署就得完整重跑（`pip install pandas/numpy/TA-Lib` + 两次 `npm ci` +
-#: `vite build`）——这是**满核几分钟**的 CPU 尖峰。这台机器的痛点是
-#: 负载（曾实测 ssh 卡住、healthz 530），不是磁盘写满（常年还有 10G）。
-#: **用 CPU 换磁盘是换错方向**。所以阈值定在 95——真正逼近写满、
-#: 不回收就要出事时才动，而不是每次发版都付重建代价。
+#: 历史：原来只有这一档、定在 95，理由是"这台机器常年 85~90%，清缓存会让
+#: 每次发版满核重建，用 CPU 换磁盘是换错方向"。**那个稳态已经不成立了**：
+#: 2026-12-11 实测磁盘 68%，而 docker 的 builder 缓存**默认没有上限**，
+#: 长到 32.87GB（22.84GB 可回收）——部署越频繁涨得越大，等 95% 才动手时
+#: 其它项目已经在写满边缘。所以加了下面的常规档，本档只负责"逼近写满"。
 DISK_RECLAIM_PCT = 95.0
+
+#: **常规封顶**线：磁盘越过它就把构建缓存压到 `CACHE_KEEP_GB`。
+#:
+#: 75% 与 `jobs/cleanup.py` 的 P2 磁盘水位一致：告警说"磁盘高了"的时候，
+#: 下一次部署就顺手把可回收的那部分收掉，而不是只告警不动手。
+#: 两种档位都**不清到 0**：`--keep-storage` 按最久未用先删，最近构建用的层
+#: 都留着，重建代价只落在"上一版之后就没再用过"的旧层上。
+#: 构建缓存无法按项目筛，动它会牵连同机 WeKnora/selfhost/langbot——
+#: 所以 75% 以下一律不碰。
+DISK_CACHE_CAP_PCT = 75.0
+CACHE_KEEP_GB = 20
+CACHE_KEEP_GB_EMERGENCY = 5
 
 
 #: **不能部署的时间窗口（本地时间）**。`up -d --force-recreate` 会同时重启
@@ -1312,15 +1319,22 @@ def _post_deploy_cleanup(host: str) -> None:
     elif pruned != "0":
         print(f"已清理 {pruned} 个本项目的旧镜像（悬空，不影响回滚）")
 
-    # **构建缓存无法按项目筛**，只在磁盘越线时才回收：平时清纯属自找麻烦。
+    # **构建缓存无法按项目筛**，只在磁盘有压力时才动。两档：
+    #   · >=95%：逼近写满，压到 5GB（紧急）
+    #   · >=75%：与 P2 磁盘告警同一水位，压到 20GB（常规封顶，防止无上限增长）
     pct = host_disk_pct(host)
     if pct is None:
         print("警告：读不到目标机磁盘水位，跳过构建缓存回收")
         return
-    if pct < DISK_RECLAIM_PCT:
+    if pct >= DISK_RECLAIM_PCT:
+        keep_gb = CACHE_KEEP_GB_EMERGENCY
+        print(f"目标机磁盘 {pct:.1f}%（>= {DISK_RECLAIM_PCT:.0f}%），紧急回收构建缓存")
+    elif pct >= DISK_CACHE_CAP_PCT:
+        keep_gb = CACHE_KEEP_GB
+        print(f"目标机磁盘 {pct:.1f}%（>= {DISK_CACHE_CAP_PCT:.0f}%），封顶构建缓存")
+    else:
         return
-    print(f"目标机磁盘 {pct:.1f}%（>= {DISK_RECLAIM_PCT:.0f}%），回收构建缓存")
-    freed = prune_build_cache(host)
+    freed = prune_build_cache(host, keep_gb=keep_gb)
     # **只把 `Total:` 那行当回收量**：docker 挂了时最后一行是
     # `Cannot connect to the Docker daemon...`，直接打出来像"回收了这么多"。
     if freed.startswith("Total:"):

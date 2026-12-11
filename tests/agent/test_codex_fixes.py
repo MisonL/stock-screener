@@ -990,6 +990,48 @@ async def test_sweep_keeps_todays_alarms_even_if_late(tmp_path):
                  "今天稍后到期"):
         assert rows[note] == "pending", f"今天的闹钟被误杀了：{note}"
 
+    # **作废必须留下原因**（2026-12-11）：生产库 7 天内 103 条 `cancelled` 全是
+    # NULL —— 能看出"没跑"，看不出"为什么没跑"。这条崩溃排查时最想知道的恰恰
+    # 是后者，而 sweep 与 cleanup 都把原因留空了。
+    reason = conn.execute("SELECT cancelled_reason FROM agent_schedule WHERE note = ?",
+                          ("昨天的陈货",)).fetchone()[0]
+    assert reason and "跨交易日" in reason, \
+        f"作废没写原因（{reason!r}）—— 事后无法回答「为什么没跑」"
+
+
+def test_release_alarm_exhausted_records_why(tmp_path):
+    """重试次数用尽转 `cancelled` 时**必须写下原因**。
+
+    这条路径是静默的：没有通知、没有日志，只有 `attempts` 变到 3。
+    生产上 attempts>0 的 cancelled 暂时为 0，但代码里它同样把
+    `cancelled_reason` 留空——第一次真发生时就又是一条没法解释的记录。
+    """
+    from agent.schedule import ALARM_MAX_ATTEMPTS, release_alarm, schedule_alarm
+    from core.db import connect, migrate
+    from tests.helpers import SH
+    from datetime import datetime
+
+    conn = connect(tmp_path / "r.db")
+    migrate(conn)
+    now = datetime(2026, 11, 19, 10, 0, tzinfo=SH)
+    alarm_id = schedule_alarm(conn, turn_id=1, due_at=now.isoformat(),
+                              market="cn_main", target="sh600519",
+                              note="回访", now=now)
+
+    for _ in range(ALARM_MAX_ATTEMPTS):
+        conn.execute("UPDATE agent_schedule SET status = 'fired' WHERE id = ?",
+                     (alarm_id,))
+        conn.commit()
+        release_alarm(conn, alarm_id, now=now, backoff_s=1)
+
+    status, reason = conn.execute(
+        "SELECT status, cancelled_reason FROM agent_schedule WHERE id = ?",
+        (alarm_id,)).fetchone()
+    assert status == "cancelled", "重试用尽后没转 cancelled"
+    assert reason and "重试" in reason, (
+        f"重试用尽转 cancelled 却没写原因（{reason!r}）—— "
+        f"这条路径没有任何通知，原因字段是唯一的线索")
+
 
 async def test_housekeeping_actually_persists(tmp_path):
     """**`heartbeat_housekeeping()` 的两条 UPDATE 必须真的落库**。

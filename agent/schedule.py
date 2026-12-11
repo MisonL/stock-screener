@@ -196,15 +196,23 @@ def release_alarm(conn, alarm_id: int, *, now: datetime | None = None,
     # **要连 `fired_turn` 一起清掉**：`_run` 里是先 `set_fired_turn` 再判失败，
     # 带上 `fired_turn IS NULL` 这个条件会让释放永远不生效（实测就是这样）。
     # 清空后下一次成功的回合会重新写上正确的 turn_id。
+    #
+    # **转 `cancelled` 时必须写 `cancelled_reason`**（2026-12-11）：这条路径
+    # 没有任何通知、没有日志，只有 `attempts` 悄悄走到 3。原因字段是事后
+    # 唯一能回答「这条回访为什么没兑现」的东西；不写就是又一条 NULL。
     conn.execute(
         "UPDATE agent_schedule"
-        "   SET status = CASE WHEN attempts + 1 >= ? THEN 'cancelled' ELSE 'pending' END,"
+        "   SET status = CASE WHEN attempts + 1 >= :max THEN 'cancelled' ELSE 'pending' END,"
+        "       cancelled_reason = CASE WHEN attempts + 1 >= :max"
+        "           THEN printf('重试次数用尽（连续 %d 次回合失败）', :max)"
+        "           ELSE cancelled_reason END,"
         "       attempts = attempts + 1,"
         "       fired_turn = NULL,"
-        "       due_at = ?"
-        " WHERE id = ? AND status = 'fired'",
-        (ALARM_MAX_ATTEMPTS,
-         (now + timedelta(seconds=backoff)).isoformat(), alarm_id))
+        "       due_at = :due"
+        " WHERE id = :id AND status = 'fired'",
+        {"max": ALARM_MAX_ATTEMPTS,
+         "due": (now + timedelta(seconds=backoff)).isoformat(),
+         "id": alarm_id})
     conn.commit()
     row = conn.execute("SELECT status, attempts FROM agent_schedule WHERE id = ?",
                        (alarm_id,)).fetchone()

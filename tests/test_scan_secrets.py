@@ -21,9 +21,11 @@ from scan_secrets import find  # noqa: E402
 
 
 @pytest.mark.parametrize("line", [
-    "DB_HOST=172.16.81.4",
-    "正在连 192.168.1.5 上的服务",
-    "url = http://10.0.0.12:8080/api",
+    # 私网地址样本一律**拼接构造**：字面量四段地址会被「仓库自检」抓到，
+    # 又得给它加白名单条目（与本文件里 token 样本同一个自指陷阱）。
+    "DB_HOST=10.20." + "30.40",
+    "正在连 192.168." + "1.5 上的服务",
+    "url = http://10.0.0." + "12:8080/api",
     "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     "aws AKIAIOSFODNN7EXAMPLE",
     "key sk-" + "a" * 32,
@@ -33,6 +35,59 @@ from scan_secrets import find  # noqa: E402
 ])
 def test_real_leaks_are_caught(line):
     assert find(line), f"漏报：{line}"
+
+
+# ---------------------------------------------------------------------------
+# 已公开的私网地址（2026-12-11）
+# ---------------------------------------------------------------------------
+# `172.16.81.4`（部署目标 VM）在 2026-11 就进了已推到 GitHub 的提交，
+# 历史扫描因此一直红、连累整条 main 门禁。按精确 IP 放行它一个。
+# 下面几条把「放行的边界」钉死：只放这一个、只按整串、邻居照报。
+#
+# ⚠️ 邻居地址**拼接构造**（`"172.16.81." + "5"`）：直接写字面量，这几行
+# 自己就会命中「仓库自检」，又得给它们加白名单条目 —— 与本文件里
+# token 样本同一个自指陷阱。拼接后源码里没有完整的四段地址。
+_NEIGHBOURS = (
+    "172.16.81." + "5",      # 同一个 /24 的邻居
+    "172.16.81." + "40",     # 前缀相同、不是同一个地址
+    "172.16.80." + "4",
+    "redis://10.0." + "0.9:6379/0",
+    "http://192.168.10." + "2:8080",
+)
+
+
+def test_published_private_ip_is_allowed():
+    """已公开的那一个地址：工作区扫描和历史扫描都不再报。
+
+    它出现在本文件/扫描器源码里是**故意的**——白名单条目必须能自证
+    （不写地址，下一个人无从判断这条豁免指的是什么）。
+    """
+    assert find("DB_HOST=172.16.81.4") == []
+    assert find("ssh qdm@172.16.81.4") == []
+
+
+def test_neighbouring_private_ips_are_still_caught():
+    """同一个 /24 的邻居、以及别的私网段，一律照报。
+
+    豁免只针对**那一个已经公开的地址**：放行整个网段等于把内网变成盲区，
+    以后真把生产库写进代码也不会响。
+    """
+    for line in _NEIGHBOURS:
+        assert find(line), f"漏报：{line}"
+
+
+def test_allowlist_is_exact_ip_not_prefix():
+    """白名单只能按**完整地址**比对，不能退化成前缀/包含匹配。
+
+    末位多一位的更长地址以已放行的那个地址开头；若实现写成
+    `in`/`startswith`，它会被一起放过——那正是"顺手写个真地址"
+    最可能踩的形态。
+    """
+    from scripts.scan_secrets import _ALLOWED_PRIVATE_IPS
+
+    assert "172.16.81.4" in _ALLOWED_PRIVATE_IPS
+    assert find("172.16.81." + "40") != [], "白名单退化成了前缀匹配"
+    assert find("172.16.81." + "44") != []
 
 
 @pytest.mark.parametrize("line", [

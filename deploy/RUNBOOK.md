@@ -505,9 +505,9 @@ SS_OFFSITE_DEST=qdm@<目标机>:/srv/stock-backups SS_OFFSITE_KEEP=7 \
 
 ```cron
 # 每日 04:17，避开 23:30 的备份与 03:xx 其它项目的任务
-17 4 * * * cd /srv/app && flock -n /tmp/ss-offsite.lock \
+17 4 * * * cd /home/qdm/stock-screener && flock -n /tmp/ss-offsite.lock \
     env SS_OFFSITE_DEST=qdm@<目标机>:/srv/stock-backups SS_OFFSITE_KEEP=7 \
-    python3 scripts/backup_offsite.py --data-dir data >> /srv/app/data/backups/offsite.log 2>&1
+    python3 scripts/backup_offsite.py --data-dir data >> data/backups/offsite.log 2>&1
 ```
 
 要点与边界：

@@ -170,8 +170,11 @@ def _sector_block(conn, group, anchor: int, cfg=None) -> tuple[str, list[dict]]:
 
 def _history_block(conn, now: datetime, limit: int) -> tuple[str, list[dict]]:
     since = (now - timedelta(days=1)).date().isoformat()
+    # **`suppressed` 不是"我说过"**（2026-12-11）：被门控丢弃的便签会写一条
+    # 审计行留痕，把它读回上下文会让模型以为自己发过那条实际被丢掉的提醒。
     rows = conn.execute(
         "SELECT id, ts, why FROM agent_turn WHERE ts >= ? AND why IS NOT NULL AND why != ''"
+        " AND wake_kind != 'suppressed'"
         " ORDER BY id DESC LIMIT ?", (since, int(limit))).fetchall()
     if not rows:
         return "", []

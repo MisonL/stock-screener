@@ -71,6 +71,7 @@ const WAKE: Record<string, string> = {
   open: "开盘",
   close: "收盘",
   chat: "对话",
+  suppressed: "推送被压",
 };
 
 /** 决策徽章：沉默的回合也要一眼看见（§7.6.2「沉默的那几条也要在」）。 */
@@ -83,6 +84,8 @@ const DECISION: Record<string, { label: string; kind: string }> = {
   gave_up: { label: "放弃", kind: "bad" },
   deduped: { label: "已去重", kind: "quiet" },
   shadow: { label: "观测期", kind: "quiet" },
+  // 被通道 B 上限/配速丢掉的便签：不是回合，单独一类
+  suppressed: { label: "推送被压", kind: "quiet" },
 };
 
 function decisionInfo(decision: string | null): { label: string; kind: string } {

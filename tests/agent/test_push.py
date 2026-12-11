@@ -213,7 +213,12 @@ def test_agent_note_seq_id_variants(env):
 
 
 def test_agent_note_cap_does_not_write_push_log(env):
-    """超日上限：只写 agent_turn，不写 push_log（否则污染 seq 计数）。"""
+    """超日上限：只写审计行，不写 push_log（否则污染 seq 计数）。
+
+    审计行是 `suppressed`，**不是一次 `speak` 回合**（2026-12-11）：它没有调模型，
+    记成 speak 会污染回合统计、刷新 `llm_down` 的 `last_ok`、还会混进
+    模型的【我说过】。
+    """
     cap = int(CFG.agent.channel_b_daily_cap)
     for i in range(cap):
         env.conn.execute(
@@ -225,8 +230,10 @@ def test_agent_note_cap_does_not_write_push_log(env):
     assert env.conn.execute(
         "SELECT count(*) FROM push_log WHERE kind='agent_note'").fetchone()[0] == cap
     row = env.conn.execute(
-        "SELECT decision, why FROM agent_turn ORDER BY id DESC LIMIT 1").fetchone()
-    assert row[0] == "speak" and "通道 B 日上限" in row[1]
+        "SELECT wake_kind, decision, why FROM agent_turn ORDER BY id DESC LIMIT 1").fetchone()
+    assert (row[0], row[1]) == ("suppressed", "suppressed"), \
+        f"丢弃审计行被记成了回合：{tuple(row)}"
+    assert "通道 B 日上限" in row[2]
 
 
 def test_agent_note_total_cap_counts_only_new_notifications(env):

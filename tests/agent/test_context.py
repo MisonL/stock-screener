@@ -106,6 +106,28 @@ def test_sector_block_looks_up_each_code_once(conn):
     assert "【同板块事件】" in text
 
 
+def test_suppressed_push_rows_are_not_in_own_history(conn):
+    """【我说过】只能有真正说过/决定过的话。
+
+    被门控丢弃的便签会写一条审计行（`wake_kind='suppressed'`），
+    把它当成"我说过"会让模型以为自己发过一条实际被丢掉的提醒。
+    """
+    from agent.context import _history_block
+
+    for wake, decision, why in (("suppressed", "suppressed", "超通道 B 间隔 45s"),
+                                ("alarm", "speak", "我确实说过")):
+        conn.execute(
+            "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision, why,"
+            " fallback, market) VALUES (?,?,?,?,?,?,?,?)",
+            (T0.isoformat(), wake, "", 1, decision, why, 0, "cn_main"))
+    conn.commit()
+
+    text, rows = _history_block(conn, T0, 10)
+    assert "超通道" not in text, f"丢弃审计行混进了【我说过】：{text}"
+    assert "我确实说过" in text
+    assert all(r["why"] != "超通道 B 间隔 45s" for r in rows)
+
+
 def test_own_history_trimmed_to_five(conn):
     for i in range(15):
         conn.execute(

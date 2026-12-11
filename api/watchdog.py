@@ -312,7 +312,17 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
     """LLM 连续不可用（决定 B3）。两个条件**任一成立**即报：
 
     1. 连续 `consecutive` 个回合都是 timeout/error；
-    2. 已经 `minutes` 分钟没有成功回合了（期间至少有过失败）。
+    2. **这一轮故障**已经持续 `minutes` 分钟：起点是最后一次成功之后的
+       第一条失败，期间至少**两次**失败、没有任何成功回合，且最后一次尝试
+       还在窗口内（说明仍在重试）。
+
+    判据是「故障持续了多久」，**不是「距上次成功多久」**（2026-12-11）：
+    后者会把「一次瞬时超时 + 一个正常的心跳间隔」算成 LLM 不可用——
+    心跳 relaxed 档正好 10 分钟一跳，与 `minutes` 的默认值相同，于是任何一次
+    超时都可能在下一跳之前凑满 10 分钟。12-11 13:13 的 P0 就是这么误报的：
+    13:03:15 成功、13:06:59 部署重启后第一个回合超时、13:15:35 又成功，
+    中间没有任何一次重试机会，却已经推了「LLM 连续不可用」。
+    所以额外要求「至少两次失败」：一次孤立超时不构成"连续不可用"。
 
     只写第 1 条时，`minutes` 参数不生效：失败次数不够的门槛下，哪怕已经断了半小时
     也不会报。预算耗尽（`budget_exhausted`）不算——那是预期停止。
@@ -330,44 +340,33 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
         "SELECT max(ts) FROM agent_turn WHERE decision IN ('speak','silent')"
         " AND ts <= ?", (now.isoformat(),)).fetchone()
     last_ok_at = _aware(last_ok[0]) if last_ok and last_ok[0] else None
-    # ② 很久没有成功回合。**`last_ok_at` 为 None 时不能直接跳过**：
-    # 「从上线起一次都没成功、只零星失败了两次」正是最该报的情形，
-    # 用首个失败（没有就用心跳起点）当基线。
-    base = last_ok_at
+    # ② **故障起点** = 最近一次成功之后的第一条失败。`last_ok_at` 为 None
+    # （从上线起一次都没成功、只零星失败了两次）时就是全部历史里的第一条失败。
+    #
+    # **基线必须是故障起点，不能是 `last_ok_at`**：用它时"没有尝试"和
+    # "一直在失败"在判定上长得一样。也不能每轮从移动窗口里重挑最早失败——
+    # 那样最早的失败滑出窗口后基线会跳、门槛重新计时，真故障里告警自己消失
+    # （10:10 判 true、10:10:01 变回 false，实测过）。
+    fault_start = conn.execute(
+        "SELECT min(ts) FROM agent_turn WHERE decision IN ('timeout','error')"
+        " AND ts >= ? AND ts <= ?",
+        (last_ok_at.isoformat() if last_ok_at else "", now.isoformat())).fetchone()
+    base = _aware(fault_start[0]) if fault_start and fault_start[0] else None
     if base is None:
-        # **只看最近 `minutes` 之内**：老数据库里十天前的一条失败会让新部署
-        # 一启动就判 llm_down（进程还没机会成功一次）。窗口内没有失败就不报。
-        # **基线取窗口内最早的那次失败，且窗口起点本身也算边界**：只用
-        # 「now - span」做判据时，正好 10 分钟为 true、10.01 分钟又变 false
-        # （两次查询之间基线漂移）。把基线钉在固定的时间点上就没有这个问题。
-        #
-        # **基线必须是"这一轮故障的起点"，不能每轮从移动窗口里重挑。**
-        # 旧实现取「窗口内最早的那次失败」：随着时间推移，最早的失败滑出窗口，
-        # 基线就跳到更新的那条失败、门槛重新计时。结果「一直失败」反而
-        # 永远凑不满 10 分钟——实测 10:00/10:05 两次失败、无成功记录时，
-        # 10:10 判 true，10:10:01 就变回 false，告警在真故障里自己消失。
-        #
-        # 现在的取法：最近一次成功之后的第一条失败（没有成功记录时，
-        # 就是全部历史里的第一条失败）。窗口只用来挡住"陈年旧失败"——
-        # 用 idle 起点（`now - minutes`）与故障起点取较大者，
-        # 故障持续得越久，`now - base` 越大，门槛只会更容易满足，不会反转。
-        fault_start = conn.execute(
-            "SELECT min(ts) FROM agent_turn WHERE decision IN ('timeout','error')"
-            " AND ts >= ? AND ts <= ?",
-            (last_ok_at.isoformat() if last_ok_at else "", now.isoformat())).fetchone()
-        base = _aware(fault_start[0]) if fault_start and fault_start[0] else None
-        if base is None:
-            return False                     # 从没有过失败：不判 llm_down
-        # 故障起点早于窗口（= 陈年旧账，新部署刚起来）：按窗口起点算
-        window_start = now - timedelta(minutes=span_min)
-        if base < window_start - timedelta(minutes=span_min):
-            return False                     # 太久以前的事，本轮不据此报警
-        base = max(base, window_start)
-    if base is not None and (now - base).total_seconds() >= span_min * 60:
+        return False                     # 最近一次成功之后没有失败：不判 llm_down
+    if (now - base).total_seconds() >= span_min * 60:
         failed_since = conn.execute(
             "SELECT count(*) FROM agent_turn WHERE decision IN ('timeout','error')"
             " AND ts >= ? AND ts <= ?", (base.isoformat(), now.isoformat())).fetchone()[0]
-        if failed_since:
+        # **"还在重试"才算当前故障**：最后一次尝试必须落在窗口内，否则这轮
+        # 故障早就没人再试了（进程停了归 `agent_down`/`agent_stalled` 管），
+        # 拿十天前的一对失败在重启后立刻报 P0 是另一种误报。
+        last_turn = conn.execute(
+            "SELECT max(ts) FROM agent_turn WHERE ts <= ?", (now.isoformat(),)).fetchone()
+        last_turn_at = _aware(last_turn[0]) if last_turn and last_turn[0] else None
+        fresh = (last_turn_at is not None
+                 and (now - last_turn_at).total_seconds() <= span_min * 60)
+        if failed_since >= 2 and fresh:
             return True
     # ① 连续失败
     rows = conn.execute(

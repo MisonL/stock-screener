@@ -182,13 +182,59 @@ def test_rule3_uses_heartbeat_health_not_alert_dedup(env):
     assert "agent_stalled" not in out, "心跳已死却被判成「心跳正常但没回合」"
 
 
-def test_llm_down_fires_after_minutes_without_success(env):
-    """`minutes` 必须生效：失败次数不够 5 次，但已经 10 分钟没有成功回合也要报。"""
+def test_llm_down_fires_only_after_the_fault_itself_lasts_the_window(env):
+    """`minutes` 计的是**故障持续了多久**，不是「距上次成功多久」。
+
+    2026-12-11 13:13 的 P0 误报：13:03:15 最后一个成功回合，13:06:59 部署重启后
+    第一个回合超时（`轮数用尽`），而心跳 relaxed 档正好 10 分钟一跳——13:13
+    看门狗看到「距上次成功满 10 分钟 + 期间有失败」就推了「LLM 连续不可用」，
+    可 13:15:35、13:16 两个回合都成功。一次瞬时超时不该报 P0。
+    """
     span = int(CFG.agent.llm_down.minutes)
     _turn(env.conn, decision="speak", ts=T0 - timedelta(minutes=span + 1))
-    _turn(env.conn, decision="timeout", ts=T0 - timedelta(minutes=2))
-    _turn(env.conn, decision="timeout", ts=T0 - timedelta(minutes=1))
-    assert _llm_down(env.conn, env.cfg, T0) is True
+    _turn(env.conn, decision="timeout", ts=T0 - timedelta(minutes=span - 4))  # 故障才 4 分钟
+    assert _llm_down(env.conn, env.cfg, T0) is False, (
+        "一次超时 + 一个正常心跳间隔就被报成 LLM 不可用（12-11 的 P0 误报）")
+
+    # 故障持续满窗口、期间至少两次失败 → 仍然要报
+    _turn(env.conn, decision="timeout", ts=T0 + timedelta(minutes=4))
+    assert _llm_down(env.conn, env.cfg, T0 + timedelta(minutes=span)) is True
+
+
+def test_a_success_after_the_timeout_clears_the_fault(env):
+    """超时之后只要成功过一次，这一轮故障就结束了。"""
+    span = int(CFG.agent.llm_down.minutes)
+    _turn(env.conn, decision="speak", ts=T0 - timedelta(minutes=span))
+    _turn(env.conn, decision="timeout", ts=T0 - timedelta(minutes=span - 3))
+    _turn(env.conn, decision="speak", ts=T0 - timedelta(minutes=1))
+    assert _llm_down(env.conn, env.cfg, T0) is False
+
+
+def test_stale_failures_do_not_page_after_a_restart(env):
+    """库里躺着的旧失败不能在新进程起来时立刻报 P0。
+
+    原来靠「故障起点早于 2 倍窗口就忽略」挡住这种情况；判据改成
+    「故障持续 + 仍在重试」之后，由 `fresh`（最后一次尝试在窗口内）来挡。
+    这条用例钉住它：三天前的两次超时、之后再没尝试，不该报。
+    """
+    _turn(env.conn, decision="speak", ts=T0 - timedelta(days=3))
+    _turn(env.conn, decision="timeout", ts=T0 - timedelta(days=3) + timedelta(minutes=1))
+    _turn(env.conn, decision="timeout", ts=T0 - timedelta(days=3) + timedelta(minutes=2))
+    assert _llm_down(env.conn, env.cfg, T0) is False, "三天前的旧失败被当成当前故障"
+
+
+def test_suppressed_push_rows_are_not_a_success(env):
+    """被门控丢弃的便签**没有调模型**，不能当成一次成功回合。
+
+    它原来是以 `decision='speak'` 落库的，会把 `last_ok` 一直刷新——
+    真正的 LLM 故障反而被这些"推送被压"的行洗白。
+    """
+    span = int(CFG.agent.llm_down.minutes)
+    _turn(env.conn, decision="speak", ts=T0 - timedelta(minutes=span + 20))
+    _turn(env.conn, decision="timeout", ts=T0 - timedelta(minutes=span + 5))   # 15 分钟前
+    _turn(env.conn, decision="timeout", ts=T0 - timedelta(minutes=span + 2))   # 12 分钟前
+    _turn(env.conn, decision="suppressed", ts=T0 - timedelta(minutes=1))
+    assert _llm_down(env.conn, env.cfg, T0) is True, "丢弃审计行把 LLM 故障洗白了"
 
 
 def test_llm_down_not_fired_without_failures(env):

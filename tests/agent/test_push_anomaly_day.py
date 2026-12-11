@@ -171,6 +171,47 @@ def test_burst_throttle_releases_after_the_gap(tmp_path):
         d, G(), None, None, critical=False) is not None, "过了间隔仍被拦：节流变成了永久静音"
 
 
+def test_dropped_note_is_recorded_as_suppressed_not_a_turn(tmp_path):
+    """被门控丢弃的便签**不是回合**：不能记成 `heartbeat` + `speak`。
+
+    2026-12-11 实测：当天 19 条丢弃行全部记成 `heartbeat`+`speak`，
+    而真正的心跳发言只有 4 条——「心跳发言」里 83% 是丢弃审计行。
+    这些行还会进模型的【我说过】，把没发出去的话说成说过。
+    """
+    from datetime import datetime as _dt
+
+    from agent.push import AgentPusher
+    from core.clock import FixedClock
+    from core.db import connect as _connect, migrate as _migrate
+    from tests.helpers import SH as _SH
+
+    conn = _connect(tmp_path / "audit.db")
+    _migrate(conn)
+    t0 = _dt(2026, 12, 11, 13, 0, 0, tzinfo=_SH)
+    cfg = _cfg_with_gap(45)
+
+    class _Ntfy:
+        def publish(self, msg):
+            return "ntfy-test-id"
+
+    d = SimpleNamespace(kind="speak", body="普通提醒", why="", level=None)
+
+    class G:
+        text = "普通提醒"
+        ok = True
+        violations = []
+        rewritten = None
+
+    AgentPusher(conn, _Ntfy(), cfg, FixedClock(t0)).agent_note(d, G(), None, None, critical=False)
+    assert AgentPusher(conn, _Ntfy(), cfg, FixedClock(t0.replace(second=10))).agent_note(
+        d, G(), None, None, critical=False) is None, "间隔内的第二条没有被节流"
+
+    row = conn.execute(
+        "SELECT wake_kind, decision, rounds FROM agent_turn").fetchone()
+    assert (row[0], row[1], row[2]) == ("suppressed", "suppressed", 0), (
+        f"丢弃审计行被记成了回合 {tuple(row)} —— 会污染回合统计与【我说过】")
+
+
 def test_dropped_notes_leave_a_countable_trace():
     """**被丢弃的便签必须留痕**。
 

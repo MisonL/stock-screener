@@ -462,6 +462,12 @@ class AgentPusher:
         没人会去数"今天被丢了多少条"。2026-11-27 复盘时我查了半天才发现
         13:43 那条根本没进 `push_log`——**被静默丢弃且没有任何可见痕迹**。
         计数落库后，`/api/status` 与复盘脚本都能直接读到。
+
+        **审计行不是回合**（2026-12-11）：原来 `wake_kind` 硬编码 `heartbeat`、
+        `decision` 写 `speak`，实测当天 19 条丢弃行全被记成心跳发言（真正的心跳
+        发言只有 4 条），而且 `decision='speak'` 会刷新 `llm_down` 的 `last_ok`、
+        让真正的 LLM 故障被"推送被压"洗白。现在用 `suppressed` 单独标记：
+        统计能分开、`_history_block` 会排除、`llm_down` 也不把它当成功。
         """
         now = self.clock.now()
         key = f"push.dropped.{self.clock.today()}.{why}"
@@ -469,7 +475,7 @@ class AgentPusher:
             self.conn.execute(
                 "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision, why,"
                 " fallback, market) VALUES (?,?,?,?,?,?,?,?)",
-                (now.isoformat(), "heartbeat", f"通道B被压 {why}", 1, "speak",
+                (now.isoformat(), "suppressed", f"通道B被压 {why}", 0, "suppressed",
                  f"超{why}", 0, "cn_main"))
             self.conn.execute(
                 "INSERT INTO job_state(name, value) VALUES (?, '1')"

@@ -395,6 +395,8 @@ _ALERT_TITLE = {
     "backup": "备份失败",
     # v0.2.209：备份与生产库同盘（AGENTS.md §8 要求独立卷，本机做不到）
     "members": "成分股刷新失败",
+    # v0.2.234：08:50 刷新后行业投影仍然全空（同板块合并/上下文会静默失效）
+    "industry_empty": "行业数据未生成",
     "archive": "agent_turn 归档失败",
     "self_check": "自检失败",
     "actions": "除权数据刷新失败",

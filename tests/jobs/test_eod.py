@@ -1193,3 +1193,23 @@ def test_cursor_still_retries_a_missing_code_later(tmp_env):
         advance_actions_cursor(conn, codes, list(tail), start=tail[0])
 
     assert "sh600000" in starts, f"被跳过的票再也没被请求过：{starts}"
+
+
+def test_delisted_code_leaves_the_daily_universe(env):
+    """历史早于窗口 + 上游一直答 empty = 退市股，不再进每天的快照宇宙。
+
+    生产实测 `sz002731 萃华退`：最后一根 bar 停在 2026-11-12，仍每天占一个
+    请求、每天记一条 `snapshot_eod empty`。`stock_meta` 只增不减，所以这种
+    死票会一直累积。判据与兜底见 `core/universe.py`。
+    """
+    env.conn.execute(
+        "INSERT INTO fetch_log(code,purpose,n,status,ts)"
+        " VALUES ('sh600080','snapshot_eod',0,'empty','2026-10-01T15:05:00+08:00')")
+    env.conn.commit()
+
+    rep = _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+
+    assert rep.appended == 2, "退市股仍被当成正常代码抓取"
+    row = env.one("fetch_log", code="sh600080", purpose="snapshot_eod")
+    assert row["ts"] == "2026-10-01T15:05:00+08:00", "被排除的代码不该再被写 fetch_log"
+    assert env.count("daily_bars", code="sh600080", date=20261030) == 0

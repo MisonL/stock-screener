@@ -81,7 +81,14 @@ def test_concurrent_migrate_from_two_connections(tmp_path):
     # 迟早有人为了让测试变绿而删掉断言。
     from core.db import SCHEMA_DIR
     every = sorted(p.name for p in SCHEMA_DIR.glob("*.sql"))
-    assert sorted(results) == [[], [], [], every]  # 只应用一次，其余空跑
+    # **断言的是「每个文件恰好应用一次」，不是「只有一个线程拿到全部」**：
+    # `migrate()` 是逐文件一个事务（BEGIN IMMEDIATE + 版本检查 + 执行 + 记账），
+    # 线程 A 提交 001/002 之后被调度走，线程 B 拿到锁就会接着领 003——这是
+    # 实现允许的交错，且每个文件仍只应用一次。旧断言在 9 个迁移文件时靠
+    # 「第一个线程跑得够快」侥幸成立，加到 10 个后高负载下稳定复现分裂
+    # （2026-12-13 实测：线程 A 返回 ['001','002']、线程 B 返回其余）。
+    applied = [name for batch in results for name in batch]
+    assert sorted(applied) == every, f"迁移被重复应用或缺漏：{applied}"
     conn = connect(path)
     # 版本表条数 == 磁盘上的迁移文件数（不写死 2：加了 003 就该是 3）
     assert (conn.execute("SELECT count(*) FROM schema_version").fetchone()[0]

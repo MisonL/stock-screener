@@ -2,8 +2,9 @@
 
 一天只做四件事，顺序固定：
 
-1. **快照与入库**：按 600 只/请求拉全宇宙（`stock_meta`）快照 → 快照时间戳不是今天就
-   整体跳过（非交易日/上游还停在上一个交易日）→ 每只由快照组装当日 `Bar` → 过
+1. **快照与入库**：按 600 只/请求拉抓取宇宙（`core.universe.active_codes`，退市股
+   不再占位）快照 → 快照时间戳不是今天就整体跳过（非交易日/上游还停在上一个交易日）
+   → 每只由快照组装当日 `Bar` → 过
    `Bar.is_placeholder` 的三重门（含时间门：当日 bar 只在 `close_time + 5min` 之后才定盘）。
 2. **除权**：`f[4]`（快照前收）与库里上一根 raw 收盘差超过 `universe.price_eps` 即当日除权，
    当日没有 `westock_dividend` 记录时补一条 `source='snapshot_implied'`（**`INSERT OR IGNORE`**：
@@ -25,6 +26,7 @@ from datetime import date, datetime, time, timedelta
 from core.adjust import rebuild_adj
 from core.clock import SH, TradingCalendar, snapshot_is_today
 from core.models import Bar
+from core.universe import active_codes
 
 # 快照 600 只/请求（§6.1.2.2 的运营值）
 CHUNK = 600
@@ -83,7 +85,7 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
     today = clock.today()
     report = EodReport()
 
-    codes = [row[0] for row in conn.execute("SELECT code FROM stock_meta ORDER BY code")]
+    codes = active_codes(conn)
     if not codes:
         report.skipped = True                 # 宇宙还没回填，什么也没有可标的
         return report
@@ -774,6 +776,66 @@ def _concept_skip_set(conn) -> set[str]:
         return set()
 
 
+def sync_stock_industry(conn) -> int:
+    """把行业板块归属投影到 `stock_meta.industry`（**纯本地操作，应持写锁调用**）。
+
+    生产实测（2026-12-11）：`stock_meta.industry` **0/5583 有值**，而
+    `sector_member` 的 49 个行业板块覆盖 2904 只。写入侧从来没接过线，
+    读取侧（`agent/attention.attach_industry`、`agent/context._sector_block`、
+    `notify/dispatcher`）读到空值就静默降级——同板块合并与【同板块事件】
+    在生产上从未生效（v0.2.165/0.2.177 修的都只是读路径那一半）。
+
+    口径：
+    - 只取 `kind='industry'` 的板块，概念板块（`gn_*`）不算行业；
+    - 值取板块**中文名**（`sector_meta.name`），与推送模板/上下文展示一致；
+    - 一只票属于多个行业板块时（生产实测 5 只），按 `sector` 字典序取第一个，
+      保证每次重算结果一致；
+    - **整表重算**：已不在任何行业板块里的票会被置回 NULL，上游调整成分股后
+      不会留下过期行业；
+    - `sector_member` 里没有任何行业板块时**不动任何行**（首次部署/抓取失败），
+      避免把已有数据清空。
+    """
+    has = conn.execute(
+        "SELECT 1 FROM sector_member m JOIN sector_meta s ON s.sector = m.sector"
+        " WHERE s.kind = 'industry' LIMIT 1").fetchone()
+    if has is None:
+        return 0
+    cur = conn.execute(
+        "UPDATE stock_meta SET industry = ("
+        " SELECT s.name FROM sector_member m"
+        " JOIN sector_meta s ON s.sector = m.sector"
+        " WHERE m.code = stock_meta.code AND s.kind = 'industry'"
+        " ORDER BY s.sector LIMIT 1)")
+    return cur.rowcount
+
+
+def industry_projection_gap(conn) -> str | None:
+    """行业投影「该有值却一个都没有」时返回一句告警文案，否则 `None`。
+
+    为什么要有这条：投影断链的症状是**没有任何可见失败**——`attach_industry`
+    读到空值就静默保持原样，同板块合并不触发、【同板块事件】不渲染，
+    生产上这条链路断了两个月（v0.2.165/0.2.177 各修了一次读侧）都没人发现。
+
+    判据只用库里的三个事实：`sector_member` 有行业成分股、`stock_meta` 认识这些票，
+    但 `stock_meta.industry` 全是空 → 投影没跑或跑挂了。
+    成分股还是空的（首装/抓取失败）不算：那种情况无话可说，别在第一天就发 P2。
+    """
+    expected = conn.execute(
+        "SELECT count(DISTINCT m.code) FROM sector_member m"
+        " JOIN sector_meta s ON s.sector = m.sector AND s.kind = 'industry'"
+        " JOIN stock_meta sm ON sm.code = m.code").fetchone()[0]
+    if not expected:
+        return None
+    got = conn.execute(
+        "SELECT count(*) FROM stock_meta"
+        " WHERE industry IS NOT NULL AND industry <> ''").fetchone()[0]
+    if got:
+        return None
+    return (f"行业投影没有落地：`sector_member` 里 {expected} 只在行业板块中、"
+            f"`stock_meta` 也认识它们，但 `stock_meta.industry` 全为空；"
+            "同板块合并与【同板块事件】会静默失效")
+
+
 def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int:
     """把 `fetch_sector_members` 的结果写库（**纯本地操作，应持写锁调用**）。"""
     written = 0
@@ -787,6 +849,12 @@ def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int
             # 别的项目踩过更狠的版本：用 `ON CONFLICT DO UPDATE` 批量 upsert 时，
             # 同批内重复主键会直接抛 `cannot affect row a second time`、整批失败。
             uniq = list(dict.fromkeys(members))
+            if not uniq:
+                # **空成员名单按失败处理，不删旧数据**（v0.2.234）：上游偶发空包
+                # （概念补齐那条路已经这样处理）若照删，行业投影是整表重算——
+                # 一次空包就会把这些票的 industry 一起抹掉，同板块合并再次静默失效。
+                # 板块真的下线时，下一次有数据的刷新会自然覆盖；多留一天旧名单无害。
+                continue
             conn.execute(
                 # **`kind` 按板块代码前缀判定**（v0.2.194，评审指出）：原来写死
                 # `'industry'`，于是概念板块 `gn_*` 在 `sector_meta` 里被记成行业，
@@ -801,6 +869,9 @@ def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int
                 [(sector, code, stamp) for code in uniq],
             )
             written += len(uniq)
+        # **行业投影跟着成分股一起落**：`stock_meta.industry` 的唯一写入点。
+        # 放在同一个事务里，成分股换了而行业没跟上（或反过来）都不会出现。
+        sync_stock_industry(conn)
     return written
 
 

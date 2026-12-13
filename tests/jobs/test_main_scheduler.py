@@ -1858,3 +1858,25 @@ def test_eod_job_does_not_write_marker_when_skipped():
     # 反面：`else` 分支里不能也写 marker（否则等于白改）
     unguarded = any(_writes_marker(stmt) for g in guards for stmt in g.orelse)
     assert not unguarded, "`else` 分支里也写了 marker，修复无效"
+
+
+def test_members_job_alerts_when_industry_projection_is_dead(env, monkeypatch):
+    """投影静默断链必须当天就报，而不是等两个月后发现「同板块事件」从来没出现过。
+
+    故障注入点：把 `sync_stock_industry` 换成空函数（模拟写侧没接上/跑挂了），
+    成分股照常落库 —— 没有这条告警，现场与「上游就是这么给的」完全无法区分。
+    """
+    import jobs.eod as eod
+
+    monkeypatch.setattr(eod, "sync_stock_industry", lambda conn: 0)
+    env.conn.execute(
+        "INSERT INTO stock_meta(code, name, market, updated_at)"
+        " VALUES ('sh600519','贵州茅台','cn_main','2026-10-30')")
+    env.conn.commit()
+
+    _jobs(env.sched)["members"].func()
+
+    kinds = [a[0] for a in env.disp.alerts]
+    assert "industry_empty" in kinds, f"投影没落地却没有告警：{env.disp.alerts}"
+    assert env.conn.execute(
+        "SELECT count(*) FROM stock_meta WHERE industry IS NOT NULL").fetchone()[0] == 0

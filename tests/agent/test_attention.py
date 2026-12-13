@@ -387,3 +387,26 @@ def test_industry_is_attached_from_stock_meta(env):
     assert len(events) == 3
     assert all(e.industry == "白酒" for e in events), (
         f"行业没补出来，板块合并不会触发：{[e.industry for e in events]}")
+
+
+def test_sector_member_projection_makes_merge_fire(env):
+    """从 `sector_member` 一路走到合并：行业由写入侧投影，事件 payload 不带 industry。
+
+    这是生产真实形状——`event_log.payload` 里没有 industry，`stock_meta.industry`
+    也只能来自板块成分股。只修读路径（v0.2.165）时这条会红：`_merge()` 全走 singles。
+    """
+    from jobs.eod import write_sector_members
+
+    codes = ("sh600519", "sh600809", "sh603369")
+    for code in codes:
+        env.conn.execute(
+            "INSERT INTO stock_meta(code, name, market, updated_at)"
+            " VALUES (?,?,'cn_main','2026-10-30T00:00:00+08:00')", (code, code))
+    write_sector_members(env.conn, [("new_blhy", "玻璃行业", list(codes))])
+    for i, code in enumerate(codes):
+        seed(env, code=code, industry=None, ts=T0 + timedelta(seconds=i))
+
+    groups = AttentionLayer(env.conn, mkcfg(shadow=False), env.clock).poll()
+    merged = [g for g in groups if g.kind == "merged"]
+    assert len(merged) == 1, f"同板块合并没触发：{[g.kind for g in groups]}"
+    assert len(merged[0].events) == 3

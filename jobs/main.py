@@ -259,7 +259,7 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         if reg is None or not is_trading_day(clock.now()):
             return
         from jobs.eod import (concept_sectors_missing_members, fetch_sector_members,
-                              write_sector_members)
+                              industry_projection_gap, write_sector_members)
 
         try:
             # **先抓完、再加锁写**：抓几十个板块要好几分钟，若连网络请求一起放在
@@ -305,6 +305,12 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 with conn:
                     conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
                                     (f"sector_members.{clock.today()}",))
+                # **判据在锁内读**：与 tick 共用同一个 conn
+                gap_msg = industry_projection_gap(conn)
+            if gap_msg is not None and dispatcher is not None:
+                # `alert` 经 `_push_log` 写 `push_log`，必须在写锁内
+                with _write_lock(loops):
+                    dispatcher.alert("industry_empty", gap_msg, "P2")
         except Exception:                          # noqa: BLE001 —— 一次刷新失败不能拖死调度器
             if dispatcher is not None:
                 # `alert` 经 `_push_log` 写 `push_log`，必须在写锁内

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 import time
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ BREAKER_THRESHOLD = 5
 # 可恢复错误的退避：0.5s → 1s（配合 300ms 限速，实际间隔 ≥0.8s/1.3s）
 BACKOFF_S = (0.5, 1.0)
 HEALTH_FILE = Path("/tmp/jobs_healthy")
+
+log = logging.getLogger("backfill")
 
 
 @dataclass
@@ -174,16 +177,26 @@ def _fetch(tencent: TencentSource, code: str, count: int):
     **不可恢复的错误立即放弃**（`ForbiddenHost` 是配置错、`UpstreamBlocked` 是 403/WAF）：
     同一秒内重试 3 次几乎必然全挂，还对已封禁的 IP 连打。
     **可恢复的**（超时、连接）按 `BACKOFF_S` 退避后再试。
+
+    **每条放弃路径都要留下代码与异常类型**（v0.2.234）：`fetch_log` 只有
+    `(code,purpose,n,status,ts)` 五列、没有原因列，这里不写日志的话，
+    生产上就只能看到一串 `gap_backfill error`，既分不清「上游整体挂了」
+    还是「这只票本就没有数据」，也没人知道该不该管。
     """
     for attempt in range(RETRIES):
         try:
             return tencent.fetch_kline_daily(code, count=count, scope="backfill")
-        except (ForbiddenHost, UpstreamBlocked):
-            return None                      # 重试救不回来
-        except (UpstreamError, UpstreamTimeout):
+        except (ForbiddenHost, UpstreamBlocked) as exc:
+            log.warning("补拉放弃 %s：%s: %s（重试救不回来，本轮不再试）",
+                        code, type(exc).__name__, exc)
+            return None
+        except (UpstreamError, UpstreamTimeout) as exc:
+            log.warning("补拉第 %d/%d 次失败 %s：%s: %s",
+                        attempt + 1, RETRIES, code, type(exc).__name__, exc)
             if attempt < len(BACKOFF_S):
                 time.sleep(BACKOFF_S[attempt])
             continue
+    log.warning("补拉 %s 重试 %d 次仍失败，本轮放弃（待补标记保留，下次再试）", code, RETRIES)
     return None
 
 

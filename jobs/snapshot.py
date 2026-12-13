@@ -24,6 +24,7 @@ import threading
 from datetime import datetime, timedelta
 
 from core.clock import TradingCalendar, phase
+from core.universe import active_codes
 
 SCOPES = ("pool", "sector", "market", "eod", "auction", "members", "backfill")
 CHUNK = 600
@@ -275,7 +276,9 @@ class SnapshotLoops:
         return sorted(set(codes))
 
     def _universe_codes(self) -> list[str]:
-        return sorted(r[0] for r in self.conn.execute("SELECT code FROM stock_meta"))
+        # 与 15:05 的 EOD 共用同一条判据（`core.universe`）：退市/死票不再占
+        # 每 30 秒一轮的全市场快照请求，停牌中的票继续抓。
+        return active_codes(self.conn)
 
     @staticmethod
     def _quote_row(q, now: datetime) -> dict:

@@ -407,3 +407,63 @@ def test_refusal_is_not_reported_twice(conn):
     assert len(pushed) == 2, "补答摘要没发出"
     assert "另有 2 条回访因排期已满" not in pushed[1][0], (
         f"同一次被拒计数被报了两次：{pushed[1][0]}")
+
+
+# ---- 指数与板块也要答得到（v0.2.235） ------------------------------------
+
+def _sector_snapshot(conn, as_of="2026-11-27T15:05:00+08:00"):
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload)"
+            " VALUES ('sector', ?, ?)",
+            (as_of, json.dumps({"rows": [
+                {"code": "new_slzp", "name": "塑料制品", "chg": 1.23, "members": 30},
+                {"code": "new_qtxy", "name": "其它行业", "chg": -0.42, "members": 12}]})))
+
+
+def test_sector_alarm_is_answered_from_the_sector_snapshot(conn):
+    """板块回访（生产实测 `new_slzp`/`new_qtxy`）以前被当成股票去日线里查，
+    查不到就永远不算「答到」，次日静默作废。板块涨跌幅就在收盘快照里。"""
+    _sector_snapshot(conn)
+    body, codes = review.build(conn, ["看塑料制品是否翻红"], 20261127, targets=["new_slzp"])
+    assert "塑料制品 板块 +1.23%" in body, f"板块没被答到：{body!r}"
+    assert "new_slzp" in codes
+
+
+def test_stale_sector_snapshot_is_not_reported(conn):
+    """和广度同一条规矩：快照不是当天的就不报，宁可答不到也不报错数。"""
+    _sector_snapshot(conn, as_of="2026-11-26T15:05:00+08:00")
+    body, codes = review.build(conn, ["看塑料制品"], 20261127, targets=["new_slzp"])
+    assert "塑料制品" not in body and "new_slzp" not in codes
+
+
+def test_indexes_get_their_own_slots_beyond_the_stock_cap(conn):
+    """指数不能被 6 只个股挤掉（生产实测 2026-12-13：周五 2 条指数回访被截断，
+    一直 pending 到周末，周一被静默作废）。"""
+    with conn:
+        for i in range(7):
+            code = f"sz00{i:04d}"
+            conn.execute("INSERT OR REPLACE INTO stock_meta(code, name, market, updated_at)"
+                         " VALUES (?,?,'cn_gem','2026-11-27')", (code, code))
+            conn.execute("INSERT INTO daily_bars(code, date, open, high, low, close, volume,"
+                         " amount, source) VALUES (?, 20261127, 10, 10, 10, 10, 1, 1, 't')", (code,))
+        conn.execute("INSERT INTO daily_bars(code, date, open, high, low, close, volume,"
+                     " amount, source) VALUES ('sh000001', 20261127, 3500, 3610, 3467, 3606, 1, 1, 't')")
+    targets = [f"sz00{i:04d}" for i in range(7)] + ["sh000001"]
+    body, codes = review.build(conn, ["收盘核对"], 20261127, targets=targets)
+    assert "sh000001 收 3606" in body, f"指数被 6 只个股挤掉了：{body!r}"
+    assert "sh000001" in codes
+
+
+def test_sector_alarm_is_closed_after_being_answered(conn):
+    """答到了就要把闹钟关掉（带原因），否则周一照样静默作废。"""
+    _sector_snapshot(conn)
+    with conn:
+        conn.execute("INSERT INTO agent_schedule(due_at, market, target, status, note, created_at)"
+                     " VALUES ('2026-11-27T13:30:00','cn_main','new_slzp','pending','看塑料制品是否翻红','x')")
+    pushed = []
+    _boss(conn, pushed)._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 30, tzinfo=SH), 20261127)
+    row = conn.execute(
+        "SELECT status, cancelled_reason FROM agent_schedule WHERE target = 'new_slzp'").fetchone()
+    assert (row[0], row[1]) == ("cancelled", "已用收盘数据补答")

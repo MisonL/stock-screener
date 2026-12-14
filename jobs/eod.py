@@ -202,6 +202,7 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
                 continue
 
             _sync_status(conn, code, quote.name, today, prev_day)
+            _sync_name(conn, code, quote.name)
 
             if _is_suspended(quote, today_date):
                 suspended.add(code)
@@ -1106,6 +1107,36 @@ def _write_implied(conn, code: str, ex_date: int, implied_factor: float) -> bool
         (code, ex_date, implied_factor),
     )
     return cur.rowcount > 0
+
+
+def _clean_quote_name(name: str | None) -> str | None:
+    """行情短名里能入库的那个：除权前缀/空名/代码本身都返回 `None`。
+
+    `XD`/`XR`/`DR` 前缀只在前夜除权当天出现，而且带前缀时行情源会把名字
+    截断（`XD皖新传`，真名 `皖新传媒`）——写进库就是永久污染。生产实测
+    （2026-12-13）：11-10 的全量回填就这么存下了 6 只。
+    """
+    clean = (name or "").strip()
+    if len(clean) < 2 or clean.startswith(("XD", "XR", "DR")):
+        return None
+    return clean
+
+
+def _sync_name(conn, code: str, name: str) -> bool:
+    """收盘刷新 `stock_meta.name`，返回是否真的改了。
+
+    **名称只由全量回填刷新**的旧口径（最后一次 2026-11-10）会让改名、摘帽
+    一直停在旧名：生产实测国投中鲁→国投电子、松发股份→恒力重工、
+    大千生态→灵动股份、`*ST春天`→青海春天 都没反映。而 `name` 是推送标题、
+    板块页成员、盘后补答「按名称找代码」的输入，不只是展示。
+    """
+    clean = _clean_quote_name(name)
+    if clean is None or clean == code:
+        return False
+    cur = conn.execute(
+        "UPDATE stock_meta SET name = ? WHERE code = ? AND name IS NOT ?",
+        (clean, code, clean))
+    return bool(cur.rowcount)
 
 
 def _sync_status(conn, code: str, name: str, today: int, prev_day: int | None) -> None:

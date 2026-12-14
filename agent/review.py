@@ -121,6 +121,28 @@ def breadth(conn, trade_date: int) -> dict:
     return {"up": up, "down": down, "limit_up": lu, "limit_down": ld}
 
 
+def _sector_moves(conn, trade_date: int) -> dict:
+    """当天板块快照里的涨跌幅（板块代码 → 行）。日期不对就返回 `{}`。
+
+    板块回访（`new_xxx`/`gn_xxx`）以前被当成股票去 `daily_bars` 里查——板块
+    根本没有日线，于是永远不算「答到」，次日被 `sweep_stale_alarms` 静默作废。
+    生产实测（2026-12-13）：周五 2 条板块回访就这么没的。
+    """
+    try:
+        import json
+        row = conn.execute(
+            "SELECT as_of, payload FROM snapshot_cache WHERE scope = 'sector'").fetchone()
+        if not row or not row[1]:
+            return {}
+        as_of_day = str(row[0] or "")[:10].replace("-", "")
+        if as_of_day and as_of_day != str(trade_date):
+            return {}
+        rows = json.loads(str(row[1])).get("rows") or []
+    except (TypeError, ValueError, sqlite3.Error):
+        return {}
+    return {r.get("code"): r for r in rows if r.get("code")}
+
+
 def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
     """生成补答正文与点名的代码列表。
 
@@ -133,16 +155,25 @@ def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
     # 而真正被反复问的「飞利信」「史丹利」一个都没出现。
     #
     # 补答的价值在个股：指数涨多少用户自己看得见，个股守没守住某条线才是
-    # agent 真正答应要回访的事。所以先排个股，指数放到最后。
+    # agent 真正答应要回访的事。所以先排个股（6 个名额），指数另给 3 个名额。
+    # 板块问的是涨跌幅，从板块收盘快照答（见 `_sector_moves`）。
     raw = list(dict.fromkeys(list(targets) + codes_in(notes) + named_codes(conn, notes)))
     raw = [c for c in raw if c and isinstance(c, str)]
+    # **板块先摘出来**：板块代码不是股票，查 `daily_bars` 永远查不到
+    sectors = _sector_moves(conn, trade_date)
+    sector_targets = [c for c in raw if c in sectors]
+    raw = [c for c in raw if c not in sectors]
     try:
         from core.market import INDEX, classify_market
         indexes = [c for c in raw if classify_market(c) == INDEX]
         stocks = [c for c in raw if classify_market(c) != INDEX]
     except Exception:                            # noqa: BLE001
         stocks, indexes = raw, []
-    codes = (stocks + indexes)[:6]
+    # **指数有自己的名额**（v0.2.235）：原来 `(stocks + indexes)[:6]` 把指数排在
+    # 个股后面一起截断，个股一多指数就被整个丢掉——生产实测 2026-12-13 周五
+    # 2 条指数回访因此一直 pending，周一被静默作废。
+    codes = stocks[:6] + indexes[:3]
+    got: dict = {}
     lines: list[str] = []
 
     if codes:
@@ -176,6 +207,18 @@ def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
                     pass
                 lines.append(f"- {name or code} 收 {r[1]}{pct}（高 {r[2]} / 低 {r[3]}）")
 
+    answered_sectors: list[str] = []
+    for code in sector_targets[:3]:
+        r = sectors[code]
+        chg = r.get("chg")
+        if not isinstance(chg, (int, float)):
+            continue
+        name = r.get("name") or code
+        members = r.get("members")
+        suffix = f"（{members} 只成分）" if isinstance(members, int) and members else ""
+        lines.append(f"- {name} 板块 {chg:+.2f}%{suffix}")
+        answered_sectors.append(code)
+
     b = breadth(conn, trade_date)
     if b:
         lines.append(f"- 涨停 {b['limit_up']} ｜ 跌停 {b['limit_down']}"
@@ -187,4 +230,4 @@ def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
     # **返回的是「真正答到了的代码」，不是「想答的代码」**（v0.2.163）：
     # 调用方据此决定关掉哪些闹钟。原来返回请求列表，于是「只要正文非空就把当天
     # 所有闹钟关掉」——一只票的收盘价都没有的闹钟也被记成"已补答"。
-    return "\n".join(lines), [c for c in codes if c in got]
+    return "\n".join(lines), [c for c in codes if c in got] + answered_sectors

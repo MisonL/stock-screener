@@ -154,3 +154,32 @@ def test_cli_summary_reports_gap_unfilled(tmp_env, monkeypatch, capsys, tmp_path
 
     out = capsys.readouterr().out
     assert "gap_unfilled=2" in out, f"汇总行没带 gap_unfilled：{out!r}"
+
+
+def test_targeted_backfill_does_not_wipe_an_existing_name(tmp_env):
+    """`gap_heal` 走的就是 `codes=...` 这条路径：`names={}` 不能把真名写成代码。
+
+    生产实测（2026-12-13）：7 只票在 09:35 缺口自愈后 `name` 变成自己的代码
+    （sh600180 的 `*ST瑞茂`、sz300366 的 `创意信息`、bj920023 的 `*ST田野` 都被抹掉），
+    推送标题和按名称找代码全部失效。
+    """
+    with tmp_env.conn:
+        tmp_env.conn.execute(
+            "INSERT INTO stock_meta(code, name, market, updated_at)"
+            " VALUES ('sh600519', '贵州茅台', 'cn_main', '2026-11-10')")
+
+    assert backfill(tmp_env.cfg, tmp_env.http, tmp_env.conn, codes=["sh600519"]).done == 1
+    assert tmp_env.one("stock_meta", code="sh600519")["name"] == "贵州茅台", \
+        "定向回填把已有的真名覆盖成了代码"
+
+
+def test_full_backfill_still_writes_names(tmp_env):
+    """全量回填有 names 字典，真名照样要写进去（别把修复做过头）。"""
+    backfill(tmp_env.cfg, tmp_env.http, tmp_env.conn)          # codes=None
+    assert tmp_env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def test_targeted_backfill_fills_a_missing_name_from_the_code(tmp_env):
+    """库里没有这只票时，定向回填只能先用代码占位（没有更好的来源）。"""
+    assert backfill(tmp_env.cfg, tmp_env.http, tmp_env.conn, codes=["sh600519"]).done == 1
+    assert tmp_env.one("stock_meta", code="sh600519")["name"] == "sh600519"

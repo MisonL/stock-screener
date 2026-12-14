@@ -1213,3 +1213,55 @@ def test_delisted_code_leaves_the_daily_universe(env):
     row = env.one("fetch_log", code="sh600080", purpose="snapshot_eod")
     assert row["ts"] == "2026-10-01T15:05:00+08:00", "被排除的代码不该再被写 fetch_log"
     assert env.count("daily_bars", code="sh600080", date=20261030) == 0
+
+
+# ---- 名称每天跟着行情刷新（v0.2.235） -------------------------------------
+
+def test_eod_refreshes_a_changed_name(env):
+    """改名/摘帽要在次日就反映到 `stock_meta.name`（上次全量回填是 11-10）。
+
+    生产实测：国投中鲁→国投电子、松发股份→恒力重工、大千生态→灵动股份、
+    `*ST春天`→青海春天，库里全是旧名；推送标题和盘后补答的按名找码都读这里。
+    """
+    env.reg_today.primary.set("sh600519", name="贵州茅台新")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台新"
+
+
+def test_eod_does_not_write_ex_dividend_prefixes(env):
+    """除权日行情名是 `XD贵州茅`（带前缀且被截断），写进库就是永久污染。
+
+    生产实测：11-10 的全量回填把 6 只票存成了 `XD皖新传`/`XR伯特利` 这样。
+    """
+    env.reg_today.primary.set("sh600519", name="XD贵州茅")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+@pytest.mark.parametrize("bad", ["DR贵州茅", "XR贵州茅", ""])
+def test_eod_does_not_write_prefixes_or_empty(env, bad):
+    env.reg_today.primary.set("sh600519", name=bad)
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def test_eod_does_not_write_the_code_as_a_name(env):
+    env.reg_today.primary.set("sh600519", name="sh600519")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def test_eod_repairs_a_code_placeholder_name(env):
+    """库里现在是代码（缺口自愈抹掉的真名）→ 下一天的收盘刷新就该补回来。"""
+    env.conn.execute("UPDATE stock_meta SET name = 'sh600519' WHERE code = 'sh600519'")
+    env.conn.commit()
+    env.reg_today.primary.set("sh600519", name="贵州茅台")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def test_eod_does_not_write_placeholder_names(env):
+    """上游偶发给 `-`/单字符占位名，不能覆盖真名。"""
+    env.reg_today.primary.set("sh600519", name="-")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"

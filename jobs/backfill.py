@@ -224,8 +224,18 @@ def _upsert_meta(conn, code: str, name: str) -> None:
     from core.market import classify_market
 
     conn.execute(
+        # **不许用代码覆盖已有的真名**（v0.2.235）：`gap_heal` 传 `codes=...` 时
+        # `names={}`，`_upsert_meta(code, code)` 会把真名写成代码。生产实测
+        # 2026-12-13：7 只票在 09:35 缺口自愈后名字变成代码（sh600180 的
+        # `*ST瑞茂`、sz300366 的 `创意信息`、bj920023 的 `*ST田野`……），
+        # 推送标题、板块页、盘后补答的「按名称找代码」全部失效。
+        # 首次插入时没有更好的来源，仍用代码占位；EOD 每天会拿行情里的名字补真。
         "INSERT INTO stock_meta(code, name, market, updated_at) VALUES (?,?,?,?) "
-        "ON CONFLICT(code) DO UPDATE SET name=excluded.name, market=excluded.market, updated_at=excluded.updated_at",
+        "ON CONFLICT(code) DO UPDATE SET"
+        " name = CASE WHEN excluded.name = excluded.code"
+        "             THEN COALESCE(stock_meta.name, excluded.name)"
+        "             ELSE excluded.name END,"
+        " market = excluded.market, updated_at = excluded.updated_at",
         (code, name, classify_market(code) or "", datetime.now(SH).isoformat()),
     )
     conn.commit()

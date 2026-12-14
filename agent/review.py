@@ -143,6 +143,30 @@ def _sector_moves(conn, trade_date: int) -> dict:
     return {r.get("code"): r for r in rows if r.get("code")}
 
 
+def _named_sectors(notes, sectors: dict) -> list[str]:
+    """note 正文里点名的板块（按快照里的全名匹配），按被问次数排序。
+
+    生产实测（2026-12-14）：1501 号闹钟 `target` 挂的是农林牧渔，正文问的却是
+    「电力 2.112%、医疗器械 1.971% 能否守住前 2」——只答 `target` 是答非所问。
+    近 30 天 75 条闹钟里 26 条正文提到板块，其中 6 条的 `target` 与正文问的不是
+    同一个板块。
+
+    **只认全名、且长度 ≥3**：板块全名在快照里唯一（生产 209 个无重名），
+    而「电力」「酿酒」这类简称会撞上股票名（皖能电力、中电环保），
+    没有分隔符就分不清，宁可不答。
+    """
+    text = "\n".join(str(n or "") for n in notes)
+    scored = []
+    for code, row in sectors.items():
+        name = str(row.get("name") or "").strip()
+        if len(name) < 3:
+            continue
+        n = text.count(name)
+        if n:
+            scored.append((n, len(name), code))
+    return [code for _n, _len, code in sorted(scored, key=lambda t: (-t[0], -t[1], t[2]))]
+
+
 def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
     """生成补答正文与点名的代码列表。
 
@@ -159,9 +183,13 @@ def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
     # 板块问的是涨跌幅，从板块收盘快照答（见 `_sector_moves`）。
     raw = list(dict.fromkeys(list(targets) + codes_in(notes) + named_codes(conn, notes)))
     raw = [c for c in raw if c and isinstance(c, str)]
-    # **板块先摘出来**：板块代码不是股票，查 `daily_bars` 永远查不到
+    # **板块先摘出来**：板块代码不是股票，查 `daily_bars` 永远查不到。
+    # 名额顺序：闹钟 `target` 挂的板块排最前，其次是正文点名的（按被问次数）。
     sectors = _sector_moves(conn, trade_date)
     sector_targets = [c for c in raw if c in sectors]
+    for code in _named_sectors(notes, sectors):
+        if code not in sector_targets:
+            sector_targets.append(code)
     raw = [c for c in raw if c not in sectors]
     try:
         from core.market import INDEX, classify_market

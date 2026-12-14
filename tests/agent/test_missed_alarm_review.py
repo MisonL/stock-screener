@@ -467,3 +467,45 @@ def test_sector_alarm_is_closed_after_being_answered(conn):
     row = conn.execute(
         "SELECT status, cancelled_reason FROM agent_schedule WHERE target = 'new_slzp'").fetchone()
     assert (row[0], row[1]) == ("cancelled", "已用收盘数据补答")
+
+
+def test_a_sector_named_in_the_note_is_answered(conn):
+    """正文点名的板块也要答（生产实测 2026-12-14：1501 号闹钟 target 挂的是
+    农林牧渔，正文问的却是「电力 2.112%、医疗器械 1.971% 能否守住前 2」——
+    只答 target 等于答非所问）。
+
+    板块全名在快照里唯一（生产 209 个板块无重名），按全名精确匹配。
+    """
+    _sector_snapshot(conn)
+    body, codes = review.build(
+        conn, ["看塑料制品能否翻红，其它行业是否继续走弱"], 20261127,
+        targets=["new_qtxy"])
+    assert "塑料制品 板块 +1.23%" in body, f"正文点名的板块没被答到：{body!r}"
+    assert "其它行业 板块 -0.42%" in body
+    assert set(codes) >= {"new_qtxy", "new_slzp"}
+
+
+def test_sector_named_in_the_note_but_absent_from_snapshot_is_skipped(conn):
+    _sector_snapshot(conn)
+    body, codes = review.build(conn, ["看半导体是否翻红"], 20261127, targets=["new_qtxy"])
+    assert "半导体" not in body and "new_qtxy" in codes
+
+
+def test_explicit_target_sector_outranks_named_ones(conn):
+    """目标板块 + 正文点名的板块一起超过 3 个名额时，先保目标板块。"""
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload)"
+            " VALUES ('sector', '2026-11-27T15:05:00+08:00', ?)",
+            (json.dumps({"rows": [
+                {"code": "new_qtxy", "name": "其它行业", "chg": -0.42, "members": 12},
+                {"code": "new_slzp", "name": "塑料制品", "chg": 1.23, "members": 30},
+                {"code": "new_dzqz", "name": "电子器件", "chg": -3.74, "members": 80},
+                {"code": "new_hgss", "name": "化工行业", "chg": 0.51, "members": 60},
+                {"code": "new_jdly", "name": "酒店旅游", "chg": 2.10, "members": 40}]}),))
+    note = ("看塑料制品、电子器件能否翻红，化工行业是否放量，酒店旅游是否续涨；"
+            "电子器件又提到一次")
+    body, codes = review.build(conn, [note], 20261127, targets=["new_jdly"])
+    assert "酒店旅游 板块" in body, "目标板块被正文点名的挤掉了"
+    assert "电子器件 板块" in body, "点名频次最高的板块应排第二"
+    assert body.count("板块") == 3, f"板块只该占 3 个名额：{body!r}"

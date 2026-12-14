@@ -186,7 +186,7 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
 
     def eod_job():
         from jobs.after_close import run as after_close
-        from jobs.eod import run_eod
+        from jobs.eod import name_quality_gap, run_eod
 
         # **整条写路径都必须在同一把写锁里**：`after_close` 也写 `pool` 表。
         # 它原先跑在锁外（只锁了 run_eod），结果心跳写库撞上它、
@@ -227,6 +227,12 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 with conn:
                     conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
                                     (f"eod.{clock.today()}",))
+                # **名称质量**（v0.2.238）：坏掉时没有任何可见失败——生产实测
+                # 15 只票的名字被写成代码、6 只带除权前缀，坏了几周才被人工发现。
+                # EOD 刚用行情短名刷过一遍，这里还超阈值说明刷新链路断了。
+                gap = name_quality_gap(conn)
+                if gap is not None and dispatcher is not None:
+                    dispatcher.alert("name_bad", gap, "P2")
                 return "done"
             # 不写 marker，但要留痕——否则排障只能看到"今天没跑"
             log.warning("EOD 跳过（不写 marker，留待 startup_recovery 补跑）：%s", report)

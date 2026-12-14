@@ -837,6 +837,29 @@ def industry_projection_gap(conn) -> str | None:
             "同板块合并与【同板块事件】会静默失效")
 
 
+def name_quality_gap(conn, limit: int = 5) -> str | None:
+    """名称退化成「代码本身 / 带除权前缀」的行数超过阈值时返回告警文案。
+
+    为什么要有这条（v0.2.238）：`stock_meta.name` 坏掉时**没有任何可见失败**。
+    生产实测 2026-12-13：15 只票的名字被 `gap_heal` 写成代码、6 只带 XD/XR
+    前缀且被截断——坏了几周，直到人工扫库才发现。期间推送标题、板块页成员
+    名单、盘后补答的「按名称找代码」全部静默失效。
+
+    EOD 每天都会用行情短名刷新名称，所以收盘后这里应当接近 0；
+    一旦超过 `limit`，说明刷新链路又断了（上游改名异常、新的覆盖路径、
+    或 EOD 自己没跑）。只报数量不报全表：文案里给 5 个例子足够定位。
+    """
+    rows = conn.execute(
+        "SELECT code, name FROM stock_meta"
+        " WHERE name = code OR substr(name, 1, 2) IN ('XD','XR','DR')"
+        " ORDER BY code").fetchall()
+    if len(rows) < limit:
+        return None
+    sample = "、".join(f"{c}（{n}）" for c, n in rows[:5])
+    return (f"{len(rows)} 只票的名称为代码本身或带除权前缀，例如 {sample}；"
+            "推送标题、板块页与按名称找代码会用到这些名字")
+
+
 def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int:
     """把 `fetch_sector_members` 的结果写库（**纯本地操作，应持写锁调用**）。"""
     written = 0

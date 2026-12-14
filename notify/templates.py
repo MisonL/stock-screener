@@ -398,6 +398,7 @@ _ALERT_TITLE = {
     "members": "成分股刷新失败",
     # v0.2.234：08:50 刷新后行业投影仍然全空（同板块合并/上下文会静默失效）
     "industry_empty": "行业数据未生成",
+    "name_bad": "股票名称异常",
     "archive": "agent_turn 归档失败",
     "self_check": "自检失败",
     "actions": "除权数据刷新失败",

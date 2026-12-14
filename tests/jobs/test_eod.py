@@ -7,6 +7,7 @@ from core.clock import FixedClock, TradingCalendar
 from core.datasource.westock import CorpAction
 from core.models import Quote
 from jobs.eod import (
+    name_quality_gap,
     refresh_actions,
     refresh_sector_members,
     refresh_suspensions,
@@ -1265,3 +1266,37 @@ def test_eod_does_not_write_placeholder_names(env):
     env.reg_today.primary.set("sh600519", name="-")
     _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
     assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def _bad_name(env, code, name):
+    env.conn.execute(
+        "INSERT OR REPLACE INTO stock_meta(code, name, market, industry, updated_at)"
+        " VALUES (?,?,'cn_main',NULL,'2026-12-14')", (code, name))
+
+
+def test_name_quality_gap_is_silent_below_threshold(env):
+    """少量坏名不报：上游偶发一条不该变成告警（阈值 5 是 2026-12-13 那次 15 只
+    与日常 0 之间的安全距离）。"""
+    for i in range(2):
+        _bad_name(env, f"sh60000{i}", f"sh60000{i}")
+    for i in range(2):
+        _bad_name(env, f"sz00000{i}", ("XD", "XR")[i] + "测试")
+    assert name_quality_gap(env.conn) is None
+
+
+def test_name_quality_gap_reports_degraded_names(env):
+    """生产实测 2026-12-13：15 只 name==code、6 只带 XD/XR 前缀，坏了几周
+    没人发现——推送标题、板块页、按名称找代码全部失效。"""
+    for i in range(3):
+        _bad_name(env, f"sh60000{i}", f"sh60000{i}")
+    for i in range(2):
+        _bad_name(env, f"sz00000{i}", "XD测试")
+    msg = name_quality_gap(env.conn)
+    assert msg is not None
+    assert "5 只" in msg and "sh600000" in msg, msg
+
+
+def test_name_quality_gap_ignores_healthy_names(env):
+    _bad_name(env, "sh600000", "浦发银行")
+    _bad_name(env, "sz000001", "平安银行")
+    assert name_quality_gap(env.conn) is None

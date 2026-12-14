@@ -1880,3 +1880,39 @@ def test_members_job_alerts_when_industry_projection_is_dead(env, monkeypatch):
     assert "industry_empty" in kinds, f"投影没落地却没有告警：{env.disp.alerts}"
     assert env.conn.execute(
         "SELECT count(*) FROM stock_meta WHERE industry IS NOT NULL").fetchone()[0] == 0
+
+
+def test_eod_job_checks_name_quality_under_the_write_lock():
+    """名称质量检查必须在写锁里（它要读 `stock_meta`，而共享连接禁止并发访问）。
+
+    2026-12-13 生产实测：15 只票的 name 被写成代码、6 只带除权前缀，坏了几周
+    没人发现。EOD 刚用行情短名刷过一遍，这时还超阈值说明刷新链路断了。
+    用 AST 钉住"接上了"——函数删了/挪到锁外都要红。
+    """
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[2] / "jobs" / "main.py").read_text(encoding="utf-8")
+    fn = next(n for n in ast.walk(ast.parse(src))
+              if isinstance(n, ast.FunctionDef) and n.name == "eod_job")
+
+    calls = [n for n in ast.walk(fn)
+             if isinstance(n, ast.Call)
+             and getattr(n.func, "id", getattr(n.func, "attr", None)) == "name_quality_gap"]
+    assert calls, "eod_job 没调用 name_quality_gap（名称坏了又没人知道了）"
+
+    for call in calls:
+        guarded = False
+        for w in ast.walk(fn):
+            if not isinstance(w, ast.With):
+                continue
+            if not any(
+                    isinstance(i.context_expr, ast.Call)
+                    and isinstance(i.context_expr.func, ast.Name)
+                    and i.context_expr.func.id == "_write_lock"
+                    for i in w.items):
+                continue
+            if any(node is call for stmt in w.body for node in ast.walk(stmt)):
+                guarded = True
+                break
+        assert guarded, "name_quality_gap 的调用不在 _write_lock 里（共享连接会被并发访问）"

@@ -52,11 +52,11 @@ def _check(env):
     return watchdog.check(env.conn, env.clock, env.disp, cfg=env.cfg)
 
 
-def _turn(conn, *, decision="silent", ts=None):
+def _turn(conn, *, decision="silent", ts=None, why=None):
     conn.execute(
-        "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision, fallback, market)"
-        " VALUES (?,?,?,?,?,?,?)",
-        ((ts or T0).isoformat(), "heartbeat", "d", 1, decision, 0, "cn_main"))
+        "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision, fallback, market, why)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        ((ts or T0).isoformat(), "heartbeat", "d", 1, decision, 0, "cn_main", why))
     conn.commit()
 
 
@@ -281,3 +281,70 @@ def test_api_status_age_matches_watchdog_after_lunch_break(env):
     age = _last_turn_age(env.conn, now, first_check=None)
     assert age is not None
     assert age < 60, f"午休后的年龄应按本时段起点算（<60s），实际 {age/60:.0f} 分钟"
+
+
+# ---- LLM 故障要按「原因」和「持续时间」判（v0.2.236，生产数据驱动） ----------
+
+def test_rounds_exhausted_is_not_an_llm_outage(env):
+    """「轮数用尽」是模型自己没收敛，回合跑完了，不是 LLM 不可用。
+
+    生产实测（2026-12-09 13:15:48、12-11 13:13:16）：两次 P0 前 5 个回合
+    全是 `decision=timeout, why=轮数用尽`，`_llm_down` 当成 LLM 故障报了警。
+    """
+    for i in range(5):
+        _turn(env.conn, decision="timeout", why="轮数用尽",
+              ts=T0 - timedelta(minutes=5 - i))
+    assert _llm_down(env.conn, env.cfg, T0) is False
+
+
+def test_budget_errors_are_not_an_llm_outage(env):
+    """额度问题（`本次请求超出剩余额度`）也记成 `error`，同样不是 LLM 故障。"""
+    for i in range(5):
+        _turn(env.conn, decision="error", why="本次请求超出剩余额度",
+              ts=T0 - timedelta(minutes=5 - i))
+    assert _llm_down(env.conn, env.cfg, T0) is False
+
+
+def test_a_two_minute_connection_burst_is_not_paged(env):
+    """连续 6 次连接失败、但整段只持续 1 分钟的抖动不报 P0。
+
+    生产实测（2026-12-14 13:01:07）：Connection error 连发 21 次、13:02:30
+    自己恢复，用户手机上却已经响了一次 P0。真实故障要能报，抖动不该打断人。
+    """
+    for i in range(6):
+        _turn(env.conn, decision="timeout",
+              why="LLM 重试耗尽：重试 3 次仍失败: Connection error.",
+              ts=T0 - timedelta(seconds=10 * i))
+    assert _llm_down(env.conn, env.cfg, T0) is False
+
+
+def test_a_three_minute_outage_is_still_paged(env):
+    """收紧不能收成哑巴：真故障（≥3 分钟）照报。
+
+    连不上时重试很密：这里 38 个回合铺满 3 分钟——最近 5 个回合只跨 10 秒，
+    所以「时长」必须按**这一轮故障的起点**算，不能按最近 N 个回合的跨度算。
+    """
+    for i in range(38):
+        _turn(env.conn, decision="timeout",
+              why="LLM 重试耗尽：重试 3 次仍失败: Connection error.",
+              ts=T0 - timedelta(seconds=5 * i))
+    assert _llm_down(env.conn, env.cfg, T0) is True
+
+
+def test_recovery_notice_after_llm_down(env):
+    """报过 `llm_down`、之后有成功回合 → 补一条 P2「已恢复」，且只补一次。"""
+    _alert_rows(env.conn, "llm_down", age_min=5)
+    _turn(env.conn, decision="silent", ts=T0 - timedelta(minutes=1))
+    out = _check(env)
+    assert "llm_recovered" in out
+    k, text, level = env.disp.alerts[-1]
+    assert (k, level) == ("llm_recovered", "P2") and "恢复" in text
+    env.disp.alerts = []
+    _alert_rows(env.conn, "llm_recovered", age_min=0)     # 已送达的恢复通知
+    assert "llm_recovered" not in _check(env), "恢复通知只发一次"
+
+
+def test_no_recovery_notice_without_a_prior_down(env):
+    """没报过 `llm_down` 就不要凭空发「已恢复」。"""
+    _turn(env.conn, decision="silent", ts=T0 - timedelta(minutes=1))
+    assert _check(env) == []

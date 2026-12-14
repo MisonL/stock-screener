@@ -74,8 +74,14 @@ fatigue:
 pending_action_ttl_h: 24
 
 llm_down:
+  # 规则①：连续多少个**LLM 层**回合失败就报。「轮数用尽」「额度」不算
+  # （模型把工具轮数跑满/本地预算，不是连不上模型——12-09、12-11 的 P0 误报）。
   consecutive: 5
+  # 规则②：这一轮故障持续多少分钟、期间至少两次失败就报
   minutes: 10
+  # 规则①的最小故障时长（秒）。2 分钟以内的连接抖动会自愈，不推 P0
+  # （2026-12-14 实测：Connection error 21 个回合、90 秒后恢复，却已打扰一次）。
+  min_span_s: 180
 
 attention:
   shadow_mode: false           # 已过 shadow 观测期（≥3 个交易日，见 RUNBOOK §10），正式启用

@@ -148,6 +148,15 @@ def check(conn, clock, dispatcher, *, cfg=None, agent_turn_stale_min: int | None
     if _llm_down(conn, cfg, now) and not _budget_exhausted(conn):
         if _alert(conn, clock, dispatcher, "llm_down", "LLM 连续不可用", now):
             fired.append("llm_down")
+    elif not _budget_exhausted(conn):
+        # **恢复也要说一声**（v0.2.236）：报过 P0 却一直沉默，用户分不清
+        # 「修好了但没消息」和「还坏着但没人管」。P2，不响铃。
+        recovered_min = _llm_recovered(conn, now)
+        if recovered_min is not None and _alert(
+                conn, clock, dispatcher, "llm_recovered",
+                f"此前报的「LLM 连续不可用」已恢复（距上次告警约 {recovered_min} 分钟）",
+                now, level="P2"):
+            fired.append("llm_recovered")
 
     # 规则 5：**回合数暴增 = 空转死循环**（v0.2.85）。
     #
@@ -308,13 +317,42 @@ def _last_turn_age(conn, now: datetime, first_check: datetime | None = None) -> 
     return (now - max(ts, _session_start(now))).total_seconds()
 
 
+#: 这些 `why` 不属于 LLM 层故障，不能算进「连续不可用」（v0.2.236）。
+#:
+#: 生产实测（近 30 天 20 条 `llm_down` P0，逐条回看前 5 个回合）：
+#: - 12-09 13:15:48、12-11 13:13:16 两次的前 5 个回合全是
+#:   `decision=timeout, why=轮数用尽`——模型把工具轮数跑满了，回合是正常跑完的，
+#:   和「连不上模型」是两件事；
+#: - 11-18/11-20/11-27/12-02 的几条前 5 个回合是 `agent 日预算已用完` /
+#:   `本次请求超出剩余额度`——本地额度，`_budget_exhausted` 管的是同一条线。
+#:
+#: `why` 为空时**算** LLM 故障：宁可多报一条真故障，也不把一次真实的连接中断洗白。
+_NON_LLM_WHY = ("轮数用尽", "预算", "额度", "通道 B 日上限")
+
+#: 规则①的最小故障时长（秒）。1~2 分钟的连接抖动不该打断人。
+#:
+#: 生产实测（2026-12-14 13:00:39–13:02:30）：Connection error 连发 21 个回合、
+#: 自己恢复了，却在 13:01:07 推了一条 P0。真实故障几乎都超过 3 分钟
+#: （11-27 的 403 持续数小时、11-19 的回合超时 93 分钟），抖动则在一两分钟内自愈。
+_DEFAULT_MIN_SPAN_S = 180
+
+
+def _llm_failure(decision: str, why: str | None) -> bool:
+    """这一回合的失败是否出在 LLM 层（见 `_NON_LLM_WHY`）。"""
+    if decision not in ("timeout", "error"):
+        return False
+    text = why or ""
+    return not any(mark in text for mark in _NON_LLM_WHY)
+
+
 def _llm_down(conn, cfg, now: datetime) -> bool:
     """LLM 连续不可用（决定 B3）。两个条件**任一成立**即报：
 
-    1. 连续 `consecutive` 个回合都是 timeout/error；
+    1. 最近 `consecutive` 个回合**都是 LLM 层失败**，且这一轮故障已经持续
+       至少 `min_span_s` 秒；
     2. **这一轮故障**已经持续 `minutes` 分钟：起点是最后一次成功之后的
-       第一条失败，期间至少**两次**失败、没有任何成功回合，且最后一次尝试
-       还在窗口内（说明仍在重试）。
+       第一条 LLM 层失败，期间至少**两次**失败、没有任何成功回合，且最后一次
+       尝试还在窗口内（说明仍在重试）。
 
     判据是「故障持续了多久」，**不是「距上次成功多久」**（2026-12-11）：
     后者会把「一次瞬时超时 + 一个正常的心跳间隔」算成 LLM 不可用——
@@ -324,6 +362,11 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
     中间没有任何一次重试机会，却已经推了「LLM 连续不可用」。
     所以额外要求「至少两次失败」：一次孤立超时不构成"连续不可用"。
 
+    **规则①原来只看 `decision in (timeout,error)`**（v0.2.236 改）：`轮数用尽`
+    和额度类失败也是这两种 decision，于是 12-09/12-11 的 P0 报的是"模型没收敛"。
+    现在两条规则都只数 `_llm_failure`；规则①还要求故障真的持续 `min_span_s`
+    （默认 180 秒），2 分钟的连接抖动不再推 P0。
+
     只写第 1 条时，`minutes` 参数不生效：失败次数不够的门槛下，哪怕已经断了半小时
     也不会报。预算耗尽（`budget_exhausted`）不算——那是预期停止。
     """
@@ -332,6 +375,12 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
         span_min = int(cfg.agent.llm_down.minutes)
     except AttributeError:
         return False
+    try:
+        min_span = int(getattr(cfg.agent.llm_down, "min_span_s", _DEFAULT_MIN_SPAN_S))
+    except (TypeError, ValueError):
+        min_span = _DEFAULT_MIN_SPAN_S
+    if min_span <= 0:
+        min_span = _DEFAULT_MIN_SPAN_S
     # **配置笔误不能变成持续 P0**：`consecutive=0/负数` 时下面 `len(rows) < need`
     # 永不成立、`any()` 对空集为 False，会直接判定 LLM 不可用并一直报。
     if need <= 0 or span_min <= 0:
@@ -340,24 +389,22 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
         "SELECT max(ts) FROM agent_turn WHERE decision IN ('speak','silent')"
         " AND ts <= ?", (now.isoformat(),)).fetchone()
     last_ok_at = _aware(last_ok[0]) if last_ok and last_ok[0] else None
-    # ② **故障起点** = 最近一次成功之后的第一条失败。`last_ok_at` 为 None
+    # ② **故障起点** = 最近一次成功之后的第一条 LLM 层失败。`last_ok_at` 为 None
     # （从上线起一次都没成功、只零星失败了两次）时就是全部历史里的第一条失败。
     #
     # **基线必须是故障起点，不能是 `last_ok_at`**：用它时"没有尝试"和
     # "一直在失败"在判定上长得一样。也不能每轮从移动窗口里重挑最早失败——
     # 那样最早的失败滑出窗口后基线会跳、门槛重新计时，真故障里告警自己消失
     # （10:10 判 true、10:10:01 变回 false，实测过）。
-    fault_start = conn.execute(
-        "SELECT min(ts) FROM agent_turn WHERE decision IN ('timeout','error')"
-        " AND ts >= ? AND ts <= ?",
-        (last_ok_at.isoformat() if last_ok_at else "", now.isoformat())).fetchone()
-    base = _aware(fault_start[0]) if fault_start and fault_start[0] else None
+    fails = conn.execute(
+        "SELECT ts, decision, why FROM agent_turn WHERE decision IN ('timeout','error')"
+        " AND ts >= ? AND ts <= ? ORDER BY ts",
+        (last_ok_at.isoformat() if last_ok_at else "", now.isoformat())).fetchall()
+    fails = [r for r in fails if _llm_failure(r[1], r[2])]
+    base = _aware(fails[0][0]) if fails else None
     if base is None:
-        return False                     # 最近一次成功之后没有失败：不判 llm_down
+        return False                     # 最近一次成功之后没有 LLM 层失败
     if (now - base).total_seconds() >= span_min * 60:
-        failed_since = conn.execute(
-            "SELECT count(*) FROM agent_turn WHERE decision IN ('timeout','error')"
-            " AND ts >= ? AND ts <= ?", (base.isoformat(), now.isoformat())).fetchone()[0]
         # **"还在重试"才算当前故障**：最后一次尝试必须落在窗口内，否则这轮
         # 故障早就没人再试了（进程停了归 `agent_down`/`agent_stalled` 管），
         # 拿十天前的一对失败在重启后立刻报 P0 是另一种误报。
@@ -366,17 +413,55 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
         last_turn_at = _aware(last_turn[0]) if last_turn and last_turn[0] else None
         fresh = (last_turn_at is not None
                  and (now - last_turn_at).total_seconds() <= span_min * 60)
-        if failed_since >= 2 and fresh:
+        if len(fails) >= 2 and fresh:
             return True
-    # ① 连续失败
+    # ① 连续 LLM 层失败，且这一轮故障已经持续 `min_span`
+    #
+    # **时长用 `base`（这一轮故障的起点），不是最近 N 个回合的跨度**：
+    # 连不上时重试很密（今天实测 21 个回合 111 秒），最近 5 个回合永远凑不满
+    # 3 分钟，真故障要拖到规则②的 10 分钟才报；而按故障起点算，
+    # 抖动（一两分钟就自愈）同样被挡住。
+    if (now - base).total_seconds() < min_span:
+        return False
     rows = conn.execute(
-        "SELECT ts, decision FROM agent_turn WHERE ts <= ? ORDER BY id DESC LIMIT ?",
+        "SELECT ts, decision, why FROM agent_turn WHERE ts <= ? ORDER BY id DESC LIMIT ?",
         (now.isoformat(), need)).fetchall()
     if len(rows) < need:
         return False
-    if any(r[1] not in ("timeout", "error") for r in rows):
+    if any(not _llm_failure(r[1], r[2]) for r in rows):
         return False
     return True
+
+
+def _llm_recovered(conn, now: datetime) -> int | None:
+    """刚报过 `llm_down`、之后又成功过 → 返回「中断约几分钟」，否则 None。
+
+    P0 推出去之后用户只知道"断了"，不知道"什么时候好了"。生产实测
+    （2026-12-14）：13:01 推 P0、13:02:30 自己恢复，从此再没有一条消息——
+    在"沉默即故障"的系统里，恢复也该说一声。P2（ntfy priority 3）不响铃。
+    """
+    row = conn.execute(
+        "SELECT max(ts) FROM push_log WHERE kind = 'llm_down'"
+        " AND status = 'accepted'").fetchone()
+    down_at = _aware(row[0]) if row and row[0] else None
+    if down_at is None:
+        return None
+    elapsed = (now - down_at).total_seconds()
+    # 隔夜的告警不再追（重启后补一条「8 小时前的故障已恢复」没有信息量）
+    if elapsed < 0 or elapsed > 6 * 3600:
+        return None
+    done = conn.execute(
+        "SELECT max(ts) FROM push_log WHERE kind = 'llm_recovered'").fetchone()
+    done_at = _aware(done[0]) if done and done[0] else None
+    if done_at is not None and done_at >= down_at:
+        return None                       # 这一轮已经通知过恢复
+    ok = conn.execute(
+        "SELECT max(ts) FROM agent_turn WHERE decision IN ('speak','silent')"
+        " AND ts <= ?", (now.isoformat(),)).fetchone()
+    ok_at = _aware(ok[0]) if ok and ok[0] else None
+    if ok_at is None or ok_at <= down_at:
+        return None                       # 还没有成功回合
+    return max(1, int(round((ok_at - down_at).total_seconds() / 60)))
 
 
 #: **本进程的启动时刻**（v0.2.198）：宽限期必须按"这一个 api 进程起了多久"算。

@@ -26,7 +26,7 @@ from agent.loop import (BUDGET_EXHAUSTED_WHY, BUDGET_TOO_LARGE_WHY,
 from agent.schedule import (after_alarm, due_alarms, next_heartbeat, release_alarm, review_room,
                             schedule_alarm, schedule_day, set_fired_turn)
 from core.clock import SH, SystemClock, TradingCalendar
-from notify.policy import channel_b_morning_cap
+from notify.policy import channel_b_morning_cap, channel_b_window_cap
 
 SLEEP_OUT_OF_SESSION_S = 60
 LOOP_EVERY_S = 2
@@ -618,8 +618,9 @@ class AgentMain:
         第 16 条发出后仍有 **93 个**开口回合（45 心跳 + 40 闹钟 + 8 事件）在空转，
         每次约 14.4k 输入 + 312 输出 token——当天真正的浪费。
 
-        **以 `channel_b_daily_cap` 为上限，13:00 前再收紧到 `channel_b_morning_cap`**
-        （v0.2.215，见下面的实现与 `_morning_cap`）；不含 `critical_extra`：
+        **按当前时间窗口取上限**（`channel_b_window_cap`）：上午封顶
+        `channel_b_morning_cap`（v0.2.215）、13:00-14:00 再封顶到
+        上午 + `channel_b_reopen_cap`（v0.2.242，给尾盘留额度）；不含 `critical_extra`：
         心跳/闹钟拿不到 critical，所以额外额度对它们无意义；事件回合不走这道门
         （它们可能是极端行情）。读不到配置就**不拦**（宁可多花，也不能因为
         读配置失败把盯盘关掉）。
@@ -628,15 +629,12 @@ class AgentMain:
             cap = int(self.deps.cfg.agent.channel_b_daily_cap)
             from notify.policy import channel_b_today
             used = channel_b_today(self.deps.conn, self.clock.today())
-            morning_cap = self._morning_cap(cap)
+            # 窗口（上午 8 / 13:00-14:00 累计 11 / 14:00 后 15）见
+            # `notify.policy.channel_b_window_cap`（v0.2.242）：三处调用同一份。
+            cap = channel_b_window_cap(
+                self.deps.cfg.agent, cap, self.clock.now().astimezone(SH).hour)
         except Exception:                              # noqa: BLE001
             return False
-        # **上午要给下午留额度**（v0.2.215）：2026-12-07 实测 15 条名额在
-        # 09:2x 那几分钟就全用光，之后 2854 次闹钟轮询全被挡——下午 13:00-15:00
-        # 才是行情真正的活跃时段，却一条提示都发不出去，而且用户要到 15:05
-        # 收盘汇总才知道。这里在 13:00 前用更小的上限，把剩下的留给下午。
-        if self.clock.now().hour < 13:
-            cap = min(cap, morning_cap)
         return used >= cap
 
     def _morning_cap(self, total: int) -> int:
@@ -649,9 +647,10 @@ class AgentMain:
         **缺键与读失败是两件事**（v0.2.229）：缺键用 `default_morning_cap()`
         （15 → 8，站点 `agent.yaml` 是保留文件、没有这个键）；读失败才退回总量。
 
-        判断本身抽到了 `notify.policy.channel_b_morning_cap`（v0.2.230）：
-        `agent/push.py::agent_note` 与喂模型的容量提示都按同一个数走，
-        三份写法分家时的表现是"告诉模型还能排、推送侧把它丢掉"。
+        判断本身抽到了 `notify.policy.channel_b_morning_cap`（v0.2.230），
+        整个窗口（上午/午后/尾盘）由 `channel_b_window_cap` 统一（v0.2.242）：
+        闸门、`agent/push.py::agent_note` 与喂模型的容量提示都按同一个数走，
+        分家时的表现是"告诉模型还能排、推送侧把它丢掉"。
         """
         return channel_b_morning_cap(self.deps.cfg.agent, total)
 
@@ -671,22 +670,31 @@ class AgentMain:
             # **上午和下午分别通知，键分开**（v0.2.226，评审 P1）：上午 13:00 前
             # 只花 `channel_b_morning_cap` 条（v0.2.215），那时说「今天 15 条用完」
             # 是假话——2026-12-08 09:52 就真发了这么一条，而当天 13:00 后又推了 6 条。
-            # 更糟的是键写死，真正 15 条耗尽时**再也不会通知**。所以按半天分键。
-            morning = self.clock.now().astimezone(SH).hour < 13
-            key = f"agent.cap_notice.{day}.{'am' if morning else 'pm'}"
+            # 更糟的是键写死，真正 15 条耗尽时**再也不会通知**。所以按窗口分键。
+            # v0.2.242 起窗口变三段（上午 / 13:00-14:00 / 14:00 后）：午后开盘
+            # 用掉第 11 条时若还说「今天 15 条已用完」，尾盘那 4 条就成了假话。
+            hour = self.clock.now().astimezone(SH).hour
+            bucket = "am" if hour < 13 else ("reopen" if hour < 14 else "pm")
+            key = f"agent.cap_notice.{day}.{bucket}"
             if self.deps.conn.execute(
                     "SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone() is not None:
-                return                            # 今天已经通知过
+                return                            # 这个窗口已经通知过
             pusher = getattr(self.deps, "pusher", None)
             if pusher is None:
                 return                            # 测试/影子期没有推送通道：不写键，将来能发就发
             cap = int(self.deps.cfg.agent.channel_b_daily_cap)
-            if morning:
+            if bucket == "am":
                 used_cap = channel_b_morning_cap(self.deps.cfg.agent, cap)
                 # 说清楚"上午的额度"，并明确下午还有多少——别让用户以为今天没戏了
                 body = (f"上午通道 B 的 {used_cap} 条名额已用完，下午 13:00 后还有"
                         f" {cap - used_cap} 条。这不是故障，是给下午留额度的设计；"
                         f"要调整改 config/agent.yaml 的 channel_b_morning_cap。")
+            elif bucket == "reopen":
+                used_cap = channel_b_window_cap(self.deps.cfg.agent, cap, hour)
+                body = (f"13:00-14:00 的通道 B 额度已用完（今天 {cap} 条里已用"
+                        f" {used_cap} 条），14:00 后还有 {cap - used_cap} 条。"
+                        f"这不是故障，是给尾盘留额度的设计；要调整改 config/agent.yaml 的"
+                        f" channel_b_reopen_cap。")
             else:
                 body = (f"今天通道 B 的 {cap} 条名额已用完，后续便签会压到明天。"
                         f"这不是故障，是防止刷屏的日上限；要调整改 config/agent.yaml 的"

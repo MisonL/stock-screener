@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from core.clock import SH
-from notify.policy import channel_b_morning_cap, channel_b_today
+from notify.policy import channel_b_today, channel_b_window_cap
 
 #: 心跳节奏的**默认值**。真实来源是 `config/agent.yaml::heartbeat`，
 #: 由 `next_heartbeat(now, hb)` 的 `hb` 参数传入；这些常量只是"没传就用它们"，
@@ -289,7 +289,7 @@ def followup_room(conn, agent_cfg, now: datetime) -> dict | None:
         pushed = None
         push_cap = None
     else:
-        push_cap = channel_b_morning_cap(agent_cfg, total) if _hour(now) < 13 else max(0, total)
+        push_cap = channel_b_window_cap(agent_cfg, total, _hour(now))
     push_left = None if pushed is None else max(0, push_cap - pushed)
     left = room["left"] if push_left is None else min(room["left"], push_left)
     return {"day": day, "scheduled": room["used"], "cap": total,

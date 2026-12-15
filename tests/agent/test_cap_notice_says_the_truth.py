@@ -84,3 +84,23 @@ def test_failed_send_does_not_write_key(conn):
     b._notify_cap_exhausted(b.clock.now())
     assert conn.execute("SELECT 1 FROM job_state WHERE name LIKE 'agent.cap_notice.%'"
                         ).fetchone() is None
+
+
+def test_reopen_notice_states_what_is_left_for_the_close(conn):
+    """13:00-14:00 打满时说「14:00 后还有 4 条」，不能说「今天 15 条已用完」。"""
+    b, p = _boss(conn, datetime(2026, 12, 9, 13, 30, tzinfo=SH))
+    b._notify_cap_exhausted(b.clock.now())
+    body = p.bodies[0]
+    assert "13:00-14:00" in body, f"午后开盘的通知没说窗口：{body}"
+    assert "15 条名额已用完" not in body, f"午后开盘就说全天用完，是假话：{body}"
+    assert "14:00 后还有 4 条" in body, f"没明确尾盘还剩多少：{body}"
+
+
+def test_reopen_notice_does_not_block_the_close_notice(conn):
+    """午后开盘通知过，不挡住真正 15 条耗尽时的通知。"""
+    reopen, _ = _boss(conn, datetime(2026, 12, 9, 13, 30, tzinfo=SH))
+    reopen._notify_cap_exhausted(reopen.clock.now())
+    close, p2 = _boss(conn, datetime(2026, 12, 9, 14, 30, tzinfo=SH))
+    close._notify_cap_exhausted(close.clock.now())
+    assert p2.bodies, "午后开盘的键把尾盘的通知挡掉了"
+    assert "15 条名额已用完" in p2.bodies[0]

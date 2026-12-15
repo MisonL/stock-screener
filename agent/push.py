@@ -21,8 +21,8 @@ import json
 import logging
 import os
 
-from notify.policy import (QUOTA_EXEMPT_KINDS, agent_notes_today, channel_b_morning_cap,
-                           channel_b_today, last_agent_note_at,
+from notify.policy import (QUOTA_EXEMPT_KINDS, agent_notes_today, channel_b_today,
+                           channel_b_window_cap, last_agent_note_at,
                            pushed_today, recent_independent_push)
 from notify.templates import Message, render_confirm_card
 
@@ -369,12 +369,15 @@ class AgentPusher:
             # 放在这里才是**唯一收口处**：所有通道 B 便签都要过这道判断。
             # 运维性通知（`exempt_from_channel_b_cap`）不受上午封顶约束——
             # 它们本来就绕开日上限，且每天各至多一条。
-            # 封顶算法在 `notify.policy.channel_b_morning_cap`（v0.2.230 收口）：
-            # 这里、`agent/main.py::_morning_cap` 与喂模型的容量提示必须同一个数。
-            morning_cap = cap
-            if not exempt_from_channel_b_cap and self.clock.now().astimezone(SH).hour < 13:
-                morning_cap = channel_b_morning_cap(self.cfg.agent, cap)
-            limit = morning_cap + (extra if critical else 0)
+            # 窗口（上午 8 / 13:00-14:00 累计 11 / 14:00 后 15）只有
+            # `notify.policy.channel_b_window_cap` 一份定义（v0.2.242）：
+            # 这里、`agent/main.py::_channel_b_full` 与喂模型的容量提示
+            # 必须同一个数，分家就会「告诉模型还能发、推送侧把它丢掉」。
+            limit_base = cap
+            if not exempt_from_channel_b_cap:
+                limit_base = channel_b_window_cap(
+                    self.cfg.agent, cap, self.clock.now().astimezone(SH).hour)
+            limit = limit_base + (extra if critical else 0)
             if (not exempt_from_channel_b_cap and used_b >= limit):
                 # **超限时只写 agent_turn，不写 push_log**：写 suppressed 行会污染 seq 计数
                 conn.rollback()

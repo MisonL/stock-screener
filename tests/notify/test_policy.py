@@ -187,3 +187,52 @@ def test_morning_cap_unreadable_falls_back_to_total():
 
     assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=None), 15) == 15
     assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap="abc"), 15) == 15
+
+
+# ---- 13:00-14:00 午后开盘单独封顶（v0.2.242） --------------------------------
+
+def _agent(**kw):
+    from types import SimpleNamespace
+    return SimpleNamespace(**kw)
+
+
+def test_window_cap_three_buckets():
+    """上午 8 / 13:00-14:00 累计 11 / 14:00 后 15。"""
+    from notify.policy import channel_b_window_cap
+
+    cfg = _agent(channel_b_daily_cap=15, channel_b_morning_cap=8, channel_b_reopen_cap=3)
+    assert channel_b_window_cap(cfg, 15, 9) == 8
+    assert channel_b_window_cap(cfg, 15, 12) == 8
+    assert channel_b_window_cap(cfg, 15, 13) == 11
+    assert channel_b_window_cap(cfg, 15, 14) == 15
+    assert channel_b_window_cap(cfg, 15, 15) == 15
+
+
+def test_window_cap_defaults_when_keys_missing():
+    """站点 agent.yaml 可能还没有这两个键：缺键按默认（8 / +3）算。"""
+    from notify.policy import channel_b_window_cap
+
+    cfg = _agent(channel_b_daily_cap=15)
+    assert channel_b_window_cap(cfg, 15, 10) == 8
+    assert channel_b_window_cap(cfg, 15, 13) == 11
+
+
+def test_reopen_zero_means_no_reopen_reserve():
+    """显式 0 = 不为尾盘预留（运维的选择），13:00 后即可用完 15 条。"""
+    from notify.policy import channel_b_window_cap
+
+    assert channel_b_window_cap(_agent(channel_b_reopen_cap=0), 15, 13) == 15
+
+
+def test_reopen_bad_value_falls_back_to_default():
+    from notify.policy import channel_b_window_cap
+
+    assert channel_b_window_cap(_agent(channel_b_reopen_cap="x"), 15, 13) == 11
+
+
+def test_window_cap_never_exceeds_total():
+    """配得比总量还大也不许突破日上限。"""
+    from notify.policy import channel_b_window_cap
+
+    cfg = _agent(channel_b_morning_cap=8, channel_b_reopen_cap=99)
+    assert channel_b_window_cap(cfg, 10, 13) == 10

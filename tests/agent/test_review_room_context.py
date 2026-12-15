@@ -32,6 +32,7 @@ import tempfile
 
 T0 = datetime(2026, 12, 10, 10, 30, tzinfo=SH)          # 上午：受 morning_cap 约束
 T_AFTERNOON = datetime(2026, 12, 10, 14, 5, tzinfo=SH)
+REOPEN = datetime(2026, 12, 10, 13, 30, tzinfo=SH)
 DAY = 20261210
 DAY_ISO = "2026-12-10"
 CFG = load_config(Path("config"))
@@ -114,6 +115,18 @@ def test_morning_push_cap_binds_before_the_queue(conn):
     assert room["left"] == 0
     out = render_heartbeat(T0 - timedelta(minutes=5), conn, FixedClock(T0), C)
     assert "不要承诺稍后回访" in out.text
+
+
+def test_reopen_window_uses_its_own_cap(conn):
+    """13:00-14:00 用「上午 8 + 午后 3」= 11：已用 9 条时只剩 2 次，不是 6 次。
+
+    与闸门同源（`notify.policy.channel_b_window_cap`）：这里报 6 次、闸门只放 2 次，
+    就是又一次「告诉模型还能排、推送侧把它丢掉」。
+    """
+    _queue(conn, 5)                    # schedule_left = 10
+    _notes(conn, 9)                    # push_left = 11 - 9 = 2
+    room = _room(conn, REOPEN)
+    assert room["push_cap"] == 11 and room["push_left"] == 2 and room["left"] == 2
 
 
 def test_afternoon_uses_the_daily_cap(conn):

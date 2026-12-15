@@ -336,3 +336,34 @@ def test_cap_exhausted_notice_retries_when_send_fails(conn):
     row = conn.execute(
         "SELECT 1 FROM job_state WHERE name LIKE 'agent.cap_notice.%'").fetchone()
     assert row is None, "发送失败却写了幂等键"
+
+
+def test_reopen_window_keeps_room_for_the_close(conn):
+    """13:00-14:00 单独封顶：第 11 条之后闸门就关，留 4 条给 14:00-15:00。
+
+    2026-12-15 生产：上午封顶上线后每天 15 条都在 13:06/13:17/13:22 打满，
+    之后到收盘闹钟轮询被挡了 6691 次，13 条回访只能留到 15:05 汇总里认账。
+    """
+    b13 = _boss(conn, cap=15, when=datetime(2026, 12, 1, 13, 30, tzinfo=SH))
+    for i in range(10):
+        _note(conn, f"r{i}")
+    assert b13._channel_b_full() is False, "午后开盘还有 1 条，不该提前关闸"
+    _note(conn, "r10")
+    assert b13._channel_b_full() is True, "午后开盘的 11 条打满后没关闸，尾盘额度会被吃掉"
+
+    b14 = _boss(conn, cap=15, when=datetime(2026, 12, 1, 14, 5, tzinfo=SH))
+    assert b14._channel_b_full() is False, "14:00 后应恢复可用额度"
+    for i in range(4):
+        _note(conn, f"c{i}")
+    assert b14._channel_b_full() is True, "日上限 15 条仍要生效"
+
+
+def test_reopen_window_ignores_a_zero_reserve(conn):
+    """运维把 channel_b_reopen_cap 配成 0 = 不为尾盘预留，13:00 后即可用完总量。"""
+    b = _boss(conn, cap=15, when=datetime(2026, 12, 1, 13, 30, tzinfo=SH))
+    b.deps.cfg.agent.channel_b_reopen_cap = 0
+    for i in range(14):
+        _note(conn, f"z{i}")
+    assert b._channel_b_full() is False
+    _note(conn, "z14")
+    assert b._channel_b_full() is True

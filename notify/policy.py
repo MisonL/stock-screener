@@ -86,6 +86,63 @@ def channel_b_morning_cap(agent_cfg, total: int) -> int:
     return min(val, total)
 
 
+def default_reopen_cap(total: int) -> int:
+    """13:00-14:00 相对上午**再多**放几条的缺键默认值：上午剩下的一半（15 → 3）。
+
+    为什么要有这一段（v0.2.242，2026-12-15 生产实测）：上午封顶上线后
+    （12-11 起），每天 15 条都在 **13:06 / 13:17 / 13:22** 就打满，
+    之后到 15:00 一条便签都没有；当天 `agent.cap_skip.alarm_ticks` 记了
+    **6691** 次——闹钟轮询被 `_channel_b_full` 全挡，13 条回访只能留到
+    15:05 的收盘汇总里认账。尾盘（14:00-15:00）恰恰是「守没守住」见分晓的时段。
+
+    15 条按 8（上午）+ 3（午后开盘）+ 4（尾盘）分：上午和午后开盘都很密，
+    但尾盘那 4 条是唯一能当场回答问题、而不是事后认账的额度。
+    """
+    total = max(0, int(total))
+    return max(0, total - default_morning_cap(total)) // 2
+
+
+def channel_b_reopen_cap(agent_cfg, total: int) -> int:
+    """13:00-14:00 相对上午**再多**放几条。
+
+    - 缺键 → `default_reopen_cap(total)`（15 → 3）；
+    - 显式配 `0` 或负数 → 不为尾盘预留，午后开盘即可用完 `total`（运维的选择）；
+    - 配坏值（`None` / 文本）→ 读失败，用默认值；
+    - 无论配多少，**永远不超过 `total`**。
+    """
+    total = max(0, int(total))
+    try:
+        val = int(getattr(agent_cfg, "channel_b_reopen_cap", default_reopen_cap(total)))
+    except (TypeError, ValueError):
+        return default_reopen_cap(total)
+    if val <= 0:
+        return total
+    return min(total, val)
+
+
+def channel_b_window_cap(agent_cfg, total: int, hour: int) -> int:
+    """此刻通道 B 允许的**累计**条数（一天口径）。**窗口只有这一份定义**。
+
+    三个窗口（v0.2.242）：
+
+    - `hour < 13`      → 上午封顶（`channel_b_morning_cap`）
+    - `13 <= hour < 14` → 上午封顶 + 午后开盘增量（`channel_b_reopen_cap`）
+    - `hour >= 14`     → 日上限
+
+    原来「13:00 前收紧到 morning_cap」这个判断在 `agent/main.py::_channel_b_full`、
+    `agent/push.py::agent_note`、`agent/schedule.py::followup_room` 各写一遍；
+    再加一个窗口就会变成 6 份。这里收成一处，三处都只调这一个函数——
+    分家的表现是「闸门说还能发、推送侧把它丢掉」。
+    """
+    total = max(0, int(total))
+    if hour < 13:
+        return channel_b_morning_cap(agent_cfg, total)
+    if hour < 14:
+        return min(total, channel_b_morning_cap(agent_cfg, total)
+                   + channel_b_reopen_cap(agent_cfg, total))
+    return total
+
+
 _COLS = "id, ts, code, kind, level, seq_id, segment, status, trade_date, event_id"
 
 

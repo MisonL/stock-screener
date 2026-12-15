@@ -75,18 +75,26 @@ def test_non_numeric_salience_is_not_critical():
 
 # ---- 推送门控 -----------------------------------------------------------
 
-def test_critical_extra_lets_the_most_important_note_through():
-    """日上限打满后：普通便签照旧被拦，极端行情还能再放 `critical_extra` 条。"""
-    import inspect
-    from agent.push import AgentPusher
+def test_critical_extra_is_bounded_not_unlimited(tmp_path):
+    """极端行情只多放 `critical_extra` 条，**不是无条件放行**（v0.2.242 改行为断言）。
 
-    src = inspect.getsource(AgentPusher.agent_note)
-    assert "channel_b_critical_extra" in src, (
-        "agent_note 没有读 channel_b_critical_extra，极端行情仍会被日上限挡死")
-    assert "critical" in src, "agent_note 没有 critical 参数"
-    # 额度必须是 cap + extra，而不是无条件放行
-    assert "cap + (extra if critical else 0)" in src, (
-        "极端行情放行必须仍然有上限，否则等于关掉了日上限")
+    原来这条只做源码文本匹配（`"cap + (extra if critical else 0)" in src`）：
+    把加成改成「critical 恒放行」时，文本仍能对上别处的近似串，日上限等于被关掉。
+    现在真跑：满额后第一条极端行情放行，第二条必须被挡。
+    """
+    p, conn, _ = _harness(tmp_path, cap=2, extra=1, gap=0)
+    d = SimpleNamespace(kind="speak", body="涨停家数破 250", why="", level=None)
+
+    class G:
+        text = "涨停家数破 250"
+        ok = True
+        violations = []
+        rewritten = None
+
+    assert p.agent_note(d, G(), None, None, critical=True) is not None, (
+        "满额后第一条极端行情应放行（cap + extra）")
+    assert p.agent_note(d, G(), None, None, critical=True) is None, (
+        "极端行情被无条件放行：额外的 critical_extra 已经用完，日上限等于被关掉")
 
 
 def test_burst_throttle_actually_drops_a_second_note(tmp_path):

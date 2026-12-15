@@ -96,10 +96,30 @@ def _walk(root: Any, path: str) -> Any:
                 raise KeyError(part)
             cur = cur[part]
         elif isinstance(cur, (list, tuple)):
-            cur = cur[int(part)]
+            try:
+                cur = cur[int(part)]
+            except ValueError:
+                # **模型把行列表当字典用**（v0.2.240）：`rows.new_dzqj.chg`。
+                # `rows` 是列表，`int("new_dzqj")` 失败，原实现直接 path_missing，
+                # 整句被替换成占位句。生产实测 2026-12-15：15 条便签里 8 条带
+                # 「数据校验失败」，多数是这个形状，而引用的那一行确实在返回里。
+                cur = _row_by_key(cur, part)
         else:
             raise KeyError(part)
     return cur
+
+
+def _row_by_key(rows: Any, key: str) -> Any:
+    """把列表当成"以 `code`/`name` 为键的行集"，返回唯一命中的那一行。
+
+    **必须唯一**：两行同名时挑一行就是在猜，宁可 `path_missing` 让句子被替换，
+    也不能替模型把数字凑上。找不到同理。
+    """
+    hits = [r for r in rows
+            if isinstance(r, dict) and key in (r.get("code"), r.get("name"))]
+    if len(hits) != 1:
+        raise KeyError(key)
+    return hits[0]
 
 
 def _resolve(claim: Claim, returns: dict[str, list[dict]]) -> Any:
@@ -195,8 +215,21 @@ UNVERIFIED_SENTENCE = "数据校验失败，请查网页。"
 _REPEATED_PLACEHOLDER = re.compile(
     re.escape(UNVERIFIED_SENTENCE) + r"(?:\s*[／/\-—]*\s*" + re.escape(UNVERIFIED_SENTENCE) + r")+")
 
+def _path_head(claim: Claim) -> str:
+    """只有路径的**首段**能落库：`data` / `rows` / ``（计算式）。
+
+    模型的路径是它自己写的文本，可能夹着任意内容；诊断只需要"哪一类形状"，
+    首段够用，也避免把长串用户内容带进 job_state。
+    """
+    if not claim.path:
+        return ""
+    head = claim.path.split(".", 1)[0]
+    return head[:24]
+
+
 async def enforce(text: str, returns: dict[str, list[dict]],
-                  rewrite: Callable[[str, list[Mismatch]], Awaitable[str]]) -> GroundedText:
+                  rewrite: Callable[[str, list[Mismatch]], Awaitable[str]],
+                  on_miss: Callable[[str, str, str], None] | None = None) -> GroundedText:
     claims, ungrounded = extract(text)
     bad = _with_sentences(text, check(claims, returns))
     if not bad:
@@ -235,6 +268,15 @@ async def enforce(text: str, returns: dict[str, list[dict]],
         except Exception:                          # noqa: BLE001 —— 诊断不能影响正文
             pass
         out = retried
+        # **样本要能落库**（v0.2.240）：2026-12-15 当天 15 条便签里 8 条带占位句，
+        # 而进程日志随部署清空——事后再也查不到是哪类引用对不上。
+        # 回调只收「原因 + 工具 + 路径首段」，不收原句、不收用户内容。
+        if on_miss is not None:
+            for m in still:
+                try:
+                    on_miss(m.reason, m.claim.tool, _path_head(m.claim))
+                except Exception:                  # noqa: BLE001 —— 诊断不能影响正文
+                    pass
         for m in still:
             if m.sentence:
                 out = out.replace(m.sentence, UNVERIFIED_SENTENCE)

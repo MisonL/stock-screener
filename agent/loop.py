@@ -508,6 +508,39 @@ async def run_with_deadline(trigger: Trigger, deps: Deps) -> TurnResult:
 # ---------------------------------------------------------------- 内部
 
 
+def _grounding_miss_recorder(deps):
+    """把「哪类引用对不上」计数进 `job_state`，一天一行 JSON。
+
+    为什么是回调而不是直接打日志：`grounding` 不知道库，而进程日志随部署清空
+    （2026-12-15 当天 15 条便签 8 条带占位句，第二天已无从追查）。桶键只放
+    「原因 + 工具 + 路径首段」，不带原句，也不带用户内容。
+
+    写库失败要吞掉：诊断坏了不能反过来把回合搞挂。
+    """
+    key = f"grounding.miss.{deps.clock.today()}"
+
+    def record(reason: str, tool: str, head: str) -> None:
+        import json as _json
+
+        bucket = f"{reason}|{tool}|{head}"
+        try:
+            row = deps.conn.execute(
+                "SELECT value FROM job_state WHERE name = ?", (key,)).fetchone()
+            data = _json.loads(row[0]) if row and row[0] else {}
+            if not isinstance(data, dict):
+                data = {}
+            data[bucket] = int(data.get(bucket, 0)) + 1
+            with deps.conn:
+                deps.conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value) VALUES (?,?)",
+                    (key, _json.dumps(data, ensure_ascii=False)))
+        except Exception:                          # noqa: BLE001 —— 诊断不能影响回合
+            pass
+
+    return record
+
+
+
 def _map_llm_error(exc: Exception) -> TurnDecision:
     """`RetriesExhausted` → timeout（502 是外部故障，不是程序错误）；`NonRetryable` → error。"""
     name = type(exc).__name__
@@ -528,7 +561,8 @@ async def _finalize(decision: TurnDecision, rounds: int, tool_calls: list[dict],
     # grounding 只在真的说话时跑：沉默回合 body 为空，extract(None) 会抛 TypeError
     if decision.kind == "speak" and decision.body:
         returns = {**tool_returns, "ctx": [rendered.ctx]}
-        base.grounded = await enforce(decision.body, returns, rewrite=make_rewriter(deps, state))
+        base.grounded = await enforce(decision.body, returns, rewrite=make_rewriter(deps, state),
+                                      on_miss=_grounding_miss_recorder(deps))
         # 重写可能带来**主调用没给的 usage**：结果里的 usage 以 state 为准，
         # 否则预算记了 500/20、`agent_turn.tokens_*` 还是 NULL
         base.usage = state.get("usage") or base.usage

@@ -170,3 +170,93 @@ async def test_calc_expression_text_is_not_logged(caplog):
     msgs = " ".join(r.getMessage() for r in caplog.records)
     assert "成本价" not in msgs, "计算式原文（可能含用户内容）被写进日志"
     assert "声明值" in msgs, "连声明值都没留，诊断价值也没了"
+
+
+def test_row_keyed_path_on_a_list_resolves():
+    """模型常把「行列表」当字典引用：`rows.new_dzqj.chg`。
+
+    生产实测 2026-12-15：15 条便签里 8 条带「数据校验失败，请查网页。」，
+    多数是这个形状——`rows` 是列表，校验器 `int("new_dzqj")` 失败 → path_missing
+    → 整句被替换。出处是真的（那一行的 chg 就在工具返回里）。
+    """
+    returns = {"get_sector_rotation": [{"data": {"rows": [
+        {"code": "new_slzp", "name": "塑料制品", "chg": 1.23},
+        {"code": "new_hghy", "name": "化工行业", "chg": 0.51}]}}]}
+    assert not check(c("1.23（get_sector_rotation.data.rows.new_slzp.chg）"), returns)
+    assert not check(c("0.51（get_sector_rotation.data.rows.new_hghy.chg）"), returns)
+
+
+def test_row_keyed_path_still_catches_a_wrong_value():
+    """按行键取值不能变成「随便取一行」：值对不上照样要报。"""
+    returns = {"get_sector_rotation": [{"data": {"rows": [
+        {"code": "new_slzp", "chg": 1.23}]}}]}
+    bad = check(c("9.99（get_sector_rotation.data.rows.new_slzp.chg）"), returns)
+    assert bad and bad[0].reason == "value_differs"
+
+
+def test_row_keyed_path_unknown_key_is_missing():
+    returns = {"get_sector_rotation": [{"data": {"rows": [
+        {"code": "new_slzp", "chg": 1.23}]}}]}
+    bad = check(c("1.23（get_sector_rotation.data.rows.new_xxx.chg）"), returns)
+    assert bad and bad[0].reason == "path_missing"
+
+
+def test_row_keyed_path_matches_name_too():
+    """模型有时写板块名而不是代码：`rows.塑料制品.chg`。"""
+    returns = {"get_sector_rotation": [{"data": {"rows": [
+        {"code": "new_slzp", "name": "塑料制品", "chg": 1.23}]}}]}
+    assert not check(c("1.23（get_sector_rotation.data.rows.塑料制品.chg）"), returns)
+
+
+def test_row_keyed_path_is_ambiguous_when_two_rows_share_a_name():
+    """同名两行时不许猜：宁可 path_missing，也不能挑一个凑数。"""
+    returns = {"get_sector_rotation": [{"data": {"rows": [
+        {"code": "a", "name": "同一", "chg": 1.0},
+        {"code": "b", "name": "同一", "chg": 2.0}]}}]}
+    bad = check(c("2.0（get_sector_rotation.data.rows.同一.chg）"), returns)
+    assert bad and bad[0].reason == "path_missing"
+
+
+
+
+# ---- 校验失败要留下可持久化的样本（v0.2.240） -----------------------------
+#
+# 2026-12-15 当天 15 条便签里 8 条带占位句，但进程日志随部署清空，
+# 事后再也查不到是哪类引用对不上。`on_miss` 让调用方把
+# （原因 + 工具 + 路径首段）计数落库——不带原句、不带用户内容。
+
+async def test_on_miss_is_called_for_surviving_mismatches():
+    seen = []
+
+    async def rewrite(text, bad):
+        return text                       # 重写无效，进兜底
+
+    out = await grounding.enforce(
+        "市值 9.99（get_quote.data.market_cap）",
+        {"get_quote": [{"data": {"market_cap": 1.0}}]}, rewrite,
+        on_miss=lambda reason, tool, head: seen.append((reason, tool, head)))
+    assert out.failed is True
+    assert seen == [("value_differs", "get_quote", "data")]
+
+
+async def test_on_miss_is_not_called_when_rewrite_fixes_it():
+    seen = []
+
+    async def rewrite(text, bad):
+        return "市值 1.0（get_quote.data.market_cap）"
+
+    out = await grounding.enforce(
+        "市值 9.99（get_quote.data.market_cap）",
+        {"get_quote": [{"data": {"market_cap": 1.0}}]}, rewrite,
+        on_miss=lambda *a: seen.append(a))
+    assert out.failed is False and seen == []
+
+
+async def test_on_miss_is_optional():
+    """不传回调时行为不变（chat 走这条）。"""
+    async def rewrite(text, bad):
+        return text
+
+    out = await grounding.enforce("x 9.9（get_quote.data.price）",
+                                  {"get_quote": [{"data": {"price": 1.0}}]}, rewrite)
+    assert out.failed is True

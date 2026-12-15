@@ -41,7 +41,7 @@ def test_drift_report_ignores_site_owned_keys():
     """站点自有的键（地址/域名）不该天天喊漂移。"""
     from scripts.deploy import config_drift_report
 
-    body = "public_host: stock.431695.xyz\n"
+    body = "public_host: stock.example.net\n"
     report = config_drift_report(_raw(**{"config/notify.yaml": body}))
     assert "public_host" not in report
 
@@ -57,6 +57,6 @@ def test_drift_report_ignores_ntfy_base_url():
     """ntfy 的对外地址是站点自有值（仓库写 example.com 是占位）。"""
     from scripts.deploy import config_drift_report
 
-    body = "base-url: https://ntfy.431695.xyz\n"
+    body = "base-url: https://ntfy.example.net\n"
     report = config_drift_report(_raw(**{"deploy/ntfy/server.yml": body}))
     assert "base-url" not in report

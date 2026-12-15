@@ -665,7 +665,7 @@ ERR Connection terminated error="accept stream listener error: failed to accept
 ```bash
 cd ~/stock-screener
 env -u TAG docker compose -p stock-screener -f deploy/docker-compose.yml restart cloudflared
-curl -s https://stock.431695.xyz/healthz      # 应返回 {"ok":true,...}
+curl -s https://stock.example.com/healthz      # 应返回 {"ok":true,...}（换成你的 public_host）
 ```
 
 **为什么必须手工**：`restart: unless-stopped` 只在**进程退出**时生效，
@@ -703,6 +703,7 @@ root 权限交给一个容器，与"最小暴露面"的取舍冲突，目前**�
 | 窗口 | 原因 |
 |---|---|
 | `15:00–15:40` | EOD 写库（约 3 分钟）+ `archive` 归档（15:30） |
+| `15:58–16:08` | 每日清理（16:00，写 6 张表 + `PRAGMA optimize`） |
 | `23:25–23:50` | 每日备份（23:30 起，约 8 分钟，含 `integrity_check`） |
 | `08:35–09:10` | 开盘前补跑 EOD / 除权刷新 / 自检（08:40~09:00） |
 

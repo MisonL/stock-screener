@@ -10,12 +10,17 @@
 from __future__ import annotations
 
 import functools
-from datetime import date, datetime, time
+import logging
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
+import yaml
+
 from core.config import load_config
+
+log = logging.getLogger(__name__)
 
 SH = ZoneInfo("Asia/Shanghai")
 
@@ -151,8 +156,52 @@ builtin_holidays: frozenset[int] = frozenset(
 
 #: 内置节假日表覆盖到的最后一天。**过了这天，所有工作日都会被当成交易日。**
 CALENDAR_LAST_HOLIDAY = max(builtin_holidays) if builtin_holidays else 0
-#: 提前多久开始提醒。留够时间走完"等国务院办公厅公布 → 补表 → 发版"。
+#: 提前多少天开始提醒。留够时间等国办公布、再补表。
+#: 提醒的**起点**按「表末端 - 这个天数」算，不写死某个日期——否则运维补完表，
+#: 提醒仍会在旧日期上一直响。
+CALENDAR_WARN_DAYS = 100
+#: 兼容旧调用方的固定起点（内置表 2027-10-07 往前 100 天即 2027-06-29）。
+#: 只在表末端解析失败时作为回退值使用。
 CALENDAR_WARN_FROM = 20270701
+
+#: 运营补充的节假日文件（可选）。**补下一年的假不必再发版**：国办公布后把日期
+#: 加进这个文件，重启进程即可。格式见文件里的注释。
+HOLIDAYS_FILE = Path("config") / "holidays.yaml"
+
+
+@functools.lru_cache(maxsize=1)
+def extra_holidays() -> frozenset[int]:
+    """读 `config/holidays.yaml` 里的补充节假日；读不到/写坏了就当没有。
+
+    为什么需要它（v0.2.243）：内置表只到 2027-10-07，而新一年的安排要等国务院
+    办公厅公布。原来"补表"意味着改代码 + 发版，运维手上没有一条不必发版的路径。
+
+    读坏了只告警不崩：节假日表是兜底，不是主判据（主判据是 `sh000300` 的 bar）。
+    """
+    try:
+        raw = yaml.safe_load(HOLIDAYS_FILE.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        return frozenset()
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("读 %s 失败（%s: %s），补充节假日按空处理", HOLIDAYS_FILE,
+                    type(exc).__name__, exc)
+        return frozenset()
+    items = raw.get("holidays") if isinstance(raw, dict) else raw
+    if not isinstance(items, (list, tuple)):
+        log.warning("%s 的 holidays 不是列表，已忽略", HOLIDAYS_FILE)
+        return frozenset()
+    out: set[int] = set()
+    for item in items:
+        try:
+            out.add(int(str(item).strip()))
+        except (TypeError, ValueError):
+            log.warning("%s 里有不是日期的条目 %r，已跳过", HOLIDAYS_FILE, item)
+    return frozenset(out)
+
+
+def holidays_all() -> frozenset[int]:
+    """内置表 + 配置文件补充表。"""
+    return builtin_holidays | extra_holidays()
 
 
 def calendar_stale_reason(now) -> str | None:
@@ -168,12 +217,23 @@ def calendar_stale_reason(now) -> str | None:
     """
     day = getattr(now, "date", lambda: now)()
     ymd = int(day.strftime("%Y%m%d"))
-    if ymd > CALENDAR_LAST_HOLIDAY:
-        return (f"内置节假日表只到 {CALENDAR_LAST_HOLIDAY}，今天 {ymd} 已经超出："
-                f"工作日的法定假日会被当成交易日（开盘扫描/EOD/回合都会空跑）")
-    if ymd >= CALENDAR_WARN_FROM:
-        return (f"内置节假日表只到 {CALENDAR_LAST_HOLIDAY}，今天 {ymd} 已进入该边界："
-                f"请按新年度的国办发明电补表后再发版")
+    last = max(holidays_all() or {0})
+    if ymd > last:
+        return (f"节假日表只到 {last}，今天 {ymd} 已经超出：工作日的法定假日会被"
+                f"当成交易日（开盘扫描/EOD/回合都会空跑）。把新日期加进 "
+                f"{HOLIDAYS_FILE}（格式见文件注释）后重启，不必发版")
+    # 提醒窗口跟着表的**末端**走（原来写死 20270701，运维往配置里补了 2028 的日期
+    # 之后仍然照喊"已进入边界"，等于把配置这条路堵了一半）。
+    warn_from = CALENDAR_WARN_FROM
+    try:
+        warn_from = int((_as_date(last) - timedelta(days=CALENDAR_WARN_DAYS))
+                        .strftime("%Y%m%d"))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    if ymd >= warn_from:
+        return (f"节假日表只到 {last}，今天 {ymd} 已进入该边界（还剩不到"
+                f" {CALENDAR_WARN_DAYS} 天）：把新年度的日期加进 {HOLIDAYS_FILE}"
+                f"（格式见文件注释）后重启，不必发版")
     return None
 
 
@@ -227,7 +287,7 @@ class TradingCalendar:
         if self._max is None or d <= self._max:
             # 历史区间内没有这根 bar → 那天休市（节假日、停市）。
             return False
-        return _as_date(d).weekday() < 5 and d not in builtin_holidays
+        return _as_date(d).weekday() < 5 and d not in holidays_all()
 
     def open_time(self, d: int) -> str | None:
         """交易日返回开盘时刻常量，非交易日返回 `None`（视为休市）。"""

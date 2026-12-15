@@ -50,10 +50,17 @@ class BackfillReport:
 
 
 def backfill(cfg, http, conn, codes: list[str] | None = None, count: int = 1700,
-             sleep_s: float = 0.3, resume: bool = True) -> BackfillReport:
+             sleep_s: float = 0.3, resume: bool = True,
+             names: dict[str, str] | None = None) -> BackfillReport:
+    """回填 K 线。`codes` 为空时拉全市场，否则只拉给定的这些（库函数不做补充）。
+
+    `names` 可选：给了就用它写 `stock_meta.name`，否则名字等一次 EOD 才补。
+    命令行入口（`main()`）会在 `--limit` / `--codes-file` 两条路径上补指数，
+    原因见那里的注释——**指数是交易日历的来源，缺了池子就是空的**。
+    """
     tencent = TencentSource(http)
     sina = SinaSource(http)
-    names: dict[str, str] = {}
+    names = dict(names or {}) if codes is not None else {}
 
     if codes is None:
         universe = sina.fetch_universe(scope="backfill")
@@ -250,6 +257,28 @@ def _log(conn, code: str, n: int, status: str) -> None:
     conn.commit()
 
 
+def _select_codes(args, sina) -> tuple[list[str] | None, dict[str, str] | None]:
+    """`--codes-file` / `--limit` / 全市场 三条路径 → (codes, names)。
+
+    **两条有限制的路径都要补指数**（v0.2.243）：`TradingCalendar` 的交易日集合来自
+    `sh000300` 的 bar，缺了它 `is_trading_day()` 恒 False、快照循环直接 return、
+    `stock_stats.n_bars` 全 0、粗筛全灭——限量回填跑完，网页上一只票都没有。
+    `--limit` 这条路原来正好踩这个坑。
+
+    名字同理：`--limit` 时把 universe 的名字带下去，否则 `stock_meta.name` 会被
+    写成代码本身（要等一次 EOD 才补真名），示例页上全是「sh600000」。
+    """
+    if args.codes_file:
+        codes = [line.strip() for line in args.codes_file.read_text().splitlines()
+                 if line.strip()]
+        return list(dict.fromkeys(codes + list(INDICES))), None
+    if args.limit:
+        universe = sina.fetch_universe()
+        codes = [code for code, _ in universe][: args.limit]
+        return list(dict.fromkeys(codes + list(INDICES))), dict(universe)
+    return None, None
+
+
 def main(argv: list[str] | None = None) -> int:
     from core.clock import SystemClock
     from core.config import load_config
@@ -272,13 +301,10 @@ def main(argv: list[str] | None = None) -> int:
     http = Http({"tencent": RateLimiter(0.3), "sina": RateLimiter(0.3)},
                 on_request=make_recorder(conn, SystemClock()))
 
-    codes = None
-    if args.codes_file:
-        codes = [line.strip() for line in args.codes_file.read_text().splitlines() if line.strip()]
-    elif args.limit:
-        codes = [code for code, _ in SinaSource(http).fetch_universe()][: args.limit]
+    codes, names = _select_codes(args, SinaSource(http))
 
-    report = backfill(cfg, http, conn, codes=codes, count=args.count, resume=not args.no_resume)
+    report = backfill(cfg, http, conn, codes=codes, count=args.count,
+                      resume=not args.no_resume, names=names)
     print(
         f"done={report.done} empty={report.empty} failed={report.failed} "
         f"skipped={report.skipped} bars={report.bars_written} "

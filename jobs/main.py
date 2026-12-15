@@ -1168,12 +1168,14 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
     # 过期后每个工作日都会被当成交易日。这本身不致命——EOD 会被上游快照的日期闸
     # 挡成 `skipped`，而 `skipped` 立即 `break`、不会反复刷请求——但**没人会注意到
     # 表已经过期**，直到某天在节假日里看到莫名其妙的重试。
-    from core.clock import builtin_holidays
+    # v0.2.243 起 `calendar_stale_reason()` 用的是「内置表 + config/holidays.yaml」
+    # 合并后的最大值，判据只有一份（原来是这里另外用 max(builtin_holidays) 再算一遍，
+    # 于是运维往配置里补了假、这里照样喊过期）。
+    from core.clock import calendar_stale_reason
 
-    if builtin_holidays and _ymd(today) > max(builtin_holidays):
-        log.warning("节假日表已过期：末条 %d，今日 %d。之后的节假日会被当成交易日，"
-                    "请更新 core/clock.py 的 builtin_holidays",
-                    max(builtin_holidays), _ymd(today))
+    reason = calendar_stale_reason(SystemClock().now())
+    if reason:
+        log.warning("交易日历：%s", reason)
 
     # 跨日缺口：从「最后一次成功的 eod」之后逐日补跑（最多 5 天，避免一次开机跑一整天）
     cal = TradingCalendar(conn)

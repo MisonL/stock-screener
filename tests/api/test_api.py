@@ -856,3 +856,39 @@ def test_status_reuses_one_connection_per_request(tmp_db, CFG):
     assert resp.status_code == 200
     assert len(made) <= 2, (
         f"/api/status 建了 {len(made)} 次连接；应该复用一条（日历缓存另算）")
+
+
+def test_public_deploy_can_opt_out_explicitly(monkeypatch, caplog):
+    """`SS_ALLOW_OPEN_WEB=1` 是"知道自己在做什么"的显式豁免，且必须写明网页不鉴权。
+
+    背景（v0.2.243）：README 的快速开始让人把 `public_host` 改成真域名。有人在本机
+    看效果时改了域名却没配口令，`api` 就会在 `restart: unless-stopped` 下无限重启，
+    原来没有任何出口。
+    """
+    import api.main as api_main
+
+    monkeypatch.delenv("SS_WEB_PASS", raising=False)
+    monkeypatch.setenv("SS_ALLOW_OPEN_WEB", "1")
+
+    class _Cfg:
+        class notify:
+            public_host = "stock.mysite.dev"
+
+    with caplog.at_level("WARNING"):
+        api_main._warn_if_placeholder_config(_Cfg())     # 不抛
+    assert any("完全不鉴权" in r.getMessage() for r in caplog.records), \
+        "豁免生效时没有日志说明网页不鉴权"
+
+
+def test_opt_out_does_not_apply_when_password_is_set(monkeypatch):
+    """设了口令就不存在"豁免"这回事：不配豁免也不该有任何告警。"""
+    import api.main as api_main
+
+    monkeypatch.setenv("SS_WEB_PASS", "x")
+    monkeypatch.delenv("SS_ALLOW_OPEN_WEB", raising=False)
+
+    class _Cfg:
+        class notify:
+            public_host = "stock.mysite.dev"
+
+    api_main._warn_if_placeholder_config(_Cfg())         # 不抛

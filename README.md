@@ -1,14 +1,16 @@
 # A 股跌深横盘突破盯盘 agent
 
-一套自托管的 A 股盯盘系统：每天盘后从全市场筛出「**跌深 → 横盘缩量 → 放量突破**」形态的候选池，盘中实时检测突破并通过手机推送提醒，同时有一个 LLM agent 在事件发生时做上下文判断。
+**一个人的自托管盯盘系统**：每天盘后从全市场筛出「**跌深 → 横盘缩量 → 放量突破**」形态的候选池，盘中实时检测突破并通过手机推送提醒，同时有一个 LLM agent 在事件发生时做上下文判断。
 
 不是荐股软件，不是自动交易。它做的是**把符合特定形态的票筛出来并告诉你为什么**，决策仍然是你自己的。
+不做多用户、多副本、多市场——单实例 SQLite + 一个网页口令，就是为了一个人在一台机器上长期跑。
 
 > ### ⚠️ 部署前必读
 >
-> 1. **必须设网页口令**：不设 `SS_WEB_PASS` 时**所有接口都不鉴权**。本项目的默认
->    部署方式（Cloudflare Tunnel + 域名）是**公网可达**的——不设口令等于把状态、
->    观察池、聊天接口全部对外开放，而 `/api/chat` 每调一次都会**花你自己的 LLM 预算**。
+> 1. **公网部署必须设网页口令**：`public_host` 一旦改成真域名、而 `SS_WEB_PASS` 为空，
+>    `api` **会拒绝启动**（`api/main.py` 的 fail-closed 检查，容器直接 unhealthy）。
+>    本地调试时 `public_host` 留着 `example.com`、口令留空仍可启动，那时接口不鉴权——
+>    所以别把没设口令的实例挂到公网上，`/api/chat` 每调一次都**花你自己的 LLM 预算**。
 >    详见「快速开始」里的 `web.env`。
 > 2. **数据源是非官方接口**：A 股行情接口没有官方授权，随时可能变更或封禁，
 >    使用前请自行判断合规性。见文末「免责」。
@@ -158,6 +160,9 @@ docker compose -f deploy/docker-compose.yml --project-directory . up -d api jobs
 - 每个 scope 的调用都记进 `upstream_calls`，可查用量
 - 主源失败自动降级到备源，两个都失败发 P0 告警
 
+接口清单、降级判据、换源步骤与合规边界见 [`docs/datasource.md`](docs/datasource.md)。
+一句话：**这些都是非官方接口**，一个部署只跑一份 `jobs`（腾讯是 IP 级 WAF，并发会一起被封）。
+
 **自选股**数据依赖 westock MCP（个人账号登录态，工具包 `westock-data-clawhub`）。
 凭据放在 `~/.config/stock-screener/state/westock.env`（见 RUNBOOK §1）。没有账号时
 自选股为空，其余功能不受影响。
@@ -204,6 +209,26 @@ make release VERSION=0.3.0 APPLY=1 # 真执行
 
 运维手册见 [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)——里面有备份恢复、演练、故障处置的具体命令。
 
+## 版本与变更
+
+发版用 `vX.Y.Z` 的 annotated git tag，**不发 GitHub Release**——每个 tag 对应
+`CHANGELOG.md` 里同名小节，那是唯一的变更记录。
+
+```bash
+# 线上跑的是哪一版
+curl -s https://<你的域名>/healthz          # {"ok":true,"version":"x.y.z"}
+
+# 从旧版升到新版：拉 tag、重建、重启（发版说明见 CHANGELOG 对应小节）
+git fetch --tags && git checkout v0.2.242
+SS_DEPLOY_HOST=your-server SS_DEPLOY_DIR=~/stock-screener python3 scripts/deploy.py
+
+# 两版之间改了什么（把两个 tag 换成你要比的版本）
+# https://github.com/MisonL/stock-screener/compare/v0.2.241...v0.2.242
+```
+
+升级前先看 `CHANGELOG.md` 的小节标题：破坏性变更（配置键改名、推送口径变化、
+数据库迁移）都会写在同一节里。
+
 ---
 
 ## 目录
@@ -211,6 +236,7 @@ make release VERSION=0.3.0 APPLY=1 # 真执行
 | 路径 | 内容 |
 |---|---|
 | [`docs/strategy.md`](docs/strategy.md) | 策略与因子的完整定义 |
+| [`docs/datasource.md`](docs/datasource.md) | 数据源清单、降级与换源、合规边界 |
 | [`docs/architecture.md`](docs/architecture.md) | 服务拓扑、数据流、关键设计决策 |
 | [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) | 运维手册 |
 | `config/` | 策略参数、推送配置、交易日历兜底 |

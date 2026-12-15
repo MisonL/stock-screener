@@ -3,7 +3,7 @@ IMAGE ?= ss-dev
 # 结尾的 network rm 可能删掉另一个会话正在用的网络。
 NET ?= ss-test-$$$$
 
-.PHONY: test test-web test-integration release check-version
+.PHONY: init test test-web test-integration release check-version
 
 # 测试一律在 dev 镜像里跑：生产是 3.12 + TA-Lib，宿主机 Python 不参与。
 # 用 $$PWD 而不是 $PWD —— 后者会被 make 展开成 $P + 字面 WD，挂载成空卷。
@@ -15,6 +15,10 @@ NET ?= ss-test-$$$$
 # **`exec` 不能省**：Docker 的 `--tmpfs` 默认带 `noexec`，于是 `/tmp` 里的脚本
 # 执行不了——`tests/test_release_script.py` 的 fake `git` 正好在 /tmp 下，
 # 会静默退回真实 git 然后报 `fatal: not a git repository`（实测 4 条假红）。
+# 首次部署前建好宿主机侧的目录与空文件（幂等，不会覆盖已填的密钥）
+init:
+	bash scripts/init_site.sh
+
 test:
 	docker build --target dev -t $(IMAGE) -f deploy/Dockerfile .
 	docker run --rm --tmpfs /tmp:rw,exec,size=2g -v "$$PWD":/app -w /app $(IMAGE) pytest -q

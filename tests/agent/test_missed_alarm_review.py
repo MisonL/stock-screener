@@ -491,8 +491,13 @@ def test_sector_named_in_the_note_but_absent_from_snapshot_is_skipped(conn):
     assert "半导体" not in body and "new_qtxy" in codes
 
 
-def test_explicit_target_sector_outranks_named_ones(conn):
-    """目标板块 + 正文点名的板块一起超过 3 个名额时，先保目标板块。"""
+def test_named_sectors_outrank_the_raw_target(conn):
+    """正文点名的板块优先于 `target` 字段（v0.2.241）。
+
+    2026-12-15 收盘补答实测：13 条未跑成闹钟的 `target` 里有 5 个板块
+    （交通运输/上海本地/黄河三角/电商概念/碳中和），正文点名的却是
+    华为海思/电子器件/科创50/华为鸿蒙/信息安全——按 target 优先只答上 1 个
+    用户问到的问题。用户看到的是正文，点名优先。"""
     with conn:
         conn.execute(
             "INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload)"
@@ -506,6 +511,6 @@ def test_explicit_target_sector_outranks_named_ones(conn):
     note = ("看塑料制品、电子器件能否翻红，化工行业是否放量，酒店旅游是否续涨；"
             "电子器件又提到一次")
     body, codes = review.build(conn, [note], 20261127, targets=["new_jdly"])
-    assert "酒店旅游 板块" in body, "目标板块被正文点名的挤掉了"
-    assert "电子器件 板块" in body, "点名频次最高的板块应排第二"
+    assert "电子器件 板块" in body, "点名频次最高的板块应排第一"
+    assert "塑料制品 板块" in body or "酒店旅游 板块" in body, "点名的板块没拿到名额"
     assert body.count("板块") == 3, f"板块只该占 3 个名额：{body!r}"

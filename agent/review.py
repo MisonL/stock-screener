@@ -184,9 +184,10 @@ def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
     raw = list(dict.fromkeys(list(targets) + codes_in(notes) + named_codes(conn, notes)))
     raw = [c for c in raw if c and isinstance(c, str)]
     # **板块先摘出来**：板块代码不是股票，查 `daily_bars` 永远查不到。
-    # 名额顺序：闹钟 `target` 挂的板块排最前，其次是正文点名的（按被问次数）。
+    # 名额顺序见下方 `ordered_sectors`：正文点名的在前，`target` 剩余的在后。
     sectors = _sector_moves(conn, trade_date)
-    sector_targets = [c for c in raw if c in sectors]
+    raw_sector_targets = [c for c in raw if c in sectors]
+    sector_targets = list(raw_sector_targets)
     for code in _named_sectors(notes, sectors):
         if code not in sector_targets:
             sector_targets.append(code)
@@ -235,8 +236,15 @@ def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
                     pass
                 lines.append(f"- {name or code} 收 {r[1]}{pct}（高 {r[2]} / 低 {r[3]}）")
 
+    # **板块名额优先给「正文点名的」**（v0.2.241）：
+    # 2026-12-15 收盘补答按 `target` 优先，3 个名额给了 交通运输/上海本地/黄河三角，
+    # 而当天未跑成闹钟的正文问的是 华为海思/电子器件/科创50/华为鸿蒙/信息安全——
+    # 用户看到的是正文，点名的问题优先级高于 `target` 字段（建闹钟时挂的代码
+    # 常常和正文问的不是同一个板块）。
+    named = [c for c in sector_targets if c not in raw_sector_targets]
+    ordered_sectors = named + raw_sector_targets
     answered_sectors: list[str] = []
-    for code in sector_targets[:3]:
+    for code in ordered_sectors[:3]:
         r = sectors[code]
         chg = r.get("chg")
         if not isinstance(chg, (int, float)):

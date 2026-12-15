@@ -232,10 +232,16 @@ def check(conn, clock, dispatcher, *, cfg=None, agent_turn_stale_min: int | None
     # 心跳本身断了就只判心跳：心跳陈旧时 `loop_last_tick_at` 必然也旧，
     # 两个判据同时命中只会让文案在「进程死了」和「循环卡了」之间反复横跳。
     loop_at = _loop_ts(jobs, now) if jobs_age is not None and jobs_age <= STALE_S else None
+    # **午休不算停摆**（v0.2.239）：快照循环在 11:30–13:00 不推进是正常的。
+    # 2026-12-15 13:00:02 生产实测一条 `jobs_down（循环未推进）`：把上午 11:30
+    # 的标记算成 90 分钟停摆，13:00:35 就恢复了——用户白挨一次 P0。
+    # 与 `_last_turn_age` 同一条规矩：年龄从**本时段起点**算。
+    loop_stalled = (loop_at is not None and loop_at > STALE_S
+                    and (now - _session_start(now)).total_seconds() > STALE_S)
     if ((jobs_age is None and missing_ok) or (jobs_age is not None and jobs_age > STALE_S)
-            or (loop_at is not None and loop_at > STALE_S)):
+            or loop_stalled):
         why = "（无心跳）" if jobs_age is None else (
-            "（循环未推进）" if loop_at is not None and loop_at > STALE_S else "")
+            "（循环未推进）" if loop_stalled else "")
         text = "盘中监控已停止" + why
         if _alert(conn, clock, dispatcher, "jobs_down", text, now):
             fired.append("jobs_down")

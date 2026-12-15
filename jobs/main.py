@@ -987,7 +987,12 @@ def _llm_probe(cfg) -> bool:                       # pragma: no cover - 网络�
                 trust_env=not _direct_http(),
                         headers=headers,
                         json={"model": model, "messages": [{"role": "user", "content": "ping"}],
-                            "max_tokens": 1})
+                            # **预算不能给 1**（v0.2.239）：deepseek-flash 先输出
+                            # 思考标记再给正文，1 个 token 会返回 finish_reason=length、
+                            # content 为空。生产实测 2026-12-15 08:55 自检报「LLM 故障」，
+                            # 而 09:17 的第一个回合就成功了——是探针自己在误报。
+                            # 探针只关心"链路通不通"，多出这几十个 token 的预扣可以忽略。
+                            "max_tokens": 64})
     # 4xx 一律不算健康：401/403 是密钥问题，404/400 是路径或参数问题，
     # 这些正是自检该报出来的；只有 2xx/3xx 才说明链路通。
     return resp.status_code < 400

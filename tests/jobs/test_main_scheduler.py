@@ -1916,3 +1916,31 @@ def test_eod_job_checks_name_quality_under_the_write_lock():
                 guarded = True
                 break
         assert guarded, "name_quality_gap 的调用不在 _write_lock 里（共享连接会被并发访问）"
+
+
+def test_llm_probe_reserves_enough_output_tokens(monkeypatch):
+    """自检的探针 `max_tokens` 不能是 1。
+
+    deepseek-flash 会先输出思考标记、再给正文，1 个 token 的预算会返回
+    `finish_reason=length` + 空 content。生产实测 2026-12-15 08:55 自检报
+    「LLM 故障」，而 09:17 的第一个回合就成功了——08:55 那条 P1 是探针自己的问题。
+    """
+    import httpx
+    from jobs.main import _llm_probe
+
+    seen = {}
+
+    class Resp:
+        status_code = 200
+
+    def fake_post(url, **kw):
+        seen.update(kw.get("json") or {})
+        return Resp()
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-flash")
+    monkeypatch.setattr(httpx, "post", fake_post)
+    cfg = SimpleNamespace(llm=SimpleNamespace(
+        base_url="https://llm.example/v1", api_key_env="LLM_API_KEY", model="deepseek-flash"))
+    assert _llm_probe(cfg) is True
+    assert int(seen.get("max_tokens", 0)) >= 16, f"探针预算太小：{seen.get('max_tokens')}"

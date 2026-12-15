@@ -686,3 +686,26 @@ def test_llm_down_config_typo_does_not_pin_p0(conn):
     for i in range(3):
         _turn(conn, now.now() - timedelta(minutes=5 - i), "timeout")
     assert watchdog._llm_down(conn, _cfg(consecutive=0), now.now()) is False
+
+
+def test_loop_marker_from_the_morning_does_not_p0_at_afternoon_reopen(conn):
+    """午休期间循环不推进是正常的：13:00 开盘后不能让上午的标记报 P0。
+
+    2026-12-15 13:00:02 生产实测一条 `jobs_down（循环未推进）`：快照循环最后一次
+    推进是 11:30，午休 90 分钟全算成"停摆"。13:00:35 就恢复了，用户白挨一次 P0。
+    与 `_last_turn_age` 同一条规矩：年龄要从本时段起点算。
+    """
+    now = FixedClock(datetime(2026, 10, 30, 13, 0, 2, tzinfo=SH))
+    set_beat(conn, "jobs", 10, clock=now,
+             detail={"loop_last_tick_at": datetime(2026, 10, 30, 11, 30, tzinfo=SH).timestamp()})
+    fired, _ = run(conn, now)
+    assert "jobs_down" not in fired
+
+
+def test_loop_marker_still_stalled_after_reopen_alerts(conn):
+    """收紧不能收成哑巴：开盘 3 分钟了循环还没推进，照样报。"""
+    now = FixedClock(datetime(2026, 10, 30, 13, 3, 0, tzinfo=SH))
+    set_beat(conn, "jobs", 10, clock=now,
+             detail={"loop_last_tick_at": datetime(2026, 10, 30, 11, 30, tzinfo=SH).timestamp()})
+    fired, disp = run(conn, now)
+    assert fired == ["jobs_down"] and "循环未推进" in disp.alerts[0][1]

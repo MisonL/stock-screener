@@ -988,3 +988,50 @@ def test_mismatched_block_is_not_parsed_even_when_others_are_valid(env_file):
     assert "sh600002" not in data, (
         f"错配块被解析并写到了 sh600002：{data.get('sh600002')}")
     assert "sh600000" not in done, "错配块的外层键被确认了"
+
+
+# ---- 真实信封是两层（v0.2.241） ------------------------------------------
+#
+# 2026-12-15 生产实测：`read_watchlist` 返回
+#   {"ok": true, "data": {"ok": true, "data": {"items": [...]}}}
+# 而 `_rows()` 只拆一层 → 每行都取不到 code → `import_watchlist` 静默返回 0。
+# 生产库 `watch_stock` 里 `source='westock'` 一条都没有：这条链从来没成功过。
+# `read_alerts` 同样是两层（`data.data.data.tips`），而 `set_alert` 是全量覆盖写。
+
+def test_rows_unwraps_the_nested_envelope(conn):
+    from mcp.westock import _rows
+    nested = {"ok": True, "data": {"ok": True, "data": {"items": [
+        {"code": "sh601595", "name": "上海电影"},
+        {"code": "sz000725", "name": "京东方Ａ"}]}}}
+    assert len(_rows(nested["data"])) == 2
+
+
+def test_import_watchlist_handles_the_real_nested_envelope(conn):
+    class NestedMcp:
+        def read_watchlist(self, group=None, market=None):
+            return {"ok": True,
+                    "data": {"ok": True, "data": {"items": [
+                        {"code": "sh601595", "name": "上海电影", "market": "A"},
+                        {"code": "usANT", "name": "Anthropic", "market": "US"},
+                        {"code": "sz002363", "name": "隆基机械", "market": "A"}]}},
+                    "as_of": "2026-12-15T14:41:20+08:00", "reason": None, "adjust": None}
+
+    assert import_watchlist(conn, NestedMcp()) == 2       # usANT 不是 A 股，跳过
+    assert _watch_rows(conn) == {"sh601595": "westock", "sz002363": "westock"}
+
+
+def test_set_alert_keeps_manual_alerts_under_the_real_nested_envelope(env_file):
+    """两层信封下 `_rows` 取不到 tips，`set_alert` 就会把用户提醒整份清掉。"""
+    manual = {"code": "sz000001", "text": "我自己的提醒 5%", "kind": "change",
+              "threshold": 5}
+    http = FakeHttp({"portfolio_tips_query": {
+        "ok": True, "data": {"code": 0, "data": {"tips": [manual]}, "msg": ""}},
+        "portfolio_tips_set": {"ok": True}})
+    mcp = make_mcp(env_file, http)
+
+    env = mcp.set_alert(code="sh600519", kind="up", threshold=1200)
+    assert env["ok"] is True
+    sent = http.last_args()["tips"]
+    texts = [json.dumps(row, ensure_ascii=False) for row in sent]
+    assert any("我自己的提醒 5%" in t for t in texts), "用户的提醒被全量覆盖清掉了"
+    assert any("SYS:" in t and "1200" in t for t in texts)

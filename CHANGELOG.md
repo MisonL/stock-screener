@@ -1,5 +1,23 @@
 ## [Unreleased]
 
+### 手机自选股从来没有导入成功过：两层信封只拆了一层
+
+2026-12-15 生产核查：`watch_stock` 里 `source='westock'` **一条都没有**。
+只读探了一次真实返回：
+
+    {"ok": true, "data": {"ok": true, "data": {"items": [ … 13 只 … ]}}}
+
+`_rows()` 只拆一层，取到的是内层 dict 本身；`_code_of()` 再从它身上找 `code`
+自然找不到 → `import_watchlist` 静默返回 0。这条链从上线起就没成功过。
+
+- `_rows()` 递归拆信封（`data`/`items`/`tips`/`rows`/`list`/`stocks`，最多 4 层）。
+  `read_alerts` 还要多一层（`data.data.data.tips`）。
+- **更险的是写路径**：`set_alert` 是「先 query 回填、再全量覆盖写」，读回空列表
+  会把用户手设的提醒整份清掉。现在有测试钉住这一点。
+- `_code_of()` 只收 A 股（`cn_main/cn_gem/cn_star/cn_bse`）：`classify_market`
+  对 `usANT`/`hk00700` 也返回市场，原来只判 `is not None`，美股港股会混进自选表，
+  而 `get_watch_quote` 只查 A 股快照，它们永远出现在 `missing` 里。
+
 ## [0.2.240] - 2026-12-15
 
 ### 引用校验：行列表当字典用也能认，失败原因落库

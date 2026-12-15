@@ -639,26 +639,59 @@ def _unwrap(data):
     return data
 
 
-def _rows(data) -> list[dict]:
-    """工具返回的形状归一：list / {data|rows|list|stocks: [...]} / 单对象。"""
+_ROW_KEYS = ("data", "rows", "list", "stocks", "items", "tips")
+
+
+def _rows(data, depth: int = 0) -> list[dict]:
+    """工具返回的形状归一：list / {data|rows|list|stocks|items|tips} / 单对象。
+
+    **真实上游是两层信封**（v0.2.241，2026-12-15 生产实测）：
+
+        {"ok": true, "data": {"ok": true, "data": {"items": [...]}}}
+
+    `read_alerts` 还多一层（`…data.data.data.tips`）。只拆一层时，每行都取不到
+    `code`——`import_watchlist` 静默返回 0（生产 `watch_stock` 里
+    `source='westock'` 一条都没有，这条链从来没成功过）；更险的是
+    `set_alert` 里「先读回填、全量覆盖写」，读回空列表会把用户手设的提醒整份清掉。
+
+    `depth` 上限 4 层：真实结构最多 3 层，再多就是坏数据，返回 `[data]`
+    让上层按"单对象、没有代码"处理，而不是无限递归。
+    """
     if isinstance(data, list):
         return [row for row in data if isinstance(row, dict)]
     if isinstance(data, dict):
-        for key in ("data", "rows", "list", "stocks", "items", "tips"):
+        for key in _ROW_KEYS:
             value = data.get(key)
             if isinstance(value, list):
                 return [row for row in value if isinstance(row, dict)]
+        if depth < 4:
+            for key in _ROW_KEYS:
+                value = data.get(key)
+                if isinstance(value, dict):
+                    inner = _rows(value, depth + 1)
+                    if inner and inner != [value]:
+                        return inner
         return [data]
     return []
 
 
+#: A 股市场：只有这些进 `watch_stock`。港股/美股/指数不进来——
+#: 自选股快照（`get_watch_quote`）只查 A 股快照，带进来的 hk/us 只会永远是 missing。
+_CN_MARKETS = ("cn_main", "cn_gem", "cn_star", "cn_bse")
+
+
 def _code_of(row: dict) -> str | None:
-    """取一个**带市场前缀**的代码；`600519` 这种裸代码不算（`classify_market` 返回 None）。"""
+    """取一个**带市场前缀的 A 股代码**；裸代码不算（`classify_market` 返回 None）。
+
+    **只收 A 股**（v0.2.241）：`classify_market` 对 `usANT`/`hk00700` 也返回市场，
+    原来只判 `is not None`，于是美股、港股会混进 `watch_stock`——而它们不在
+    行情宇宙里，`get_watch_quote` 每次都会多一条 missing。
+    """
     raw = row.get("code") or row.get("symbol") or row.get("stock_code")
     if not isinstance(raw, str):
         return None
     code = raw.strip().lower()
-    return code if code and classify_market(code) is not None else None
+    return code if code and classify_market(code) in _CN_MARKETS else None
 
 
 def _is_sys(row: dict) -> bool:

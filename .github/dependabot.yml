@@ -7,11 +7,16 @@
 # 为什么只开 PR 不合并：升级要过 CI 四关（后端测试/版本门禁/前端测试/敏感扫描），
 # 而依赖大跳版的风险不在测试覆盖里，得人看一眼。
 #
+# **patch/minor 分组、major 单开**：2026-12-16 首次启用时，不分组一下子开出 13 个 PR
+# （含 python 3.12→3.15、node 20→26、typescript 5→7 这类 major）。分组后每周最多
+# 三个 PR（python / 根 npm / web npm），major 仍然单独出现，不会被埋在分组里。
+#
 # 为什么有 4 个 ecosystem：根目录的 `package.json` 是 westock 的 Node CLI 依赖，
 # `web/` 是前端，`/deploy` 对应 `deploy/Dockerfile` 的两个基础镜像。
 #
-# `docker` 那项的 schedule 设成 monthly：基础镜像是 `python:3.12-slim-bookworm`
-# 这类滚动 tag，每周打扰只会得到一串"digest 变了"的 PR，没有实际收益。
+# `docker` 那项 monthly 且**忽略 major**：基础镜像是 `python:3.12-slim-bookworm`
+# 这类滚动 tag，大版本（3.12→3.15、20→26）必须连依赖闭包一起评估，不该由机器人
+# 每周提醒；patch digest 的变动也没有实际收益，所以只留 minor 级提示。
 version: 2
 updates:
   - package-ecosystem: pip
@@ -21,7 +26,12 @@ updates:
       day: monday
       time: "06:17"
       timezone: Asia/Shanghai
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    groups:
+      python-minor:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: npm
     directory: "/"
@@ -30,7 +40,12 @@ updates:
       day: monday
       time: "06:17"
       timezone: Asia/Shanghai
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    groups:
+      npm-cli-minor:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: npm
     directory: "/web"
@@ -39,10 +54,19 @@ updates:
       day: monday
       time: "06:17"
       timezone: Asia/Shanghai
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
+    groups:
+      npm-web-minor:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
 
   - package-ecosystem: docker
     directory: "/deploy"
     schedule:
       interval: monthly
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 2
+    ignore:
+      # 基础镜像大版本要人来做（TA-Lib / Node 版本联动），别让机器人催
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

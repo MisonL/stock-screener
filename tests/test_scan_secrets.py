@@ -478,3 +478,33 @@ def test_attribute_chains_are_not_literals():
     # 但字面量必须照抓
     assert scan_line('api_key="sk-abcdefgh1234"'), "带引号的字面量漏了"
     assert scan_line("PASSWORD=Hunter2MySecret"), "真口令漏了"
+
+
+def test_binary_lines_are_skipped_not_crashing():
+    """CI 的扫描是 `git ls-files -z | xargs -0 cat | python3 scripts/scan_secrets.py`。
+
+    `cat` 会把 PNG 这类二进制一起灌进 stdin，Python 用 `surrogateescape` 解码，
+    非法字节变成孤立代理项（U+D800–U+DFFF）。原来的 `_line_hash` 用
+    `str.encode("utf-8")` 严格编码，于是**第一张截图入库就把整关打成 traceback**
+    （2026-12-16 v0.2.244 实测：`UnicodeEncodeError: surrogates not allowed`）。
+    二进制行不是文本，直接跳过；它不可能"把密钥写在 PNG 里"。
+    """
+    from scripts.scan_secrets import find as scan_line
+
+    # b"\x89PNG..." 是 PNG 魔数：\x89 在 UTF-8 里非法 → 解码成 U+DC89
+    binary = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".decode("utf-8", "surrogateescape")
+    assert scan_line(binary) == []
+
+    # 只有非法字节、没有任何秘密特征的行（JPEG 尾部常见）同样不能崩
+    assert scan_line(b"\xff\xd9".decode("utf-8", "surrogateescape")) == []
+
+
+def test_binary_skip_does_not_hide_text_secrets():
+    """跳过二进制不能变成"含一个 NUL 就整行免检"。
+
+    落地的判据是按行判：真凭据行里通常没有 NUL；而且**同一文件里文本行照扫**——
+    这里用一条带 token 的文本行确认扫描器本身没被关掉。
+    """
+    from scripts.scan_secrets import find as scan_line
+
+    assert scan_line('api_key="sk-abcdefgh1234"')

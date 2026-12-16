@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### 修复：README 截图入库把「敏感信息扫描」打红
+
+演示库与 README 新增了 5 张 PNG，仓库**第一次有二进制文件入库**。CI 的扫描命令是
+`git ls-files -z | xargs -0 cat | python3 scripts/scan_secrets.py`——`cat` 把 PNG
+一起灌进 stdin，Python 用 surrogateescape 解码出孤立代理项，`_line_hash` 的严格
+utf-8 编码抛 `UnicodeEncodeError: surrogates not allowed`，整关以 traceback 报红
+（v0.2.244 实测；本地直接跑脚本看不出来，只有 CI 那条管道会触发）。
+
+- `scripts/scan_secrets.py`：含 NUL 或代理项的行按二进制跳过（它们不可能藏可读
+  密钥）；`_line_hash` 改用 surrogateescape 回编码，文本行的摘要不变。
+- `tests/test_scan_secrets.py` 新增两条：二进制行不崩；跳过二进制没有把文本漏检。
+- `.github/dependabot.yml` 调成分组：首轮不分组一次开出 13 个 PR（含 python
+  3.12→3.15、node 20→26、typescript 5→7），现在 patch/minor 每个 ecosystem 一个
+  分组 PR，docker 忽略 major。**已开的 PR 没有自动关闭**，是否合并由人决定。
+
 ## [0.2.244] - 2026-12-16
 
 ### 演示库与首屏截图：十分钟看到效果

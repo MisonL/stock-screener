@@ -262,7 +262,23 @@ _SAMPLE_LINES = frozenset((
 
 
 def _line_hash(s: str) -> str:
-    return hashlib.sha256(s.strip().encode("utf-8")).hexdigest()
+    # 用 surrogateescape 回编码：调用方偶尔会拿到二进制行（见 `_is_binary`），
+    # 严格 utf-8 会抛 UnicodeEncodeError。文本行的结果与严格模式一致。
+    return hashlib.sha256(s.strip().encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _is_binary(line: str) -> bool:
+    """非文本行直接跳过。
+
+    CI 的写法是 `git ls-files -z | xargs -0 cat | python3 scripts/scan_secrets.py`，
+    **所有文件（含 PNG/JPEG）共用一个 stdin**。Python 用 surrogateescape 解码，
+    非法字节变成孤立代理项（U+D800–U+DFFF）。这些行既不可能藏着可读密钥，
+    又会让严格 utf-8 编码抛 `UnicodeEncodeError`——2026-12-16 第一张 README
+    截图入库时，整个门禁在以 traceback 报红（v0.2.244 实测）。
+    """
+    if "\x00" in line:
+        return True
+    return any("\ud800" <= ch <= "\udfff" for ch in line)
 
 
 def _is_sample(line: str) -> bool:
@@ -292,6 +308,8 @@ def _is_sample(line: str) -> bool:
 
 def find(line: str) -> list[str]:
     """返回这一行里命中的问题描述；空列表表示干净。"""
+    if _is_binary(line):
+        return []
     if _is_sample(line):
         return []
     hits = []

@@ -1,5 +1,10 @@
 # 运行时依赖的完整闭包（直接 + 传递），按 python:3.12-slim-bookworm 上的 `pip freeze` 锁死。
 # 计划 Task 1 Step 5 要求「不写范围」：同一 commit 两次构建必须得到同一套版本。
+#
+# **锁的是 Python 依赖，不是位级可复现**：`deploy/Dockerfile` 的基础镜像是浮动 tag
+# （python:3.12-slim-bookworm / node:20-bookworm-slim），隔一段时间重建会拿到新的
+# Debian 补丁与 pip 自身版本；`npm ci` 的产物也取决于 registry 当时状态与 lockfile
+# 是否一致。要逐字节一致，请把 FROM 换成 `@sha256:...` 的 digest，并自己负责更新它。
 # **pandas / tqdm 已移除**（v0.2.211）：全仓（含 tests/）搜不到任何
 # `import pandas` / `import tqdm`，它们只是历史遗留的闭包条目。
 # pandas 安装后约 100 MB，是镜像里最大的一块无用依赖。

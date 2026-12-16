@@ -58,6 +58,11 @@ services:
       HTTPS_PROXY: ""
       ALL_PROXY: ""
     # 与宿主机 ~/.config/stock-screener 属主一致（RUNBOOK 第 6 节）：/state 写续期凭据
+    #
+    # **没传 UID/GID 时按 1000 处理**：宿主机用户不是 1000 时，`./data` 对容器不可写，
+    # 症状是写库报 `unable to open database file` / EACCES，而不是起不来。
+    # 不要 `export UID`（bash 只读），用 `make <target> UID=$(id -u) GID=$(id -g)`
+    # 或 compose 命令行内联。
     user: "${UID:-1000}:${GID:-1000}"
     volumes:
       - ./data:/app/data

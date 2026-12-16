@@ -1,0 +1,48 @@
+# 依赖更新的最小门禁：每周开 PR，不自动合并。
+#
+# 为什么需要：`requirements.txt` 是 `pip freeze` 出来的完整闭包、`web/package-lock.json`
+# 是 `npm ci` 的唯一来源——两者都"锁死但不更新"。锁死能防漂移，防不了已发布的安全公告：
+# 没有 dependabot 时，CVE 只能靠人偶尔想起去 `pip list --outdated`。
+#
+# 为什么只开 PR 不合并：升级要过 CI 四关（后端测试/版本门禁/前端测试/敏感扫描），
+# 而依赖大跳版的风险不在测试覆盖里，得人看一眼。
+#
+# 为什么有 4 个 ecosystem：根目录的 `package.json` 是 westock 的 Node CLI 依赖，
+# `web/` 是前端，`/deploy` 对应 `deploy/Dockerfile` 的两个基础镜像。
+#
+# `docker` 那项的 schedule 设成 monthly：基础镜像是 `python:3.12-slim-bookworm`
+# 这类滚动 tag，每周打扰只会得到一串"digest 变了"的 PR，没有实际收益。
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:17"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:17"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: npm
+    directory: "/web"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:17"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: docker
+    directory: "/deploy"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3

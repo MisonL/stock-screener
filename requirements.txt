@@ -10,7 +10,7 @@
 # pandas 安装后约 100 MB，是镜像里最大的一块无用依赖。
 # 若将来要用，请连同真实调用点一起加回来，不要只加条目。
 APScheduler==3.11.3
-PyYAML==6.0.3
+PyYAML==6.0.4
 TA-Lib==0.8.2
 annotated-doc==0.0.5
 annotated-types==0.8.0

@@ -21,7 +21,7 @@ RUN npm ci
 
 # web/dist 必须在镜像里自建：宿主机产物被 .dockerignore 排除，依赖宿主机构建会让
 # prod 的 COPY 拿到空目录。
-FROM node:20-bookworm-slim AS webuild
+FROM node:26-bookworm-slim AS webuild
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci

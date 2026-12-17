@@ -659,6 +659,73 @@ class AgentMain:
             return False
         return used >= cap
 
+    def _group_critical(self, group) -> bool:
+        """这组事件里有没有**极端行情**（显著度 >= `salience_critical`）。
+
+        与 `agent/loop.py::_is_critical` 同一判据——那里判的是单事件便签
+        （`trigger.events[0]`），这里判的是**整组**：组内任何一条拿得到
+        `channel_b_critical_extra`，闸门就必须放行。组内第一条被
+        `agent_note` 按 `critical=True` 收账、其余走正常额度，
+        推送侧的真实行为就是这样的（`_finalize` 只按首条判定）。
+
+        读不到配置时返回 False（保守）：宁可多跑几个被丢的回合，
+        也不能因为配置读失败把极端行情压掉。
+        """
+        try:
+            threshold = float(self.deps.cfg.strategy.attention.salience_critical)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        try:
+            return any(float(getattr(e, "salience", 0) or 0) >= threshold
+                       for e in (group.events or []))
+        except (TypeError, ValueError):                # noqa: BLE001
+            return False
+
+    def _record_event_cap_skip(self, now, group) -> None:
+        """事件组被通道 B 额度闸门拦下：**一个事务**里留痕、计数、收尾事件。
+
+        三件事必须一起做：
+        1. **留痕行**用 `wake_kind='suppressed'`（与 `AgentPusher._audit_cap`
+           同形）：`_history_block` 会排除它（见 `agent/context.py`），
+           不会让模型以为自己发过一条实际被丢的提醒；`decision='suppressed'`
+           也不刷新 `llm_down` 的 `last_ok`。
+        2. **`push.dropped.<day>.通道 B 日上限` 计数照旧累加**：加闸门前这些组
+           会生成便签、被推送层丢弃、计 1；加闸门后在这里计 1。收盘摘要
+           「通道额度已满，丢弃 N 条发言」的数字与历史口径保持可比。
+           `agent.cap_skip.event.<day>` 另记"省下的模型回合数"——
+           两者语义不同（一条被丢的便签 vs 一个没跑的回合），不能混。
+        3. **事件显式收尾成 `suppressed`**：poll() 已标 `escalated`，不收尾会
+           在 30 分钟后被 `heartbeat_housekeeping` 回收成 `pending_retry`、
+           交给心跳重跑一遍——又回到浪费的老路，还带着 `escalated` 半截状态。
+        """
+        day = self.clock.today()
+        try:
+            events = list(getattr(group, "events", None) or [])
+            with self.deps.conn:
+                self.deps.conn.execute(
+                    "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision,"
+                    " why, fallback, market) VALUES (?,?,?,?,?,?,?,?)",
+                    (now.isoformat(), "suppressed",
+                     f"通道B被压 事件组={getattr(group, 'id', '?')} 事件={len(events)}",
+                     0, "suppressed", "超通道 B 日上限（事件回合未跑，不调模型）", 0,
+                     str(getattr(group, "market", None) or "cn_main")))
+                for key in (f"push.dropped.{day}.通道 B 日上限",
+                            f"agent.cap_skip.event.{day}"):
+                    self.deps.conn.execute(
+                        "INSERT INTO job_state(name, value) VALUES (?, '1')"
+                        " ON CONFLICT(name) DO UPDATE SET"
+                        " value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)", (key,))
+                for e in events:
+                    self.deps.conn.execute(
+                        "UPDATE event_log SET agent_status = 'suppressed'"
+                        " WHERE id = ? AND agent_status = 'escalated'", (e.id,))
+        except Exception:                              # noqa: BLE001
+            logging.getLogger("agent").warning(
+                "事件组额度拦下记账失败（回合已跳过，事件留待心跳回收）", exc_info=True)
+        # **额度刚满时立刻说一声**（与心跳同一套幂等键）：把"下午没消息"
+        # 变成"已知状态"。含推送，本方法只在工作线程里调用。
+        self._notify_cap_exhausted(now)
+
     def _morning_cap(self, total: int) -> int:
         """上午（13:00 前）可用的通道 B 条数。
 
@@ -1432,6 +1499,27 @@ class AgentMain:
                     "event", f"组={group.key} 事件={len(events)}",
                     market=getattr(group, "market", None))
                 continue
+            # **事件回合也过通道 B 额度闸门**（v0.2.248，2026-12-17 生产归因）：
+            # `_channel_b_full()` 明确只覆盖心跳/闹钟——「事件回合不走这道门
+            # （它们可能是极端行情）」。但生产数据否掉了这个例外的前提：
+            # 当天 45 个被「通道 B 日上限」丢弃的事件回合（1.18M 输入 token，
+            # 占真实用量 21.8%）**全部**非 critical（显著度 < 0.90），
+            # 上午封顶 8 条 09:16 打满后，事件回合整个上午在"花钱生成、立刻丢掉"。
+            # 两个真正的例外保留：通道 A（走 `second_segment`，不占 B 额度）与
+            # critical 事件（显著度 >= `salience_critical`，拿得到
+            # `channel_b_critical_extra`）必须放行。
+            # **必须放线程里跑**：`_record_event_cap_skip` 含满额通知（ntfy 10 秒超时），
+            # 不能占住事件循环（v0.2.227 同类约定）。
+            # **闸门在 poll 之后判断是有意的**：poll 已把事件标成 `escalated`，
+            # 拦下时由 `_record_event_cap_skip` 在同一事务里收尾成 `suppressed`，
+            # 不留「已升级但没人跑」的半截状态；也不能像预算耗尽那样靠"不 poll"躲开——
+            # 那样去重、合批、`effective_threshold()` 的疲劳读数就都拿不到今天的真实分布。
+            if group.channel != "A" and not self._group_critical(group):
+                full = await asyncio.to_thread(self._channel_b_full)
+                if full:
+                    await asyncio.to_thread(
+                        self._record_event_cap_skip, now, group)
+                    continue
             await self._run(self._trigger("event", group=group, events=events,
                                           rounds=event_rounds(self.event_rounds, len(events)),
                                           deadline=self.event_deadline))

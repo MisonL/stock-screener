@@ -223,6 +223,12 @@ MIN_TURN_EST_IN = 7000
 #: 它是"模型自己在 N 轮内没有收敛"，重试必然再次用尽，不该退回闹钟重跑。
 ROUNDS_EXHAUSTED_WHY = "轮数用尽"
 
+#: 最后一轮注入的收场提醒（v0.2.247）。措辞要求点名 `emit_decision` 并禁止再提工具调用，
+#: 否则模型会在最后一轮继续查数据，回合以 `timeout` 收场、事件被打成 `gave_up`。
+LAST_ROUND_NOTE = ("轮数提醒：这是本回合的最后一轮（第 {n}/{n} 轮）。"
+                   "现在必须调用 emit_decision 收场：有可核的新事实就 speak，"
+                   "没有就 silent 并在 why_silent 里写清缺哪一项。本轮不要再提工具调用。")
+
 #: 兜底硬上限（秒）。只在"上游彻底不回包"时才会撞上，不是正常的时长约束。
 #: 取 10 分钟，**刻意小于 `api/watchdog.py` 的 `AGENT_TURN_STALE_S`（15 分钟）**：
 #: 让回合自己收尾并记一行 `timeout`，比"被外部判定为卡死"留下更好的证据。
@@ -375,8 +381,17 @@ async def run_turn(trigger: Trigger, deps: Deps, rendered: Rendered,
     tool_returns: dict[str, list[dict]] = {}
     rounds = 0
     usage = None
+    nudged = False
 
     while rounds < trigger.rounds_budget:
+        # **最后一轮点名要求收场**（v0.2.247）。实测 2026-12-17：事件回合 117 个里
+        # 43 个 `timeout`，其中 78 个跑到 `rounds=3`——模型把预算全花在查数据上，
+        # 一轮不留给 `emit_decision`，于是白烧三次调用、事件最终 `gave_up`
+        # （当天 38 条自选股事件从未送达）。提醒放在预算检查之前，估算才含它。
+        if not nudged and rounds == trigger.rounds_budget - 1:
+            nudged = True
+            msgs = msgs + [{"role": "user",
+                            "content": LAST_ROUND_NOTE.format(n=trigger.rounds_budget)}]
         timeout_s = _call_timeout(deps.cfg.llm.timeouts.agent_call_s,
                                   trigger.deadline_s, started)
         # **每一轮都查**：只在回合开头查的话，首轮把额度用光后，后续工具轮与

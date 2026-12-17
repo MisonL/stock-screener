@@ -49,6 +49,28 @@ LOOP_EVERY_S = 2
 # 否则"改成可配置参数"就是空话：改 YAML 不会改变运行时行为。
 EVENT_ROUNDS_BUDGET, EVENT_DEADLINE_S = 3, 0
 OTHER_ROUNDS_BUDGET, OTHER_DEADLINE_S = 6, 0
+#: 一组多事件回合可额外补几轮（v0.2.247）。
+#: 实测 2026-12-17：事件回合 117 个里 43 个 `timeout`（37%），跑到 `rounds=3` 的有
+#: 78 个——3 轮只够查两三次数据，弱信号合批后一组可能有 5 条事件（要查 5 只票），
+#: 回合必然「轮数用尽」：白烧三轮 LLM，事件最后 `gave_up`（当天 38 条自选股事件
+#: 从未送达）。按事件数补轮数，同时设上限，防止一组几十条把额度烧穿。
+EVENT_EXTRA_ROUNDS_MAX = 3
+
+
+def event_rounds(base: int, n_events: int) -> int:
+    """事件回合的轮数上限：`base + min(EVENT_EXTRA_ROUNDS_MAX, 事件数 − 1)`。"""
+    try:
+        n = max(1, int(n_events or 1))
+    except (TypeError, ValueError):
+        n = 1
+    try:
+        b = int(base)
+    except (TypeError, ValueError):
+        b = EVENT_ROUNDS_BUDGET
+    if b <= 0:
+        b = EVENT_ROUNDS_BUDGET
+    return b + min(EVENT_EXTRA_ROUNDS_MAX, n - 1)
+
 ESCALATED_RECYCLE_MIN = 30
 CONFIRM_EXPIRE_H = 24
 #: 作废扫描的最小间隔（秒）。每轮 `_once()`（2 秒）都扫一次没必要，
@@ -1411,7 +1433,7 @@ class AgentMain:
                     market=getattr(group, "market", None))
                 continue
             await self._run(self._trigger("event", group=group, events=events,
-                                          rounds=self.event_rounds,
+                                          rounds=event_rounds(self.event_rounds, len(events)),
                                           deadline=self.event_deadline))
 
         if now >= self.next_heartbeat_at:

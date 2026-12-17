@@ -126,7 +126,11 @@ def _is_watch(e: EventRow) -> bool:
 #: 强原因（pct / near_high / near_low）以及未知/缺失 reason 一律单条立刻放行。
 WEAK_WATCH_REASONS = frozenset({"vol", "ma20"})
 WATCH_BATCH_COUNT = 5
-WATCH_BATCH_WINDOW_S = 300
+#: 等够这么久就把已积累的弱信号放成一批。**取 900 秒而不是 300 秒**（v0.2.247）：
+#: 用 2026-12-17 生产真实到达分布（合批上线后 10:03–14:29 的 51 条弱信号、3 个市场）
+#: 模拟，300 秒要跑 26 个回合、900 秒 15 个、1800 秒 9 个。300 秒等于「来一条放一条」，
+#: 合批只在开盘洪峰生效；900 秒把散落的弱信号也并起来，代价是最迟 15 分钟后送达。
+WATCH_BATCH_WINDOW_S = 900
 
 
 def _watch_is_strong(e: EventRow) -> bool:

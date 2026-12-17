@@ -15,9 +15,12 @@ sector_merge:
 #: 等了 window_s 秒，才并成一个 agent 回合。2026-12-16 实测 134 只自选导入后
 #: watch_rule 单日 159 条，09:45:03 一分钟内 139 条弱信号各自叫醒回合，
 #: 当天输出额度 14:40 就打满。强信号（pct / near_high / near_low）不受此限。
+#: window_s 从 300 调到 900（v0.2.247）：300 秒等于「来一条放一条」，只有开盘
+#: 洪峰被并掉；按 12-17 真实到达分布模拟，900 秒把弱信号回合从 26 个压到 15 个，
+#: 代价是最迟 15 分钟后送达。
 watch_batch:
   count: 5
-  window_s: 300
+  window_s: 900
 overflow_digest_s: 300
 open_brief_top: 15
 p0:

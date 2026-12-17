@@ -81,15 +81,29 @@ def test_weak_watch_events_flush_at_count(layer):
 
 
 def test_weak_watch_events_flush_at_window(layer):
-    """只有 2 条，但最早一条已经等了 6 分钟（> 300 秒）→ 照样放行。"""
+    """只有 2 条，但最早一条已经等了 16 分钟（> 900 秒）→ 照样放行。"""
     at, conn, clock = layer
-    _watch(conn, clock, "sh600020", "vol", minutes_ago=6)
+    _watch(conn, clock, "sh600020", "vol", minutes_ago=16)
     _watch(conn, clock, "sh600021", "ma20", minutes_ago=0.5)
 
     groups = at.poll()
     assert len(groups) == 1
     assert [e.code for e in groups[0].events] == ["sh600020", "sh600021"]
     assert _statuses(conn) == ["escalated", "escalated"]
+
+
+def test_weak_watch_events_wait_out_the_window(layer):
+    """6 分钟 < 900 秒且只有 2 条：还要再等，不能来一条放一条。
+
+    窗口取 900 秒的依据在 `config/notify.yaml`：按 2026-12-17 生产真实到达分布，
+    300 秒时 51 条弱信号仍要跑 26 个回合，900 秒降到 15 个。
+    """
+    at, conn, clock = layer
+    _watch(conn, clock, "sh600022", "vol", minutes_ago=6)
+    _watch(conn, clock, "sh600023", "ma20", minutes_ago=1)
+
+    assert at.poll() == []
+    assert _statuses(conn) == ["new", "new"]
 
 
 @pytest.mark.parametrize("reason", ["pct", "vol+pct", "near_high", "near_low", None])
@@ -130,4 +144,4 @@ def test_weak_watch_batch_still_respects_dedupe(layer):
 
 
 def test_watch_batch_cfg_defaults_when_missing():
-    assert _watch_batch_cfg(SimpleNamespace(notify=SimpleNamespace())) == (5, 300)
+    assert _watch_batch_cfg(SimpleNamespace(notify=SimpleNamespace())) == (5, 900)

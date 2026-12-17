@@ -424,3 +424,38 @@ def test_budget_gate_uses_the_configured_max_tokens(env):
 
     assert env.main._budget_exhausted_now() is False, (
         "输出剩 1500、实发只要 1000，却判成额度耗尽：门控没跟配置走")
+
+
+@pytest.mark.asyncio
+async def test_run_survives_a_locked_db(env, monkeypatch):
+    """`run()` 的唤醒判定撞上写锁时，不能把整个进程带走（2026-12-16 15:05 实测）。
+
+    `with closing(self.deps.conn_factory())` 原来在 try 之外：`conn_factory()`
+    抛 `sqlite3.OperationalError: database is locked` 直接终止进程、靠 docker
+    restart 拉起。瞬时锁冲突应当下一轮重试，而不是重启。
+    """
+    import agent.main as agent_main
+
+    calls = {"factory": 0, "once": 0}
+
+    def flaky_factory():
+        calls["factory"] += 1
+        if calls["factory"] == 1:
+            raise __import__("sqlite3").OperationalError("database is locked")
+        return env.conn
+
+    env.deps.conn_factory = flaky_factory
+
+    async def no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(agent_main.asyncio, "sleep", no_sleep)
+
+    async def once():
+        calls["once"] += 1
+        raise asyncio.CancelledError()
+
+    env.main._once = once
+    with pytest.raises(asyncio.CancelledError):
+        await env.main.run()
+    assert calls["once"] == 1, "第一次 conn_factory 抛锁错误后主循环就退出了"

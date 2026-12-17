@@ -122,6 +122,36 @@ def _is_watch(e: EventRow) -> bool:
     return e.kind == "watch_rule"
 
 
+#: 自选股**弱信号**的触发原因（只有量比 / 均线）：同市场合批，不各自叫醒回合。
+#: 强原因（pct / near_high / near_low）以及未知/缺失 reason 一律单条立刻放行。
+WEAK_WATCH_REASONS = frozenset({"vol", "ma20"})
+WATCH_BATCH_COUNT = 5
+WATCH_BATCH_WINDOW_S = 300
+
+
+def _watch_is_strong(e: EventRow) -> bool:
+    """自选股事件是否属于强信号（价格 / 接近高低点）。
+
+    `eval_watch()` 把命中原因用 `+` 拼进 `payload["reason"]`
+    （pct / vol / near_high / near_low / ma20）。含任一强原因、出现未知原因、
+    或**根本没有 reason**（旧数据 / 手工构造）都按强信号处理——合批只能压住
+    确定无疑的弱信号，不能靠猜。
+    """
+    reason = str((e.payload or {}).get("reason") or "")
+    parts = {p for p in reason.split("+") if p}
+    if not parts:
+        return True
+    return not parts <= WEAK_WATCH_REASONS
+
+
+def _watch_batch_cfg(cfg) -> tuple[int, int]:
+    """`notify.watch_batch.{count, window_s}`；缺配置时用默认 5 条 / 300 秒。"""
+    wb = getattr(getattr(cfg, "notify", None), "watch_batch", None)
+    count = int(getattr(wb, "count", WATCH_BATCH_COUNT))
+    window_s = int(getattr(wb, "window_s", WATCH_BATCH_WINDOW_S))
+    return max(1, count), max(0, window_s)
+
+
 class AttentionLayer:
     def __init__(self, conn, cfg, clock):
         self.conn = conn
@@ -275,10 +305,33 @@ class AttentionLayer:
                     self._write_turn(by_id[eid], "deduped",
                                      "30 分钟内已升级过同类事件", commit=False)
 
-        singles_groups = [WakeGroup(id=f"event-{e.id}", market=e.market, kind="event",
-                                    events=[e], channel=channel_of(e.kind), salience=e.salience,
-                                    watch=_is_watch(e))
-                          for e in kept]
+        # **自选股弱信号合批**（v0.2.246）：2026-12-16 导入 134 只自选后，
+        # `watch_rule` 单日 159 条，其中 139 条是 09:45:03 开盘判定那一刻的弱信号
+        # （只有 vol / ma20），每条各自叫醒一个 LLM 回合——事件回合 192（正常 ~42）、
+        # 输出额度 14:40 就打满、16 次「轮数用尽」。弱信号同市场凑够 count 条
+        # 或最早一条等了 window_s 秒才并成一个回合；不够数就留在 new 等下一轮。
+        # 强信号（pct / near_high / near_low，或无 reason）不吃合批，单条立刻放行。
+        weak_watch: dict[str, list[EventRow]] = {}
+        singles_groups: list[WakeGroup] = []
+        for e in kept:
+            if _is_watch(e) and not _watch_is_strong(e):
+                weak_watch.setdefault(e.market, []).append(e)
+                continue
+            singles_groups.append(WakeGroup(
+                id=f"event-{e.id}", market=e.market, kind="event", events=[e],
+                channel=channel_of(e.kind), salience=e.salience, watch=_is_watch(e)))
+        batch_count, batch_window = _watch_batch_cfg(self.cfg)
+        now_dt = self.clock.now()
+        for market, items in weak_watch.items():
+            items.sort(key=lambda x: x.ts)
+            age = _age_s(items[0].ts, now_dt)
+            # 算不出时间差（格式/时区异常）按已等够处理，不能把事件永远扣在 new
+            if len(items) >= batch_count or age is None or age >= batch_window:
+                singles_groups.append(WakeGroup(
+                    id=f"watch-batch-{market}-{items[0].id}-{len(items)}",
+                    market=market, kind="merged", events=list(items),
+                    channel=channel_of(items[0].kind),
+                    salience=max(e.salience for e in items), watch=True))
 
         if shadow:
             # **shadow 在疲劳门之前分支**：§10 说「上线头两周只记录不升级」，就是为了
@@ -407,6 +460,19 @@ def _iso_of(epoch: float, now) -> str:
     from datetime import datetime
 
     return datetime.fromtimestamp(epoch, tz=now.tzinfo).isoformat()
+
+
+def _age_s(ts: str, now) -> float | None:
+    """`ts` 距 `now` 过了多少秒；解析失败或时区不一致时返回 None。"""
+    from datetime import datetime
+
+    try:
+        then = datetime.fromisoformat(ts)
+        if (then.tzinfo is None) != (now.tzinfo is None):
+            return None
+        return (now - then).total_seconds()
+    except (TypeError, ValueError):
+        return None
 
 
 def _merged_salience(items: list[EventRow], cfg) -> float:

@@ -136,3 +136,28 @@ def test_write_retry_backs_off(tmp_path):
         "INSERT INTO job_state(name, value) VALUES ('k', 'v')").rowcount)
     assert rows == 1
     assert conn.execute("SELECT value FROM job_state WHERE name='k'").fetchone()[0] == "v"
+
+
+def test_migrate_fast_path_takes_no_write_lock(tmp_path):
+    """全部 schema 都已应用时，`migrate()` 不能再去拿写锁。
+
+    2026-12-16 15:05 生产事故：agent 的 `conn_factory()` 默认 `migrate_each=True`，
+    主循环每 2 秒调一次；`migrate()` 对**每个** schema 文件都 `BEGIN IMMEDIATE`，
+    哪怕早都应用过了。EOD 写事务持锁超过 busy_timeout(5s) 时，
+    `sqlite3.OperationalError: database is locked` 从 `run()` 里抛出、进程重启
+    （`docker inspect` restarts=1，15:05:07 重新拉起）。
+    """
+    path = tmp_path / "t.db"
+    first = connect(path)
+    migrate(first)
+
+    blocker = connect(path)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        other = connect(path)
+        other.execute("PRAGMA busy_timeout = 100")     # 撞写锁立刻失败，不陪等 5 秒
+        t0 = time.monotonic()
+        assert migrate(other) == []
+        assert time.monotonic() - t0 < 1.0, "已全部应用的 migrate 仍在等写锁"
+    finally:
+        blocker.rollback()

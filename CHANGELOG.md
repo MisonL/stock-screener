@@ -1,5 +1,33 @@
 ## [Unreleased]
 
+### 修复：agent 进程在收盘写锁高峰崩溃（2026-12-16 15:05 生产实测）
+
+`agent` 容器在 15:05:09 抛 `sqlite3.OperationalError: database is locked` 退出、
+被 docker 重启（restarts=1）。根因不在 EOD 事务本身，而在 agent 每 2 秒建一次连接：
+
+- `core/db.py::migrate` 加只读快路径：所有 schema 文件都已应用时只查
+  `schema_version`、不 `BEGIN IMMEDIATE`；未应用时才按文件逐个拿写锁。
+- `agent/main.py`：`main()` 改用 `make_conn_factory(migrate_each=False)` 并在启动时
+  迁移一次；`run()` 的唤醒判定包 try/except，锁冲突只记 warning、下一轮重试，
+  不再让进程退出。
+- 测试 3 条：迁移快路径不拿写锁（另一连接 `BEGIN IMMEDIATE` 时 100ms 超时内返回）、
+  入口装配 `migrate_each=False`、`run()` 遇到一次 `database is locked` 后仍继续。
+
+### 修复：自选股弱信号风暴把当天回合额度烧光
+
+12-15 导入 134 只自选后，12-16 `watch_rule` 事件 159 条（前一天 6 条），其中 139 条
+是 09:45:03 开盘判定那一刻的弱信号（reason 只有 vol / ma20），每条各自叫醒一个
+LLM 回合：事件回合 192（正常约 42）、总回合 298、输出额度 14:40 就预扣到 100%
+（真实消耗 41%）、16 次「轮数用尽」。
+
+- `agent/attention.py`：弱信号（reason 全是 vol / ma20）同市场合批——凑够
+  `notify.watch_batch.count`（默认 5）条，或最早一条等了 `window_s`（默认 300 秒）
+  才并成一个 `watch=True` 的回合；不够数留在 `new` 等下一轮 poll。
+  强信号（pct / near_high / near_low，或 payload 没有 reason）照旧单条立刻放行。
+- `config/notify.yaml` 新增 `watch_batch: {count: 5, window_s: 300}`。
+- `tests/agent/test_watch_batch.py` 8 条：不够数不叫醒、凑数放行、等满窗口放行、
+  强信号立刻放行（5 种 reason）、按市场分批、去重仍然生效、缺配置用默认值。
+
 ## [0.2.245] - 2026-12-16
 
 ### 修复：README 截图入库把「敏感信息扫描」打红

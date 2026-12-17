@@ -11,6 +11,13 @@ p1_merge:
 sector_merge:
   count: 3
   window_s: 300
+#: 自选股弱信号（reason 只有 vol / ma20）同市场合批：凑够 count 条，或最早一条
+#: 等了 window_s 秒，才并成一个 agent 回合。2026-12-16 实测 134 只自选导入后
+#: watch_rule 单日 159 条，09:45:03 一分钟内 139 条弱信号各自叫醒回合，
+#: 当天输出额度 14:40 就打满。强信号（pct / near_high / near_low）不受此限。
+watch_batch:
+  count: 5
+  window_s: 300
 overflow_digest_s: 300
 open_brief_top: 15
 p0:

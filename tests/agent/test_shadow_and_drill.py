@@ -469,7 +469,7 @@ def test_boot_wires_heartbeat_service_from_env(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_main, "Heartbeat", FakeHeartbeat, raising=False)
     monkeypatch.setattr("notify.ntfy.NtfyClient", FakeNtfy)
     monkeypatch.setattr("mcp.westock.WestockMcp", lambda: None)
-    monkeypatch.setattr("core.db.make_conn_factory", lambda: _factory)
+    monkeypatch.setattr("core.db.make_conn_factory", lambda **k: _factory)
     monkeypatch.setattr("core.config.load_config", lambda *a, **k: _cfg(shadow=True))
     conn = connect(tmp_path / "boot.db")
     migrate(conn)
@@ -509,7 +509,7 @@ def test_boot_wires_default_service_without_env(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_main, "Heartbeat", FakeHeartbeat, raising=False)
     monkeypatch.setattr("notify.ntfy.NtfyClient", FakeNtfy)
     monkeypatch.setattr("mcp.westock.WestockMcp", lambda: None)
-    monkeypatch.setattr("core.db.make_conn_factory", lambda: (lambda: conn))
+    monkeypatch.setattr("core.db.make_conn_factory", lambda **k: (lambda: conn))
     monkeypatch.setattr("core.config.load_config", lambda *a, **k: _cfg(shadow=True))
     with pytest.raises(Stop):
         agent_main.main()

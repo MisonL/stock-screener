@@ -1590,8 +1590,18 @@ class AgentMain:
     async def run(self):
         while True:
             now = self.clock.now()
-            with closing(self.deps.conn_factory()) as conn_tmp:
-                awake = should_wake(conn_tmp, now)
+            # **唤醒判定撞上写锁不能让进程退出**（v0.2.246，2026-12-16 15:05 实测）：
+            # `conn_factory()` 原来在 try 之外，EOD 长事务持锁超过 busy_timeout 时
+            # `sqlite3.OperationalError: database is locked` 直接把进程带走、
+            # 靠 docker restart 拉起（restarts=1）。瞬时锁冲突下一轮重试即可。
+            try:
+                with closing(self.deps.conn_factory()) as conn_tmp:
+                    awake = should_wake(conn_tmp, now)
+            except Exception:                              # noqa: BLE001
+                logging.getLogger("agent").warning(
+                    "唤醒判定失败（下一轮重试）", exc_info=True)
+                await asyncio.sleep(LOOP_EVERY_S)
+                continue
             if not awake:
                 # **非交易日不做收盘收尾**（v0.2.180，生产审查）：判据原来只有
                 # `now.hour >= 15`，于是周六周日也在跑 `close_sweep()` 并写下
@@ -1626,6 +1636,7 @@ def main(conn_factory=None, clock=None, every_s: int = 30) -> None:
         pass
 
     from core.db import make_conn_factory as _mcf
+    from core.db import migrate as _migrate
     from core.config import load_config as _lc
     from llm.budget import Budget as _B
     from llm.client import LlmClient as _LC
@@ -1633,9 +1644,14 @@ def main(conn_factory=None, clock=None, every_s: int = 30) -> None:
     from notify.dispatcher import Dispatcher
     from notify.ntfy import NtfyClient
 
-    conn_factory = conn_factory or _mcf()
+    # **迁移只在启动做一次**（v0.2.246，2026-12-16 15:05 崩溃的根因）：
+    # `run()` 每 2 秒调一次 `conn_factory()`，之前用的是默认 `migrate_each=True`，
+    # 每个 schema 文件都 `BEGIN IMMEDIATE`——EOD 长事务持锁超过 busy_timeout 时
+    # 建连接直接抛 `database is locked`，把 agent 进程带走（restarts=1）。
+    conn_factory = conn_factory or _mcf(migrate_each=False)
     clock = clock or SystemClock()
     conn = conn_factory()
+    _migrate(conn)
     cfg = _lc()
 
     # **LLM 没配好别等到第一次调模型才炸**（v0.2.170）：放在 cfg 之后，

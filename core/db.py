@@ -74,16 +74,32 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
 
     首次 `docker compose up` 时 api 与 jobs 会同时调用本函数。已应用版本必须在
     拿到写锁之后再读：锁外读到的空集合会让后拿到锁的进程重跑脚本、撞 already exists。
+
+    **已全部应用时只读、不拿写锁**（v0.2.246）：`make_conn_factory()` 默认每次建连接
+    都调本函数，而原来对每个 schema 文件都 `BEGIN IMMEDIATE`——哪怕早都应用过了。
+    agent 主循环每 2 秒建一次连接，于是每 2 秒抢 10 次写锁；2026-12-16 15:05 的
+    EOD 长事务把它顶过 busy_timeout，agent 以 `database is locked` 崩掉重启。
+    快速路径只读 `schema_version`（WAL 下写事务持锁时读不受影响），
+    需要应用新文件时才走下面的加锁路径、并在锁内重新检查。
     """
-    conn.execute("CREATE TABLE IF NOT EXISTS schema_version(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
-    conn.commit()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
+                    ).fetchone() is None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_version(name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)")
+        conn.commit()
+    paths = sorted(SCHEMA_DIR.glob("*.sql"), key=lambda p: p.name)
+    applied = {row[0] for row in conn.execute("SELECT name FROM schema_version")}
+    if all(path.name in applied for path in paths):
+        return []
     done: list[str] = []
-    for path in sorted(SCHEMA_DIR.glob("*.sql"), key=lambda p: p.name):
+    for path in paths:
+        if path.name in applied:
+            continue
         # 写锁 + 版本检查 + 执行 + 记版本，全部在同一个事务里，中途失败不留半套表、不漏记版本。
         conn.execute("BEGIN IMMEDIATE")
         try:
-            applied = {row[0] for row in conn.execute("SELECT name FROM schema_version")}
-            if path.name not in applied:
+            applied_now = {row[0] for row in conn.execute("SELECT name FROM schema_version")}
+            if path.name not in applied_now:
                 for statement in _split_statements(path.read_text(encoding="utf-8")):
                     conn.execute(statement)
                 conn.execute(

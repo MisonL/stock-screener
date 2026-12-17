@@ -16,6 +16,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 PROBE = r"""
 import sqlite3, sys, threading, time
 from agent import main as agent_main
@@ -58,3 +60,30 @@ def test_agent_main_starts_and_writes_heartbeat(tmp_path):
                          text=True, timeout=180, env=env, cwd="/app")
     assert out.returncode == 0, f"agent 进程没起来：{out.stdout}{out.stderr[-800:]}"
     assert "budget_exhausted" in out.stdout, "心跳 detail 没有 budget_exhausted（规则 3 抑制读不到）"
+
+
+def test_agent_main_builds_conn_factory_without_migrate_each(monkeypatch):
+    """agent 进程入口不能每次建连接都跑迁移（2026-12-16 15:05 崩溃的根因）。
+
+    这里只验装配：`main()` 拿到 `make_conn_factory(migrate_each=False)`。
+    真正的行为（已应用时 migrate 不拿写锁、run() 遇锁不退出）由
+    `tests/core/test_db.py::test_migrate_fast_path_takes_no_write_lock` 与
+    `tests/agent/test_main.py::test_run_survives_a_locked_db` 覆盖。
+    """
+    import core.db as dbmod
+    from agent import main as agent_main
+
+    seen = {}
+
+    def fake_mcf(path=None, migrate_each=True):
+        seen["migrate_each"] = migrate_each
+
+        def factory():
+            raise RuntimeError("stop-after-assembly")
+
+        return factory
+
+    monkeypatch.setattr(dbmod, "make_conn_factory", fake_mcf)
+    with pytest.raises(RuntimeError, match="stop-after-assembly"):
+        agent_main.main()
+    assert seen.get("migrate_each") is False, "agent 入口仍用 migrate_each=True"

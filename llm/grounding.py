@@ -2,8 +2,10 @@
 
 四条容易做错的：
 
-1. **比较用相对误差，不用展示小数位**：`32.9` 对存储 `32.90` 一致、对 `32.94` 不一致。
-   拿「等长截断」当判据会把 `32.99`（两位）与 `33.00` 判成一致。
+1. **比较按「展示位数的四舍五入」，不是固定相对误差**：`32.9` 对 `32.90` 与 `32.94`
+   都一致（`1.8` 对 `1.7987720417222` 也是正确四舍五入）；`32.99` 对 `33.00` 不一致。
+   旧的 `1e-6` 相对容差把正确四舍五入判成错：2026-12-17 实测当天 150 次校验失败里
+   绝大多数是这个形状，31 条推送里 9 条（29%）被换成「数据校验失败」占位句。
 2. **路径从信封根算起**（含 `data.`）：`get_quote` 的信封是 `{"ok":…,"data":…}`，写
    `get_quote.price` 在根上找不到 `price`，会把所有正确引用判成错。
 3. **表达式绝不用 `eval`**：模型输出是不受信输入，走 AST 白名单。
@@ -33,7 +35,18 @@ _NOISE = (
 _ANY_NUM = re.compile(r"-?\d+(?:\.\d+)?")
 
 _ALLOWED_NODES = (ast.Expression, ast.BinOp, ast.Constant, ast.Name, ast.Load,
-                  ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Attribute, ast.Subscript)
+                  ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Attribute, ast.Subscript,
+                  # 计算式里的负数字面量（v0.2.247）：`-1.5 + -1.7` 是合法算术，但
+                  # `UnaryOp/USub/UAdd` 不在白名单里 → ValueError → path_missing。
+                  # 生产实测 2026-12-17 单日 20 条这种失败（`原因=path_missing 出处=.计算式`）。
+                  # 只放行一元正负号，仍然**没有** Call/Subscript-非字面量等危险节点。
+                  ast.UnaryOp, ast.USub, ast.UAdd)
+
+#: 计算式里的 `bars.0.close`：提示词教模型用点号写下标（`llm/prompts.py:16`），
+#: 但 `x.0.y` 不是合法 Python，`ast.parse` 直接 SyntaxError。这里先把「点号 +
+#: 纯数字段」换成下标再解析。**前一个字符必须是标识符/右括号**（不能是数字，
+#: 否则 `10.0 - 3.2` 里的 `10.0` 会被换成 `10[0]`）。
+_DOT_INDEX = re.compile(r"(?<=[A-Za-z_)\]])\.(\d+)(?=\.|[)\s]|$|[-+*/,])")
 
 
 @dataclass
@@ -62,6 +75,19 @@ class GroundedText:
 
 def _decimals(raw: str) -> int:
     return len(raw.split(".", 1)[1]) if "." in raw else 0
+
+
+def _rounding_tolerance(decimals: int) -> float:
+    """按「展示位数」放宽的绝对容差：半个最末位 + 极小相对项。
+
+    只按半个 ULP 比还不够：浮点里 `round(1.7987720417222, 1)` 是 `1.8`，
+    差值 `0.0012279…` 小于 `0.05`，本来就能过；真正卡住的是 `1e-6` 相对容差。
+    这里只引入展示位数带来的误差，**不引入任何其它放宽**：展示 0 位允许 ±0.5、
+    1 位 ±0.05、2 位 ±0.005；再加一个与数量级成正比的极小项，避免大绝对值数字
+    （如价格 32.9 vs 32.94，半个最末位 0.05 够用；指数收益率 4.31 对 4.3113857518
+    差 0.0014 < 0.005 同样够用）——不需要额外相对项。
+    """
+    return 0.5 * (10 ** (-decimals)) + 1e-12
 
 
 def extract(text: str) -> tuple[list[Claim], list[str]]:
@@ -134,6 +160,7 @@ def _resolve(claim: Claim, returns: dict[str, list[dict]]) -> Any:
 
 def _eval_expr(expr: str, returns: dict[str, list[dict]]) -> float:
     src = expr.replace("×", "*").replace("÷", "/").replace("＋", "+").replace("－", "-")
+    src = _DOT_INDEX.sub(r"[\1]", src)
     tree = ast.parse(src, mode="eval")
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
@@ -143,6 +170,13 @@ def _eval_expr(expr: str, returns: dict[str, list[dict]]) -> float:
             return _val(n.body)
         if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
             return float(n.value)
+        if isinstance(n, ast.UnaryOp):
+            v = _val(n.operand)
+            if isinstance(n.op, ast.USub):
+                return -v
+            if isinstance(n.op, ast.UAdd):
+                return v
+            raise ValueError("不支持的一元运算")
         if isinstance(n, ast.BinOp):
             a, b = _val(n.left), _val(n.right)
             if isinstance(n.op, ast.Add):
@@ -156,6 +190,18 @@ def _eval_expr(expr: str, returns: dict[str, list[dict]]) -> float:
             raise ValueError("不支持的运算符")
         if isinstance(n, ast.Attribute):
             return _walk_env(returns, _path_of(n))
+        if isinstance(n, ast.Subscript):
+            # 只接受 `base[数字]`（`_DOT_INDEX` 换出来的数组下标）；
+            # 其它下标形式（变量、切片）一律拒绝
+            base = n.value
+            idx = n.slice
+            if (isinstance(idx, ast.Constant) and isinstance(idx.value, int)
+                    and not isinstance(idx.value, bool)
+                    and isinstance(base, (ast.Attribute, ast.Name))):
+                got = _val(base)
+                if isinstance(got, (list, tuple)) and 0 <= idx.value < len(got):
+                    return got[idx.value]
+            raise ValueError("不支持的下标表达式")
         raise ValueError(f"不允许的表达式成分 {type(n).__name__}")
     return _val(tree)
 
@@ -171,9 +217,19 @@ def _walk_env(returns: dict, path: str) -> Any:
 
 def _path_of(node) -> str:
     parts: list[str] = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
+    while True:
+        if isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        elif (isinstance(node, ast.Subscript)
+              and isinstance(node.slice, ast.Constant)
+              and isinstance(node.slice.value, int)
+              and not isinstance(node.slice.value, bool)):
+            # `bars[0].close`（`_DOT_INDEX` 从 `bars.0.close` 换出来的）→ 路径段 "0"
+            parts.append(str(node.slice.value))
+            node = node.value
+        else:
+            break
     if not isinstance(node, ast.Name):
         raise ValueError("表达式路径必须以工具名开头")
     parts.append(node.id)
@@ -194,7 +250,12 @@ def check(claims: list[Claim], returns: dict[str, list[dict]]) -> list[Mismatch]
             out.append(Mismatch(sentence="", claim=c, actual=None, reason="path_missing"))
             continue
         actual = float(actual)
-        if abs(c.value - actual) / max(1e-6, abs(actual)) > 1e-6:
+        # 声称的位数比实际值的有效位数更多 → 模型编了一个它没见过的数（如 32.943 对 32.94）。
+        actual_decimals = len(repr(actual).split(".", 1)[1]) if "." in repr(actual) else 0
+        if c.shown_decimals > actual_decimals + 2:
+            out.append(Mismatch(sentence="", claim=c, actual=actual, reason="value_differs"))
+            continue
+        if abs(c.value - actual) > _rounding_tolerance(c.shown_decimals) + abs(actual) * 1e-12:
             out.append(Mismatch(sentence="", claim=c, actual=actual, reason="value_differs"))
     return out
 

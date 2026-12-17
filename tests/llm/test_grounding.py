@@ -16,12 +16,44 @@ def test_display_precision():
     assert not check(c("32.9（get_quote.data.price）"), {"get_quote": [{"data": {"price": 32.90}}]})
 
 
-def test_precision_mismatch():
-    assert check(c("32.9（get_quote.data.price）"), {"get_quote": [{"data": {"price": 32.94}}]})[0].reason == "value_differs"
+def test_display_rounding_is_not_a_mismatch():
+    """`32.9` 对 `32.94` 是**正确的四舍五入**，不能算错。
+
+    原实现用 `1e-6` 相对容差，把这类正确引用判成 `value_differs`，整句被换成
+    「数据校验失败，请查网页。」生产实测 2026-12-17：当天 150 次校验失败绝大多数
+    是这个形状（声明 1.8 / 真值 1.7987720417222 等），31 条推送里 9 条（29%）
+    带着占位句，而模型说的数本身没错。
+    """
+    assert not check(c("32.9（get_quote.data.price）"), {"get_quote": [{"data": {"price": 32.94}}]})
+
+
+def test_production_rounding_shapes_are_accepted():
+    """按当天真实被判错的样本逐条回核：全部应当通过。"""
+    for claim, actual in (("1.8", 1.7987720417222), ("2.05", 2.0503640671751),
+                          ("2.097", 2.0970615195697), ("4.31", 4.311385751829),
+                          ("0.7", 0.69624472261314), ("-0.69", -0.69075451647184),
+                          ("0.54", 0.53913801720563), ("1.9", 1.8998726415714)):
+        assert not check(c(f"{claim}（get_sector_rotation.data.chg）"),
+                         {"get_sector_rotation": [{"data": {"chg": actual}}]}), claim
+
+
+def test_hallucinated_numbers_are_still_rejected():
+    """容差只放宽到「按展示位数的四舍五入」，编造/串票的数字仍然必须打回。"""
+    for claim, actual in (("12.76", 30.89), ("2.72", 1.71), ("7.86", 28.87),
+                          ("7.92", 28.32), ("56", 22), ("2.97", 2.01)):
+        bad = check(c(f"{claim}（get_quote.data.price）"),
+                    {"get_quote": [{"data": {"price": actual}}]})
+        assert bad and bad[0].reason == "value_differs", (claim, actual)
+
+
+def test_more_decimals_than_the_tool_returned_is_rejected():
+    """模型比工具还精确 = 引用的是别处的数，不能算一致。"""
+    bad = check(c("32.943（get_quote.data.price）"), {"get_quote": [{"data": {"price": 32.94}}]})
+    assert bad and bad[0].reason == "value_differs"
 
 
 def test_truncation_style_mismatch():
-    """32.99 展示两位对 33.00：等长截断会误判一致，相对误差不会。"""
+    """32.99 展示两位对 33.00：等长截断会误判一致，展示位数容差不会。"""
     bad = check(c("32.99（get_quote.data.price）"), {"get_quote": [{"data": {"price": 33.00}}]})
     assert bad and bad[0].reason == "value_differs"
 
@@ -40,6 +72,18 @@ def test_computed_expression():
 
 def test_computed_expression_uses_cjk_operators():
     assert not check(c("2（计算: 1 × 2）"), RET)
+
+
+def test_expression_with_negative_literal():
+    """计算式里的负数字面量不能被 AST 白名单拒掉（2026-12-17 实测 20 条 path_missing）。"""
+    assert not check(c("-3.2（计算: -1.5 + -1.7）"), {"x": [{}]})
+    assert not check(c("-3.2（计算: 0 - 3.2）"), {"x": [{}]})
+
+
+def test_expression_with_dot_index_path():
+    """提示词教模型写 `get_kline.data.bars.0.close`，计算式里这种写法也要能算。"""
+    ret = {"get_kline": [{"data": {"bars": [{"close": 11.16}]}}]}
+    assert not check(c("0.16（计算: get_kline.data.bars.0.close - 11.0）"), ret)
 
 
 def test_expression_rejects_arbitrary_code():
@@ -84,19 +128,19 @@ async def test_enforce_rewrites_once():
 
     async def rewrite(text, bad):
         calls.append(len(bad))
-        return "32.94（get_quote.data.price）"
+        return "30.89（get_quote.data.price）"
 
-    out = await grounding.enforce("32.9（get_quote.data.price）",
-                                  {"get_quote": [{"data": {"price": 32.94}}]}, rewrite)
-    assert calls == [1] and out.failed is False and "32.94" in out.text
+    out = await grounding.enforce("12.76（get_quote.data.price）",
+                                  {"get_quote": [{"data": {"price": 30.89}}]}, rewrite)
+    assert calls == [1] and out.failed is False and "30.89" in out.text
 
 
 async def test_enforce_falls_back_after_second_mismatch():
     async def rewrite(text, bad):
         return text                                    # 重写无效
 
-    out = await grounding.enforce("32.9（get_quote.data.price）",
-                                  {"get_quote": [{"data": {"price": 32.94}}]}, rewrite)
+    out = await grounding.enforce("12.76（get_quote.data.price）",
+                                  {"get_quote": [{"data": {"price": 30.89}}]}, rewrite)
     assert out.failed is True and "数据校验失败，请查网页" in out.text
 
 

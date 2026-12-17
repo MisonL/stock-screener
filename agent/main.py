@@ -662,11 +662,12 @@ class AgentMain:
     def _group_critical(self, group) -> bool:
         """这组事件里有没有**极端行情**（显著度 >= `salience_critical`）。
 
-        与 `agent/loop.py::_is_critical` 同一判据——那里判的是单事件便签
-        （`trigger.events[0]`），这里判的是**整组**：组内任何一条拿得到
-        `channel_b_critical_extra`，闸门就必须放行。组内第一条被
-        `agent_note` 按 `critical=True` 收账、其余走正常额度，
-        推送侧的真实行为就是这样的（`_finalize` 只按首条判定）。
+        与 `agent/loop.py::_is_critical` 同一判据。口径差异要说清楚：
+        推送侧（`_finalize`）只按 `trigger.events[0]` 一条判 critical，
+        这里按**整组**判——组内任何一条够极端就放行。偏宽是故意的：
+        闸门多放一组，代价是多花一个注定被丢的回合；闸门错拦一组，
+        代价是极端行情一条不落地重演（2026-11-27「涨停破 250」正是这样丢的）。
+        宁可多花，不可漏发。
 
         读不到配置时返回 False（保守）：宁可多跑几个被丢的回合，
         也不能因为配置读失败把极端行情压掉。

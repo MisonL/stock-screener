@@ -1,6 +1,6 @@
 {
   "name": "stock-screener-web",
-  "version": "0.2.246",
+  "version": "0.2.247",
   "private": true,
   "type": "module",
   "scripts": {

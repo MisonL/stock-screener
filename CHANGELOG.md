@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+## [0.2.246] - 2026-12-17
+
 ### 修复：agent 进程在收盘写锁高峰崩溃（2026-12-16 15:05 生产实测）
 
 `agent` 容器在 15:05:09 抛 `sqlite3.OperationalError: database is locked` 退出、

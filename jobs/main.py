@@ -667,7 +667,8 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # `/api/status` 照旧显示绿——「自检挂了」恰恰是最没人知道的那种坏。
         # 同文件的 disk/cleanup/archive/backup 都有 try + 告警，只有这里漏了。
         try:
-            result = self_check(cfg, conn, clock, reg=reg)
+            reasons: dict[str, str] = {}
+            result = self_check(cfg, conn, clock, reg=reg, reasons=reasons)
         except Exception:                   # noqa: BLE001 —— 自检失败不能把调度搞挂
             log.warning("自检执行失败", exc_info=True)
             if dispatcher is not None:
@@ -686,7 +687,11 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                     (clock.now().isoformat(), _json(detail)),
                 )
         if not all(result.values()) and dispatcher is not None:
-            failed = ",".join(k for k, v in result.items() if not v)
+            # **告警要说清为什么**（v0.2.252）：`自检失败：llm` 背后是三件处置完全不同的事
+            # （`HTTP 401` 换密钥、`HTTP 429` 是额度、`ConnectTimeout` 才是链路），
+            # 而 `push_log` 是唯一活得比容器久的地方——进程日志随重建清空（v0.2.240 教训）。
+            failed = ",".join(f"{k}({reasons[k]})" if reasons.get(k) else k
+                              for k, v in result.items() if not v)
             with _write_lock(loops):
                 dispatcher.alert("self_check", f"自检失败：{failed}", "P1")
 
@@ -918,49 +923,79 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
     return sched, state
 
 
-def self_check(cfg, conn, clock, reg=None, http=None) -> dict[str, bool]:
-    """08:55 自检四项：上游快照 / ntfy / 池子 / LLM。键固定，心跳与告警共用这一份。"""
+def self_check(cfg, conn, clock, reg=None, http=None, reasons=None) -> dict[str, bool]:
+    """08:55 自检四项：上游快照 / ntfy / 池子 / LLM。键固定，心跳与告警共用这一份。
+
+    `reasons`（可选）：失败项的原因写进来（`{"llm": "HTTP 401"}`），供告警文案用。
+    2026-12-16 08:55:10 那条 P1「自检失败：llm」就是这个信息缺口：异常被下面的
+    `except` 吞成 False、进程日志又随容器重建清空，事后只能靠「告警正好落在
+    第 10 秒」反推是探针超时——401（密钥）、429（额度）、超时三件事处置完全不同。
+    """
     out = {"upstream": False, "ntfy": False, "pool": False, "llm": False}
+    why = reasons if reasons is not None else {}
+
+    def _fail(key: str, reason: str) -> None:
+        out[key] = False
+        why[key] = reason
+
     try:
         if reg is not None:
             quotes, _ = reg.snapshot(["sh000001"])
             out["upstream"] = bool(quotes)
-    except Exception:                              # noqa: BLE001
-        out["upstream"] = False
+    except Exception as exc:                       # noqa: BLE001
+        _fail("upstream", type(exc).__name__)
     try:
         import httpx
 
         resp = httpx.get(f"{cfg.notify.ntfy_url}/v1/health", timeout=10,
                     trust_env=not _direct_http())
         out["ntfy"] = resp.status_code == 200 and (resp.json() or {}).get("healthy") is True
-    except Exception:                              # noqa: BLE001
-        out["ntfy"] = False
+        if not out["ntfy"] and resp.status_code != 200:
+            _fail("ntfy", f"HTTP {resp.status_code}")
+    except Exception as exc:                       # noqa: BLE001
+        _fail("ntfy", type(exc).__name__)
     try:
         cal = TradingCalendar(conn)
         prev = cal.prev(clock.today())
         out["pool"] = conn.execute(
             "SELECT 1 FROM pool WHERE trade_date = ? LIMIT 1", (prev,)).fetchone() is not None
-    except Exception:                              # noqa: BLE001
-        out["pool"] = False
+        if not out["pool"]:
+            _fail("pool", f"{prev} 无池子")
+    except Exception as exc:                       # noqa: BLE001
+        _fail("pool", type(exc).__name__)
     try:
-        out["llm"] = _llm_probe(cfg)
-    except Exception:                              # noqa: BLE001
-        out["llm"] = False
+        out["llm"] = _llm_probe(cfg, reasons=why)
+    except Exception as exc:                       # noqa: BLE001
+        _fail("llm", type(exc).__name__)
     return out
 
 
-def _llm_probe(cfg) -> bool:                       # pragma: no cover - 网络，单独单测
+#: LLM 自检探针的默认超时（秒）。
+#:
+#: **不能给 10 秒**：`config/llm.yaml` 记着同一站点的实测——中转站繁忙时段单次
+#: 调用 23–31 秒（连只回 1 个 token 的也是，网关排队），真回合因此配的是
+#: `agent_call_s: 0`（不设上限）+ 3 次重试。探针用 10 秒硬超时等于拿比业务
+#: 更严的尺子去量业务：2026-12-16 08:55:00 起第 10 秒推的那条 P1
+#: 「自检失败：llm」就是探针自己的 `timeout=10`，而 09:17:12 起当天 589 次
+#: 调用全部正常。站点显式配了正数的 `agent_call_s` 时按配置走（同一个口径）。
+LLM_PROBE_TIMEOUT_S = 45
+
+
+def _llm_probe(cfg, timeout_s: float | None = None,
+               reasons: dict | None = None) -> bool:   # pragma: no cover - 网络，单独单测
     """发一次最小补全，判断 LLM 链路是否可用。
 
-    三条口径（每条都对应一次真实误判）：
+    四条口径（每条都对应一次真实误判）：
 
     1. **url 从 yaml 或环境变量取**：`config/llm.env` 这个文件从来就不存在
-        （密钥在 `~/.config/stock-screener/llm.env`，由 compose `env_file` 注入成
-        环境变量）。旧实现读那个路径永远读不到 → `llm` 恒 False → 每天 08:55
-        误报 P1，把真故障淹掉。
+       （密钥在 `~/.config/stock-screener/llm.env`，由 compose `env_file` 注入成
+       环境变量）。旧实现读那个路径永远读不到 → `llm` 恒 False → 每天 08:55
+       误报 P1，把真故障淹掉。
     2. **必须带密钥**：不带 Authorization 时服务端返 401。
     3. **401/403 是故障，不是健康**：旧判据 `status_code < 500` 把鉴权失败当正常，
-        密钥过期时自检照样报绿——最该告警的情况恰好不告警。
+       密钥过期时自检照样报绿——最该告警的情况恰好不告警。
+    4. **超时按业务口径**（v0.2.252）：见 `LLM_PROBE_TIMEOUT_S`。失败时往
+       `reasons["llm"]` 写一行原因（异常类名或 `HTTP <status>`），写进告警正文。
     """
     import os
 
@@ -972,6 +1007,8 @@ def _llm_probe(cfg) -> bool:                       # pragma: no cover - 网络�
     url = (os.environ.get("LLM_BASE_URL")
             or getattr(getattr(cfg, "llm", None), "base_url", None) or "").strip()
     if not url:
+        if reasons is not None:
+            reasons["llm"] = "未配置 LLM_BASE_URL"
         return False
     key_env = str(getattr(getattr(cfg, "llm", None), "api_key_env", "") or "LLM_API_KEY")
     api_key = os.environ.get("LLM_API_KEY") or os.environ.get(key_env, "")
@@ -982,8 +1019,15 @@ def _llm_probe(cfg) -> bool:                       # pragma: no cover - 网络�
     model = (os.environ.get("LLM_MODEL")
                 or getattr(getattr(cfg, "llm", None), "model", None) or "").strip()
     if not model:
+        if reasons is not None:
+            reasons["llm"] = "未配置模型名"
         return False
-    resp = httpx.post(f"{url.rstrip('/')}/chat/completions", timeout=10,
+    if timeout_s is None:
+        configured = float(getattr(getattr(getattr(cfg, "llm", None), "timeouts", None),
+                                   "agent_call_s", 0) or 0)
+        timeout_s = configured if configured > 0 else LLM_PROBE_TIMEOUT_S
+    try:
+        resp = httpx.post(f"{url.rstrip('/')}/chat/completions", timeout=timeout_s,
                 trust_env=not _direct_http(),
                         headers=headers,
                         json={"model": model, "messages": [{"role": "user", "content": "ping"}],
@@ -993,9 +1037,19 @@ def _llm_probe(cfg) -> bool:                       # pragma: no cover - 网络�
                             # 而 09:17 的第一个回合就成功了——是探针自己在误报。
                             # 探针只关心"链路通不通"，多出这几十个 token 的预扣可以忽略。
                             "max_tokens": 64})
+    except Exception as exc:                       # noqa: BLE001
+        if reasons is not None:
+            reasons["llm"] = type(exc).__name__
+        return False
     # 4xx 一律不算健康：401/403 是密钥问题，404/400 是路径或参数问题，
     # 这些正是自检该报出来的；只有 2xx/3xx 才说明链路通。
-    return resp.status_code < 400
+    if resp.status_code >= 400:
+        if reasons is not None:
+            reasons["llm"] = f"HTTP {resp.status_code}"
+        return False
+    return True
+
+
 
 
 def _install_stack_dump() -> None:                  # pragma: no cover - 排障用

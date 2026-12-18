@@ -459,6 +459,37 @@ def test_self_check_llm_reads_env_not_missing_file(env, monkeypatch):
     assert out["llm"] is True
 
 
+def test_self_check_alert_names_the_reason(env, monkeypatch):
+    """「自检失败：llm」必须说清为什么失败——否则事后无从复盘。
+
+    生产实测 2026-12-16 08:55:10 那条 P1：正文只有 `自检失败：llm`，异常被
+    `self_check` 吞掉、进程日志又随容器重建清空（v0.2.240 同一教训），
+    现在只能靠「告警正好落在第 10 秒」反推出是探针超时。401（密钥过期）、
+    429（额度耗尽）、连接超时三件事的处置完全不同，一条不带原因的 P1
+    等于把选择丢回给用户。
+    """
+    import httpx
+
+    def boom(url, **kw):
+        raise httpx.ConnectTimeout("connect timeout")
+
+    monkeypatch.setattr(httpx, "post", boom)
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _OkResp())
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1")
+
+    {j.id: j for j in env.sched.get_jobs()}["self_check"].func()
+    texts = [t for k, t, _lv in env.disp.alerts if k == "self_check"]
+    assert texts, f"自检失败没有告警：{env.disp.alerts}"
+    assert "ConnectTimeout" in texts[-1], f"告警只说失败了、没说为什么：{texts[-1]!r}"
+
+
+class _OkResp:
+    status_code = 200
+
+    def json(self):
+        return {"healthy": True}
+
+
 def test_logging_does_not_spew_httpx_urls():
     """httpx 的 INFO 会把每个请求的完整 URL 写进日志（含几百个股票代码）。
 

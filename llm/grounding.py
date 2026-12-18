@@ -11,28 +11,71 @@
 3. **表达式绝不用 `eval`**：模型输出是不受信输入，走 AST 白名单。
 4. **「无出处数字」扫描要先剔除标记/代码/日期**：否则「9:35 的 600519 现价 32.90（…）」
    会报出三个假阳性。
+5. **同一条出处可能对应本轮多个信封**：一轮里多次调 `get_quote`（多标的一起看）时，
+   `tool_returns` 里同名工具是**列表**，只认最后一个会把引用前面那只票的数字判成错
+   （2026-12-18：当天 15 条带出处的推送 10 条被换成占位句，53 次
+   `value_differs|get_quote|data`）。校验口径是「能在本轮任一信封里按路径查到」；
+   计算式则按**同一信封内一致**取值，禁止跨票混算。百分比还要按数值尺度兼容：
+   `-4.07%（计算: (price-prev)/prev）` 的算式得的是小数，展示成百分比是正常写法。
 """
 from __future__ import annotations
 
 import ast
+import itertools
 import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Literal
 
 # 数字 + 出处标记。**必须支持负号与百分号**：模型会引用「-3.2%」。
-_MARK = re.compile(r"(-?\d+(?:\.\d+)?)\s*%?\s*[（(]\s*(\w+)\.([\w.\[\]]+)\s*[）)]")
-_CALC = re.compile(r"(-?\d+(?:\.\d+)?)\s*%?\s*[（(]\s*计算[:：]\s*([^）)]+)[）)]")
+# 第二个捕获组是 `%`：计算式可能返回小数而模型展示成百分比，校验时按 /100 兼容。
+_MARK = re.compile(r"(-?\d+(?:\.\d+)?)\s*(%?)\s*[（(]\s*(\w+)\.([\w.\[\]]+)\s*[）)]")
+# 计算式只匹配到**开头**：式子体用括号深度配平去取（见 `_calc_spans`）。
+# 用 `[^）)]+` 整段抓会在第一个右括号截断——`(price - prev) / prev` 变成
+# `(price - prev`，AST 解析失败 → path_missing（2026-12-18 的 `计算式(长度 49)` 样本）。
+_CALC_HEAD = re.compile(r"(-?\d+(?:\.\d+)?)\s*(%?)\s*[（(]\s*计算[:：]\s*")
+
+_OPEN_PARENTS, _CLOSE_PARENTS = "（(", "）)"
 
 _SENT_SPLIT = re.compile(r"(?<=[。！？!?\n])")
 # 剔除假阳性：出处标记整体、6 位代码、日期、时刻、百分比本身不单独算数字
 _NOISE = (
-    _MARK, _CALC,
+    _MARK,
     re.compile(r"\b\d{6}\b"),                       # 600519
     re.compile(r"\d{4}-\d{2}-\d{2}"),               # 2026-11-06
     re.compile(r"\b\d{8}\b"),                       # 20261030
     re.compile(r"\b\d{1,2}[:：]\d{2}\b"),           # 9:35
 )
 _ANY_NUM = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _calc_spans(text: str) -> list[tuple[int, int, re.Match]]:
+    """`(起, 止, match)`：`止` 指向闭合括号之后一位；未配平的标记整个丢弃。
+
+    半角/全角括号**一起**计深度：模型外面用全角 `（计算: …）`、里面用半角
+    `(a - b)`，只按标记那种括号配平会在内层右括号停下。
+    """
+    spans: list[tuple[int, int, re.Match]] = []
+    for m in _CALC_HEAD.finditer(text):
+        depth = 1
+        for i in range(m.end(), len(text)):
+            ch = text[i]
+            if ch in _OPEN_PARENTS:
+                depth += 1
+            elif ch in _CLOSE_PARENTS:
+                depth -= 1
+                if depth == 0:
+                    spans.append((m.start(), i + 1, m))
+                    break
+    return spans
+
+
+def _mask(text: str, spans: list[tuple[int, int, re.Match]]) -> str:
+    """把 spans 覆盖的字符换成等长空格（保留其余位置的偏移）。"""
+    chars = list(text)
+    for start, end, _m in spans:
+        chars[start:end] = " " * (end - start)
+    return "".join(chars)
+
 
 _ALLOWED_NODES = (ast.Expression, ast.BinOp, ast.Constant, ast.Name, ast.Load,
                   ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Attribute, ast.Subscript,
@@ -56,6 +99,7 @@ class Claim:
     tool: str
     path: str | None = None          # 直接引用
     expr: str | None = None          # 计算表达式
+    pct: bool = False                # 展示时带了 %
 
 
 @dataclass
@@ -94,17 +138,22 @@ def extract(text: str) -> tuple[list[Claim], list[str]]:
     claims: list[Claim] = []
     for m in _MARK.finditer(text or ""):
         claims.append(Claim(value=float(m.group(1)), shown_decimals=_decimals(m.group(1)),
-                            tool=m.group(2), path=m.group(3)))
-    for m in _CALC.finditer(text or ""):
+                            tool=m.group(3), path=m.group(4), pct=bool(m.group(2))))
+    for _start, _end, m in _calc_spans(text or ""):
+        expr = (text or "")[m.end():_end - 1].strip()
+        if not expr:
+            continue
         claims.append(Claim(value=float(m.group(1)), shown_decimals=_decimals(m.group(1)),
-                            tool="", path=None, expr=m.group(2).strip()))
+                            tool="", path=None, expr=expr, pct=bool(m.group(2))))
 
     ungrounded: list[str] = []
     for raw in _SENT_SPLIT.split(text or ""):
         sent = raw.strip()
         if not sent:
             continue
-        stripped = sent
+        # 先把句内的计算式整段抹成空格（`_MARK` 只护得住无括号的路径标记），
+        # 再跑常规噪声模式
+        stripped = _mask(sent, _calc_spans(sent))
         for pat in _NOISE:
             stripped = pat.sub(" ", stripped)
         if _ANY_NUM.search(stripped):
@@ -148,23 +197,74 @@ def _row_by_key(rows: Any, key: str) -> Any:
     return hits[0]
 
 
-def _resolve(claim: Claim, returns: dict[str, list[dict]]) -> Any:
+def _resolve(claim: Claim, returns: dict[str, list[dict]]) -> list[Any]:
+    """该工具**本轮每一次**返回里按路径取到的值，取不到的跳过。
+
+    出处标记只写「工具的某个字段」，不写是哪一个标的；多标的回合里 `get_quote`
+    有多个信封，只认最后一个会把前面那只票的正确引用判成 `value_differs`
+    （2026-12-18 单日 53 次）。所以口径是「本轮任一信封能查到」。
+    """
     envs = returns.get(claim.tool) or []
     if not envs:
         raise KeyError("no_return")
-    last = envs[-1]
-    return _walk(last, claim.path or "")
+    values: list[Any] = []
+    for env in envs:
+        try:
+            values.append(_walk(env, claim.path or ""))
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+    if not values:
+        raise KeyError("path_missing")
+    return values
 
 
 # ---- 表达式（AST 白名单，绝不 eval） ---------------------------------------
 
-def _eval_expr(expr: str, returns: dict[str, list[dict]]) -> float:
+#: 多信封组合求值的上限：超过就退回「各工具取最后一个信封」，不放开穷举规模。
+_MAX_EXPR_VIEWS = 64
+
+
+def _expr_tree(expr: str):
     src = expr.replace("×", "*").replace("÷", "/").replace("＋", "+").replace("－", "-")
     src = _DOT_INDEX.sub(r"[\1]", src)
     tree = ast.parse(src, mode="eval")
     for node in ast.walk(tree):
         if not isinstance(node, _ALLOWED_NODES):
             raise ValueError(f"不允许的表达式节点 {type(node).__name__}")
+    return tree
+
+
+def _expr_tools(tree, returns: dict[str, list[dict]]) -> list[str]:
+    """表达式引用到的、本轮确实有返回的工具名（按出现顺序去重）。"""
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in returns and node.id not in names:
+            names.append(node.id)
+    return names
+
+
+def _views(returns: dict[str, list[dict]], tools: list[str]):
+    """把 `tools` 各自钉到某一个信封，枚举出所有一致的取值组合。
+
+    同一个工具在式子里出现多次（`price - prev_close`）时始终用同一个信封，
+    这样计算式不会跨标的混算。组合数超过 `_MAX_EXPR_VIEWS` 时只给最后一个信封
+    的视图（旧行为），不让穷举规模随信封数相乘失控。
+    """
+    lists = [returns[t] for t in tools]
+    total = 1
+    for envs in lists:
+        total *= max(1, len(envs))
+    if total > _MAX_EXPR_VIEWS:
+        yield returns
+        return
+    for combo in itertools.product(*[range(len(envs)) for envs in lists]):
+        view = dict(returns)
+        for tool, idx in zip(tools, combo):
+            view[tool] = [returns[tool][idx]]
+        yield view
+
+
+def _eval_tree(tree, returns: dict[str, list[dict]]) -> float:
     def _val(n):
         if isinstance(n, ast.Expression):
             return _val(n.body)
@@ -207,7 +307,11 @@ def _eval_expr(expr: str, returns: dict[str, list[dict]]) -> float:
 
 
 def _walk_env(returns: dict, path: str) -> Any:
-    """表达式里的 `get_quote.data.price`：先按工具名取**本轮最近一次**信封，再走剩余路径。"""
+    """表达式里的 `get_quote.data.price`：按工具名取信封，再走剩余路径。
+
+    表达式在 `_views` 枚举出的视图里求值，视图已把每个工具钉成**单个**信封；
+    单信封输入下取 `[-1]` 就是取那一个。
+    """
     tool, _, rest = path.partition(".")
     envs = returns.get(tool) or []
     if not envs:
@@ -238,25 +342,60 @@ def _path_of(node) -> str:
 
 # ---- 校验 -----------------------------------------------------------------
 
+def _actuals(claim: Claim, returns: dict[str, list[dict]]) -> list[Any]:
+    """这条出处在**本轮所有可能取值**下的候选真值（任一命中即算有出处）。"""
+    if claim.expr:
+        tree = _expr_tree(claim.expr)
+        values: list[Any] = []
+        for view in _views(returns, _expr_tools(tree, returns)):
+            try:
+                values.append(_eval_tree(tree, view))
+            except (KeyError, IndexError, ValueError, TypeError, ArithmeticError):
+                continue
+        if not values:
+            raise KeyError("expr")
+        return values
+    return _resolve(claim, returns)
+
+
+def _matches(claim: Claim, actual: float) -> bool:
+    """按「展示位数的四舍五入」比对；带 % 的声明额外兼容小数尺度。"""
+    actual_decimals = len(repr(actual).split(".", 1)[1]) if "." in repr(actual) else 0
+    # 声称的位数比实际值的有效位数更多 → 模型编了一个它没见过的数（如 32.943 对 32.94）。
+    if claim.shown_decimals > actual_decimals + 2:
+        return False
+    tol = _rounding_tolerance(claim.shown_decimals)
+    if abs(claim.value - actual) <= tol + abs(actual) * 1e-12:
+        return True
+    if claim.pct:
+        # `-4.07%（计算: (price-prev)/prev）`：算式得的是小数，展示成百分比是正常写法
+        scaled = claim.value / 100.0
+        if abs(scaled - actual) <= tol / 100.0 + abs(actual) * 1e-12:
+            return True
+    return False
+
+
 def check(claims: list[Claim], returns: dict[str, list[dict]]) -> list[Mismatch]:
     out: list[Mismatch] = []
     for c in claims:
         try:
-            actual = _eval_expr(c.expr, returns) if c.expr else _resolve(c, returns)
+            raw = _actuals(c, returns)
         except (KeyError, IndexError, ValueError, TypeError, SyntaxError, ArithmeticError):
             out.append(Mismatch(sentence="", claim=c, actual=None, reason="path_missing"))
             continue
-        if isinstance(actual, bool) or not isinstance(actual, (int, float)):
+        nums = [float(a) for a in raw
+                if isinstance(a, (int, float)) and not isinstance(a, bool)]
+        if not nums:
             out.append(Mismatch(sentence="", claim=c, actual=None, reason="path_missing"))
             continue
-        actual = float(actual)
-        # 声称的位数比实际值的有效位数更多 → 模型编了一个它没见过的数（如 32.943 对 32.94）。
-        actual_decimals = len(repr(actual).split(".", 1)[1]) if "." in repr(actual) else 0
-        if c.shown_decimals > actual_decimals + 2:
-            out.append(Mismatch(sentence="", claim=c, actual=actual, reason="value_differs"))
+        if any(_matches(c, v) for v in nums):
             continue
-        if abs(c.value - actual) > _rounding_tolerance(c.shown_decimals) + abs(actual) * 1e-12:
-            out.append(Mismatch(sentence="", claim=c, actual=actual, reason="value_differs"))
+        # 重写提示要能说「实际是 X」：百分比声明按两种尺度里更接近的那个挑
+        def _dist(v: float) -> float:
+            d = abs(c.value - v)
+            return min(d, abs(c.value / 100.0 - v)) if c.pct else d
+        out.append(Mismatch(sentence="", claim=c, actual=min(nums, key=_dist),
+                            reason="value_differs"))
     return out
 
 

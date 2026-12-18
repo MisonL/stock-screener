@@ -159,11 +159,105 @@ async def test_enforce_ok_passes_through_without_rewrite():
 async def test_enforce_is_async():
     assert inspect.iscoroutinefunction(grounding.enforce)
 
-def test_uses_this_turn_last_return():
-    """口径：取该工具**本轮最近一次**返回（模型引用的是最新数据）。"""
+def test_claims_match_any_envelope_from_this_turn():
+    """口径：这条出处能在本轮**任一**信封里按路径查到，就算有出处。
+
+    原实现只认该工具最后一个信封（`envs[-1]`）。一轮里多次调 `get_quote`
+    （多标的一起看）时，引用前面那只票的价必被判 `value_differs`。
+    生产实测 2026-12-18：当天 15 条带出处的推送 10 条（67%）被换成占位句，
+    `grounding.miss.20261218` 里 `value_differs|get_quote|data` 53 次，
+    日志样本全是同路径跨票（27.76 对 202.61）。
+    """
     returns = {"get_quote": [{"data": {"price": 1.0}}, {"data": {"price": 2.0}}]}
     assert not check(c("2（get_quote.data.price）"), returns)
-    assert check(c("1（get_quote.data.price）"), returns)
+    assert not check(c("1（get_quote.data.price）"), returns)
+    assert check(c("3（get_quote.data.price）"), returns)[0].reason == "value_differs"
+
+
+def test_multi_stock_quote_citations_pass():
+    """多标的回合：同一路径在每只票的信封里都有，任意一只的价都算有出处。"""
+    returns = {"get_quote": [
+        {"data": {"code": "sh600519", "price": 27.76}},
+        {"data": {"code": "sz000001", "price": 11.11}},
+        {"data": {"code": "sh601318", "price": 202.61}}]}
+    assert not check(c("27.76（get_quote.data.price）"), returns)
+    assert not check(c("11.11（get_quote.data.price）"), returns)
+    assert not check(c("202.61（get_quote.data.price）"), returns)
+
+
+def test_multi_envelope_rejects_a_number_from_nowhere():
+    returns = {"get_quote": [{"data": {"price": 1.0}}, {"data": {"price": 2.0}}]}
+    bad = check(c("9.9（get_quote.data.price）"), returns)
+    assert bad and bad[0].reason == "value_differs"
+
+
+def test_multi_envelope_expression_is_evaluated_per_envelope():
+    """计算式按**同一只票**的信封一致取值，不能拿最后一只票的字段混算。"""
+    returns = {"get_quote": [
+        {"data": {"price": 13.16, "prev_close": 13.76}},
+        {"data": {"price": 26.68, "prev_close": 26.0}}]}
+    assert not check(c("-0.6（计算: get_quote.data.price - get_quote.data.prev_close）"), returns)
+    assert not check(c("0.68（计算: get_quote.data.price - get_quote.data.prev_close）"), returns)
+    bad = check(c("-12.84（计算: get_quote.data.price - get_quote.data.prev_close）"), returns)
+    assert bad and bad[0].reason == "value_differs"
+
+
+def test_multi_envelope_expression_with_two_tools():
+    returns = {
+        "get_quote": [{"data": {"price": 10.0}}, {"data": {"price": 20.0}}],
+        "get_pattern": [{"data": {"box_high": 12.0}}],
+    }
+    assert not check(c("2（计算: get_pattern.data.box_high - get_quote.data.price）"), returns)
+    assert not check(c("-8（计算: get_pattern.data.box_high - get_quote.data.price）"), returns)
+    bad = check(c("5（计算: get_pattern.data.box_high - get_quote.data.price）"), returns)
+    assert bad and bad[0].reason == "value_differs"
+
+
+def test_percent_calculation_matches_ratio_scale():
+    """「-4.07%（计算: (price-prev)/prev）」：算式得小数、展示成百分比是正常写法。
+
+    生产实测 2026-12-18 14:04：声明值 -4.07 对真值 -0.04069767441860472，
+    整句被换成占位句，而模型说的数本身没错。
+    """
+    ret = {"get_quote": [{"data": {"price": 68.4, "prev_close": 71.3}}]}
+    assert not check(c("-4.07%（计算: (get_quote.data.price - get_quote.data.prev_close) "
+                       "/ get_quote.data.prev_close）"), ret)
+
+
+def test_percent_claim_can_cite_a_ratio_field():
+    ret = {"get_quote": [{"data": {"turnover_rate": 0.0239}}]}
+    assert not check(c("2.39%（get_quote.data.turnover_rate）"), ret)
+    bad = check(c("9.99%（get_quote.data.turnover_rate）"), ret)
+    assert bad and bad[0].reason == "value_differs"
+
+
+def test_percent_relaxation_does_not_accept_a_wrong_number():
+    ret = {"get_quote": [{"data": {"price": 27.76}}]}
+    bad = check(c("2.39%（get_quote.data.price）"), ret)
+    assert bad and bad[0].reason == "value_differs"
+
+
+def test_calc_expression_with_parentheses_is_not_truncated():
+    """计算式里带括号时不能在第一个右括号处截断。
+
+    旧 `_CALC` 用 `[^）)]+` 抓式子：`(price - prev) / prev` 被抓成
+    `(price - prev`，AST 解析 SyntaxError → path_missing。生产实测 2026-12-18
+    有 17 条 `path_missing` 的计算式，长度 49 的样本正是这条被截断的形状
+    （`(get_quote.data.price - get_quote.data.prev_close` 恰好 49 字符）。
+    """
+    ret = {"get_quote": [{"data": {"price": 68.4, "prev_close": 71.3}}]}
+    text = ("跌 -4.07%（计算: (get_quote.data.price - get_quote.data.prev_close) "
+            "/ get_quote.data.prev_close）")
+    claims, ungrounded = extract(text)
+    assert len(claims) == 1 and claims[0].expr.endswith("prev_close")
+    assert not check(claims, ret)
+    assert ungrounded == [], "带括号的计算式整体是出处标记，不应再被当成无出处数字"
+
+
+def test_nested_calc_expression_evaluates():
+    ret = {"get_quote": [{"data": {"price": 10.0, "prev_close": 8.0}}]}
+    assert not check(c("25（计算: (get_quote.data.price - get_quote.data.prev_close) "
+                       "/ get_quote.data.prev_close * 100）"), ret)
 
 
 def test_kline_real_path_is_data_bars():

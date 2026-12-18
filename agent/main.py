@@ -544,15 +544,17 @@ class AgentMain:
             logging.getLogger("agent").warning("预算记账探活异常", exc_info=True)
         return True
 
-    def _budget_unavailable(self) -> bool:
+    def _budget_unavailable(self, conn=None) -> bool:
         """**记账写库坏了**：只看数据库标志，每轮重读。
 
         `llm/budget.py::_try_deduct` 成功扣减时会删掉这个键，于是这里下一轮
         就自动复位——不需要谁记得去清。
         读不到时 fail-closed 返回 True（宁可少跑几轮回访，不要反复撞锁）。
+
+        `conn`：在**别的连接**上读。心跳线程必须传（见 `beat_detail`）。
         """
         try:
-            row = self.deps.conn.execute(
+            row = (conn if conn is not None else self.deps.conn).execute(
                 "SELECT value FROM job_state WHERE name = 'budget.write_failed:agent'"
             ).fetchone()
             return bool(row and row[0])
@@ -596,7 +598,47 @@ class AgentMain:
                          f"{_ceil_thousand(limit_out * ratio)}]")
         return note
 
-    def _budget_exhausted_now(self) -> bool:
+    def beat_detail(self) -> dict:
+        """心跳线程的 `detail`（`service_heartbeat.detail` 的内容）。
+
+        **绝不能读主循环的共享连接**（`deps.conn` / `deps.budget.conn`）：
+        心跳是独立 OS 线程（`agent/heartbeat.py`），而 SQLite 连接的
+        `check_same_thread=False` 只是关掉了同线程检查，并没有把连接变成线程
+        安全的——主循环线程与 `asyncio.to_thread` 工作线程都在用它时，心跳线程
+        的查询会撞出 `sqlite3.InterfaceError: bad parameter or other API misuse`
+        （生产实测 2026-12-18 11:28:16）。后果不是"少一条日志"：读失败
+        fail-closed 报 `budget_exhausted: true`，而 `api/watchdog.py` 正是用这个
+        字段**静音** `agent_stalled` 与 `llm_down`——一次偶发竞态就能把「真卡死」
+        的告警关掉 30 秒。
+
+        所以这里自己开一条短命连接（与 `run()` 里的 `conn_tmp` 同一口径），
+        用完即关。开连接都失败时**抛出去**：`Heartbeat.beat` 兜住并写空 detail，
+        空 detail 读成"没耗尽"，告警照常（宁可多报，不要替卡死静音）。
+        """
+        try:
+            conn = self.deps.conn_factory()
+        except Exception:                                  # noqa: BLE001
+            logging.getLogger("agent").warning(
+                "心跳取 detail 时开连接失败（本轮 detail 留空）", exc_info=True)
+            raise
+        with closing(conn):
+            return {
+                # **只报"额度用完"，不报"记账写库坏了"**（第四轮评审的轻微项）：
+                # 记账坏了单独可观测（运维能查），不影响告警；额度用完才是预期停止。
+                "budget_exhausted": self._budget_exhausted_now(conn),
+                "budget_write_failed": self._budget_unavailable(conn),
+            }
+
+    def _budget_on(self, conn):
+        """主循环那个 `Budget`，或在 `conn` 上另建一个同配置的（心跳线程用）。"""
+        if conn is None or conn is self.deps.conn:
+            return self.deps.budget
+        from llm.budget import Budget
+
+        b = self.deps.budget
+        return Budget(conn, b.pool, (b.limit_in, b.limit_out), clock=self.clock)
+
+    def _budget_exhausted_now(self, conn=None) -> bool:
         """**预算现在跑不动了吗**——从 `llm_budget` 直接推导，可跨进程重建。
 
         两个来源：
@@ -607,9 +649,12 @@ class AgentMain:
         内存 latch 在进程重启后清零，而每次盘中部署都会重启。评审实测：
         重启后第一轮 `_once()` 照常 poll 出 8 个事件组、各写一行空转。
         库里 `llm_budget` 是权威且持久的，读一次就是真相。
+
+        `conn`：在**这条连接**上读。心跳线程必须传自己的连接（见 `beat_detail`），
+        不传就是用主循环的共享连接（同线程，安全）。
         """
         try:
-            rem_in, rem_out = self.deps.budget.remaining()
+            rem_in, rem_out = self._budget_on(conn).remaining()
             # **输出侧要跟配置走**（v0.2.106，Codex 复核）：这里曾写死 `MAX_TOKENS`，
             # 而实际发请求用的是 `_max_out(deps)`（读 `llm.max_tokens.tools`）。
             # 配置改成 1000、余额剩 1500 时，真实请求发得出去，
@@ -620,7 +665,7 @@ class AgentMain:
             logging.getLogger("agent").warning(
                 "读预算余额失败（本轮按不可用处理）", exc_info=True)
             return True
-        return self._budget_unavailable()
+        return self._budget_unavailable(conn)
 
     def _channel_b_full(self) -> bool:
         """**通道 B 便签额度已满吗**——满了就不要再调模型（v0.2.190）。
@@ -1803,16 +1848,7 @@ def main(conn_factory=None, clock=None, every_s: int = 30) -> None:
     # **心跳必须有**：compose 跑的是 `python -m agent.main`。没有心跳线程，
     # watchdog 会在 120 秒后判 agent_down；而且首页「最后活动」与预算抑制都读它。
     Heartbeat(conn_factory, service=heartbeat_service(), every_s=every_s, clock=clock,
-              detail_provider=lambda: {
-                  # **只报"额度用完"，不报"记账写库坏了"**（第四轮评审的轻微项）。
-                  # watchdog 用 `budget_exhausted` 去**静音** `agent_stalled` 与
-                  # `llm_down`——因为额度用完是"预期停止"。但记账读不出来时
-                  # 同样会 fail-closed 置 True，那会被误当成"额度用完"，
-                  # 把「卡死」的告警一起静音。分开报：额度用完才静音，
-                  # 记账坏了单独可观测（运维能查，但不影响告警）。
-                  "budget_exhausted": boss._budget_exhausted_now(),
-                  "budget_write_failed": boss._budget_unavailable(),
-              }).start()
+              detail_provider=boss.beat_detail).start()
     # **`run()` 是协程**：不 `asyncio.run` 的话这里只是建了个协程对象，
     # 进程立刻退出，容器反复重启，而所有单测都绿。
     asyncio.run(boss.run())

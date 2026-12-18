@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### 修复：心跳线程复用主循环共享连接，偶发 `InterfaceError` 会静音卡死告警
+
+生产证据（2026-12-18 11:28:16，agent 日志）：
+
+```
+WARNING agent 读预算余额失败（本轮按不可用处理）
+  File "/app/agent/main.py", line 612, in _budget_exhausted_now
+    rem_in, rem_out = self.deps.budget.remaining()
+sqlite3.InterfaceError: bad parameter or other API misuse
+```
+
+根因：`main()` 传给 `Heartbeat` 的 `detail_provider` 调 `boss._budget_exhausted_now()`
+/ `boss._budget_unavailable()`，读的是**主循环那条共享连接**；而心跳是独立 OS
+线程（30 秒一拍），与主循环 / `asyncio.to_thread` 工作线程同时用同一条连接——
+`check_same_thread=False` 只关掉了同线程检查，没把连接变成线程安全的。
+
+后果不是少一条日志：读失败 fail-closed 报 `budget_exhausted: true`，而
+`api/watchdog.py` 正是用这个字段**静音** `agent_stalled` 与 `llm_down`——
+一次偶发竞态就能把「真卡死」的告警关掉 30 秒。
+
+- 新增 `AgentMain.beat_detail()`：心跳线程的 `detail` 自己开一条短命连接
+  （`conn_factory()`，与 `run()` 里 `conn_tmp` 同一口径），用完即关；
+  `_budget_exhausted_now(conn=None)` / `_budget_unavailable(conn=None)` 接受
+  外部连接，主循环调用点不传、行为不变。
+- 开连接失败时让异常抛给 `Heartbeat.beat`（它兜住写空 detail，空 detail 读成
+  「没耗尽」，告警照常）——宁可多报，不要替卡死静音。
+- 新增 `tests/agent/test_heartbeat_detail_conn.py`（3 条）：主循环连接用
+  `check_same_thread=True` 建（别的线程一碰就抛），把偶发竞态变成必现；
+  另钉住「额度真用完照旧报 true」「记账坏了单独报 `budget_write_failed`」。
+
 ## [0.2.249] - 2026-12-18
 
 ### 修复：多标的回合出处校验错杀，占位句率升到 67%

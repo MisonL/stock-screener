@@ -68,7 +68,13 @@ def test_agent_main_entry_awaits_run_and_starts_heartbeat():
     text = ast.get_source_segment(src, main_fn) or ""
     assert "asyncio.run(" in text, "入口没 await 主循环"
     assert "Heartbeat(" in text, "入口没启动心跳线程"
-    assert "budget_exhausted" in text, "心跳没带 budget_exhausted（规则 3 抑制读不到）"
+    # v0.2.250：detail 的算法搬进了 `AgentMain.beat_detail()`（心跳线程要用自己的
+    # 连接，不能读主循环共享连接）；行为断言见 test_heartbeat_detail_conn.py。
+    assert "detail_provider=boss.beat_detail" in text, "心跳没挂 detail_provider"
+    beat = next(n for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef) and n.name == "beat_detail")
+    beat_text = ast.get_source_segment(src, beat) or ""
+    assert "budget_exhausted" in beat_text, "心跳没带 budget_exhausted（规则 3 抑制读不到）"
 
 
 # ---- P1-4：通道 B 的开口必须走 agent_note ----

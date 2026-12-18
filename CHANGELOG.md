@@ -1,5 +1,35 @@
 ## [Unreleased]
 
+### 修复：上游 429 额度耗尽的报错里带「额度」二字，被 watchdog 当成本地预算洗白，27 分钟全停无 P0
+
+生产证据（2026-12-18）：09:20:05–09:47:27 共 23 个回合 `decision=timeout`，
+why 全是上游中转站的 429 原文：
+
+```
+LLM 重试耗尽：重试 3 次仍失败: Error code: 429 - {'error': {'message':
+'Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key.
+... 已达额度上限：每天（北京时间）最多 1 积分。...'}}
+```
+
+整整 27 分钟没有一次成功，期间 7 条开盘板块异动事件 `gave_up`（2 条
+index_move salience 1.12 + 5 条 sector_move），而 `push_log` 当天 `llm_down`
+一条都没有——用户收不到任何 P0。
+
+根因：`api/watchdog.py::_NON_LLM_WHY` 用模糊子串 `"额度"` / `"预算"` 排除
+本地预算失败，上游 429 原文的「已达额度上限」命中子串，被当成「本地预算
+用完」静默。两件事处理完全不同：本地额度用完是预期停止，上游额度耗尽是
+真 P0，必须报。
+
+- `_NON_LLM_WHY` 改为整条相等匹配的完整短句：`轮数用尽`、
+  `agent 日预算已用完`、`本次请求超出剩余额度`、`通道 B 日上限`。
+  `agent/loop.py` 的 `BUDGET_EXHAUSTED_WHY` / `BUDGET_TOO_LARGE_WHY` /
+  `ROUNDS_EXHAUSTED_WHY` 写入的就是这些完整文案；近 30 天 timeout/error
+  回合的 why 全空间实测核对过：本地失败只有这三种短句，上游报错原文不会
+  恰好相等。
+- 新增 `tests/api/test_watchdog_429_quota.py`（3 条）：第一条用生产 429 原文
+  形状喂满连续阈值，必须 `_llm_down` 为 True（修前红）；本地两种额度文案和
+  `轮数用尽` 仍被排除（修后不能误报）。
+
 ## [0.2.250] - 2026-12-18
 
 ### 修复：心跳线程复用主循环共享连接，偶发 `InterfaceError` 会静音卡死告警

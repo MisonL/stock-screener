@@ -333,7 +333,18 @@ def _last_turn_age(conn, now: datetime, first_check: datetime | None = None) -> 
 #:   `本次请求超出剩余额度`——本地额度，`_budget_exhausted` 管的是同一条线。
 #:
 #: `why` 为空时**算** LLM 故障：宁可多报一条真故障，也不把一次真实的连接中断洗白。
-_NON_LLM_WHY = ("轮数用尽", "预算", "额度", "通道 B 日上限")
+#:
+#: **匹配必须整条相等，不能用子串**（2026-12-18 生产教训）：`_NON_LLM_WHY` 里的
+#: `"额度"` 是模糊子串，而上游 429 的报错原文就带着「已达额度上限」——
+#: 09:20:05–09:47:27 共 23 个回合 LLM 全停、7 条开盘板块异动 gave_up，
+#: 却因为 why 里含「额度」三个字被当成"本地预算"，27 分钟没报一条 P0。
+#: 本地失败写入 `agent_turn.why` 的就是上面前三个**完整文案**（`agent/loop.py` 的
+#: `BUDGET_EXHAUSTED_WHY` / `BUDGET_TOO_LARGE_WHY` / `ROUNDS_EXHAUSTED_WHY`；
+#: 近 30 天 timeout/error 回合的 why 全空间实测只有这三种短句 + 上游报错原文）。
+#: 第四项「通道 B 日上限」是历史审计行的前缀，其行 decision 是 silent/suppressed，
+#: 本就进不了 `_llm_failure`，留着只为防御将来有人把它写成 timeout。
+#: 整条相等足以区分：上游报错原文（429/503/超时）不会恰好等于这几个短句。
+_NON_LLM_WHY = ("轮数用尽", "agent 日预算已用完", "本次请求超出剩余额度", "通道 B 日上限")
 
 #: 规则①的最小故障时长（秒）。1~2 分钟的连接抖动不该打断人。
 #:
@@ -347,8 +358,10 @@ def _llm_failure(decision: str, why: str | None) -> bool:
     """这一回合的失败是否出在 LLM 层（见 `_NON_LLM_WHY`）。"""
     if decision not in ("timeout", "error"):
         return False
-    text = why or ""
-    return not any(mark in text for mark in _NON_LLM_WHY)
+    text = (why or "").strip()
+    # **整条相等**：本地失败写入的就是完整短句；上游 429 的原文里也可能带
+    # 「额度 / 预算」这类词（2026-12-18 实测），子串匹配会把真故障洗白。
+    return text not in _NON_LLM_WHY
 
 
 def _llm_down(conn, cfg, now: datetime) -> bool:

@@ -145,3 +145,48 @@ def test_weak_watch_batch_still_respects_dedupe(layer):
 
 def test_watch_batch_cfg_defaults_when_missing():
     assert _watch_batch_cfg(SimpleNamespace(notify=SimpleNamespace())) == (5, 900)
+
+
+# ---- 尾盘不能把弱信号扣过收盘（v0.2.258） ---------------------------------
+
+def test_tail_weak_watch_flushes_before_the_close(layer):
+    """14:52 的弱信号等不到 900 秒窗口——收盘前必须放行。
+
+    生产实测 2026-12-18 14:52：`watch_rule`（sh603725，reason=ma20，弱信号）
+    只有一条，按 900 秒窗口要等到 15:07；而 `poll()` 15:05 就停了 → 事件
+    停在 `new`，次日被 housekeeping 标成 `expired`，用户自选股的尾盘信号
+    就这样静默丢掉（`event_log` 里 id 10706）。
+    """
+    at, conn, clock = layer
+    at.clock = FixedClock(datetime(2026, 12, 16, 14, 52, tzinfo=SH))
+    _watch(conn, at.clock, "sh603725", "ma20")
+
+    groups = at.poll()
+
+    assert len(groups) == 1, "尾盘弱信号被批窗口扣过收盘，永远没人处理"
+    assert [e.code for e in groups[0].events] == ["sh603725"]
+    assert _statuses(conn) == ["escalated"]
+
+
+def test_weak_watch_still_waits_when_the_window_fits_before_close(layer):
+    """收盘前还等得满窗口就照旧合批（别把提前放行的口子开太大）。"""
+    at, conn, clock = layer
+    at.clock = FixedClock(datetime(2026, 12, 16, 14, 30, tzinfo=SH))
+    _watch(conn, at.clock, "sh603726", "vol")
+
+    assert at.poll() == [], "14:30 到 14:45 才满窗口，没到收盘不该放行"
+    assert _statuses(conn) == ["new"]
+    # 14:45 之后（仍 < 14:57）满窗口，正常放行
+    at.clock = FixedClock(datetime(2026, 12, 16, 14, 46, tzinfo=SH))
+    groups = at.poll()
+    assert len(groups) == 1 and _statuses(conn) == ["escalated"]
+
+
+def test_weak_watch_arriving_after_the_close_is_immediate(layer):
+    """收盘冻结时刻（14:57）之后到的弱信号一条都不等——`poll()` 到 15:05 还活着。"""
+    at, conn, clock = layer
+    at.clock = FixedClock(datetime(2026, 12, 16, 14, 58, tzinfo=SH))
+    _watch(conn, at.clock, "sh603727", "vol")
+
+    groups = at.poll()
+    assert len(groups) == 1 and _statuses(conn) == ["escalated"]

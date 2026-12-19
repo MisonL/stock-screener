@@ -326,11 +326,15 @@ class AttentionLayer:
                 channel=channel_of(e.kind), salience=e.salience, watch=_is_watch(e)))
         batch_count, batch_window = _watch_batch_cfg(self.cfg)
         now_dt = self.clock.now()
+        close_dt = _close_moment(now_dt, self.cfg)
         for market, items in weak_watch.items():
             items.sort(key=lambda x: x.ts)
             age = _age_s(items[0].ts, now_dt)
             # 算不出时间差（格式/时区异常）按已等够处理，不能把事件永远扣在 new
-            if len(items) >= batch_count or age is None or age >= batch_window:
+            if (len(items) >= batch_count or age is None or age >= batch_window
+                    # **尾盘不等满窗口**（v0.2.258）：等到窗口满时 `poll()` 已经停了，
+                    # 事件就永远停在 `new`、次日被 housekeeping 标 `expired`。
+                    or _waits_past_close(now_dt, age, batch_window, close_dt)):
                 singles_groups.append(WakeGroup(
                     id=f"watch-batch-{market}-{items[0].id}-{len(items)}",
                     market=market, kind="merged", events=list(items),
@@ -477,6 +481,35 @@ def _age_s(ts: str, now) -> float | None:
         return (now - then).total_seconds()
     except (TypeError, ValueError):
         return None
+
+
+def _close_moment(now_dt, cfg):
+    """今天「收盘冻结时刻」的 datetime（`markets.session.close_time`，14:57）。
+
+    拿不到（缺配置 / 格式不对）返回 `None` —— 此时不启用尾盘提前放行，
+    行为与以前完全一样（少一条通知总比多一条错消息安全）。
+    """
+    try:
+        hh, mm = (int(x) for x in str(cfg.markets.session.close_time).split(":"))
+        return now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _waits_past_close(now_dt, age: float | None, window_s: int, close_dt) -> bool:
+    """照现在的年龄再等满窗口，会不会已经过了收盘冻结时刻。
+
+    `watch_batch.window_s` 是 900 秒，而 `poll()` 只在盘中跑（`in_session` 到
+    15:05）。14:50 之后到的弱信号等到凑满窗口时已经收盘：事件永远停在 `new`，
+    次日被 housekeeping 标成 `expired`——用户自选股的尾盘信号静默丢掉。
+    生产实测 2026-12-18 14:52 的 `watch_rule`（sh603725，reason=ma20）。
+
+    合批是为了省回合，不是为了把信号扣过收盘——尾盘一律不等。
+    """
+    if close_dt is None or age is None:
+        return False
+    remaining = max(0.0, float(window_s) - float(age))
+    return now_dt.timestamp() + remaining > close_dt.timestamp()
 
 
 def _merged_salience(items: list[EventRow], cfg) -> float:

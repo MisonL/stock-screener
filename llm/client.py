@@ -55,6 +55,39 @@ class RetriesExhausted(Exception):
         self.usage = usage
 
 
+#: 429 的两种含义要分开：
+#: - **突发限流**（"Rate limit reached ... try again in 1.2s"）：几秒后就好，值得重试；
+#: - **日额度用尽**（"Daily usage limit exceeded ... at most 1 pt per day ... resets at ..."）：
+#:   要等到下一个额度周期，重试一万次也一样。
+#: 混在一起重试只会把回合拖长三倍：生产实测 2026-12-17 / 12-18 上午 09:20-09:47
+#: 连续 23 个回合死在同一个 429 上，每次 attempt 24~285 秒，整个开盘段被卡住 27 分钟。
+_QUOTA_MARKERS = ("usage limit", "quota", "per day", "resets at",
+                  "已达额度上限", "每天（北京时间）最多", "每日额度")
+
+
+def _looks_like_quota_exhausted(text: str) -> bool:
+    """这条 429 的正文是不是「日额度用尽」而不是「突发限流」。"""
+    low = (text or "").lower()
+    return any(marker in low for marker in _QUOTA_MARKERS)
+
+
+class QuotaExhausted(RetriesExhausted):
+    """上游的**日额度**用尽：429 且正文写明额度上限与重置时刻。
+
+    **不重试**（见 `_looks_like_quota_exhausted`）。仍然继承 `RetriesExhausted`：
+    换端点（`LlmClient.chat` 的 failover 按 `(NonRetryable, RetriesExhausted)`
+    判断"这个端点没救了"）、上层降级（`agent/loop.py::_map_llm_error`、
+    `chat/session.py::_expected_errors`）都照旧接得住——真配了备用渠道时，
+    额度用尽正是该换端点的场景。
+    """
+
+    def __init__(self, detail: Any, attempts: int = 1, usage=None):
+        Exception.__init__(self, str(detail))
+        self.last_error = detail
+        self.attempts = attempts
+        self.usage = usage
+
+
 class NonRetryable(Exception):
     def __init__(self, status: int, payload: Any = None):
         super().__init__(f"不可重试的状态码 {status}")
@@ -526,6 +559,15 @@ class LlmClient:
                 raise NonRetryable(int(attempt.status or 0), attempt.payload)
 
             last_error = attempt.error or f"finish_reason={attempt.finish_reason}"
+            # **日额度用尽的 429 不重试**（v0.2.259）：正文写明日上限与重置时刻时，
+            # 2 秒后的第二次尝试必然还是同一个 429。生产实测 12-18 上午 23 个回合
+            # 卡在 09:20-09:47（单次 24~285 秒），开盘段整个被拖住。
+            # 保留 `QuotaExhausted` 这个类型给 failover / 上层降级用，但不在本端点
+            # 继续打——一次失败就结束，把时间还给下一个回合/事件。
+            if (int(attempt.status or 0) == 429
+                    and _looks_like_quota_exhausted(
+                        f"{attempt.error} {attempt.payload or ''}")):
+                raise QuotaExhausted(last_error, attempts, usage=total)
             if verdict == "double_tokens":
                 if doubled >= 1:
                     # 已经翻倍过一次还截断：降级（上层按模板兜底），别再翻成 8000

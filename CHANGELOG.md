@@ -1,5 +1,31 @@
 ## [Unreleased]
 
+### 修复：上游日额度用尽的 429 不再重试 3 次把开盘段卡死
+
+生产实测 2026-12-17 / 12-18 上午 09:20-09:47：中转站返回
+`429 Daily usage limit exceeded: at most 1 pt per day (Beijing time) for this key ...
+resets at 2026-12-19 00:00 UTC+8`——上游的**日额度**用尽了，要等到次日才恢复。
+`retry_on: [429]` 把它和「稍后再来」的突发限流当成同一种：每次重试 3 次、
+单次 attempt 24~285 秒，于是连续 23 个回合全死在同一个错误上（12-18 上午
+09:20-09:47 整整 27 分钟没人说话，7 条事件到收盘还是 `gave_up`）。
+
+- `llm/client.py`：识别正文里的额度信号（`usage limit` / `quota` / `per day` /
+  `resets at` / 「已达额度上限」…）→ 抛 `QuotaExhausted`（`RetriesExhausted` 的
+  子类），**本端点不再重试**。突发限流（`Rate limit reached ... try again in
+  1.2s`）照旧重试——两类 429 不混为一谈。`QuotaExhausted` 仍被 failover 认作
+  「这个端点暂时不可用」：配了备用渠道时正好换过去。
+- `agent/loop.py`：回合失败原因单独分一类 `LLM 日额度用尽（不重试，等额度恢复）`，
+  与「轮数用尽」「预算用完」区分开（watchdog 的 `llm_down` 照旧按 LLM 层故障
+  告警，P0 不会被洗白）。
+- `agent/main.py`：看到这个原因就**暂停调模型 5 分钟**（`QUOTA_PAUSE_S`）：
+  暂停期间不 poll 事件（事件保持 `new`，不会被标成 escalated 再回收成
+  `gave_up`）、闹钟不认领、开盘回合不消耗尝试次数；循环本身照常跑
+  （家务、收盘清扫、告警都在），额度恢复后立刻恢复工作。
+- 测试：`tests/llm/test_quota_exhausted.py` 7 条（额度 429 只打一次、突发限流
+  照旧重试、两类 429 的判别、失败原因分类、暂停窗口边界、回合失败进暂停、
+  暂停期间不 poll）。三处故障注入（去掉快失败 / 去掉 poll 闸门 / 去掉暂停记录）
+  验证过这些测试都会红。
+
 ## [0.2.258] - 2026-12-19
 
 ### 修复：尾盘 15 分钟内的自选股弱信号不再被合批窗口扣过收盘

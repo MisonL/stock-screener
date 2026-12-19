@@ -20,7 +20,7 @@ from agent.attention import AttentionLayer
 from agent.heartbeat import Heartbeat
 from agent.journal import record as journal_record
 from agent.loop import (BUDGET_EXHAUSTED_WHY, BUDGET_TOO_LARGE_WHY,
-                        MIN_TURN_EST_IN, ROUNDS_EXHAUSTED_WHY,
+                        MIN_TURN_EST_IN, QUOTA_EXHAUSTED_WHY, ROUNDS_EXHAUSTED_WHY,
                      _max_out,
                         Deps, Trigger, render_trigger, run_with_deadline)
 from agent.schedule import (after_alarm, due_alarms, next_heartbeat, release_alarm, review_room,
@@ -30,6 +30,18 @@ from notify.policy import channel_b_morning_cap, channel_b_window_cap
 
 SLEEP_OUT_OF_SESSION_S = 60
 LOOP_EVERY_S = 2
+#: **上游额度用尽后的暂停时长（秒）**（v0.2.259）。
+#:
+#: 上游中转站的免费额度是「每天（北京时区）最多 N 积分」，用尽后返回 429 并写明
+#: 重置时刻——**重试到天荒地老也等不到恢复**。生产实测 2026-12-17 / 12-18 上午
+#: 09:20-09:47：连续 23 个回合死在同一个 429 上（单次 attempt 24~285 秒），
+#: 开盘段整个被卡住 27 分钟，7 条事件直到收盘都没处理（`gave_up`）。
+#:
+#: 暂停期间**不调模型**：事件保持 `new`（不会被标成 escalated 后回收成 gave_up），
+#: 闹钟不认领、开盘回合不消耗尝试次数，循环本身照常跑（家务、收盘清扫、
+#: 告警都还在）。5 分钟探一次：额度恢复后立刻恢复工作，额度没恢复也只是
+#: 多等 5 分钟——比开盘段被卡死 27 分钟好得多。
+QUOTA_PAUSE_S = 300
 # **回合预算：轮数是主界，deadline 是可选的业务上限（`0` = 不设）。**
 #
 # 默认不设业务上限是一次生产故障换来的：上游网关排队时段**每轮要 23–31 秒**，
@@ -356,6 +368,15 @@ class AgentMain:
     async def _run(self, trigger):
         try:
             result = await run_with_deadline(trigger, self.deps)
+            # **上游额度用尽 → 进入暂停窗口**（v0.2.259）：这个回合本身已经失败，
+            # 但后面 5 分钟内的其它回合不必再撞同一堵墙。事件/闹钟在 `_once` 的
+            # 门控里保持 `new`/`pending`，额度恢复后照常处理。
+            if str(getattr(result, "why", "") or "").startswith(QUOTA_EXHAUSTED_WHY):
+                self._quota_paused_until = self.clock.now() + timedelta(
+                    seconds=QUOTA_PAUSE_S)
+                logging.getLogger("agent").warning(
+                    "上游 LLM 日额度用尽，暂停调用 %d 秒（事件保持 new，闹钟不认领）",
+                    QUOTA_PAUSE_S)
         except BaseException:
             # **抛异常时也要把闹钟退回去**。`run_with_deadline` 只把
             # `asyncio.TimeoutError` 转成结果，其它异常（LLM 客户端炸了、
@@ -1264,6 +1285,15 @@ class AgentMain:
         self.deps.conn.commit()
         return cur.rowcount
 
+    def _quota_paused(self, now) -> bool:
+        """上游日额度用尽的暂停窗口还没过（v0.2.259）。
+
+        只看进程内水位、不写库：这是"这个端点现在发不出请求"的短期状态，
+        重启后自然清零（新的请求会重新遇到 429 并重新进入暂停）。
+        """
+        until = getattr(self, "_quota_paused_until", None)
+        return until is not None and now < until
+
     def _eod_settled(self, today: int) -> bool:
         """当天的收盘数据**定盘了没**（v0.2.257）。
 
@@ -1654,7 +1684,14 @@ class AgentMain:
         # 这里主动探一次（内部按 WRITE_FAILED_PROBE_S 限频），恢复了就照常跑。
         self._maybe_probe_budget()
         self.budget_exhausted = self._budget_exhausted_now()
-        if self.budget_exhausted:
+        # **上游额度用尽时也不 poll**（v0.2.259）：与"预算耗尽"同一条道理——
+        # 事件保持 `new`（跨日由 housekeeping 标 expired），不留"已升级但没人跑"
+        # 的半截状态；额度恢复后照常处理，不会像 12-18 那样 7 条事件直到收盘
+        # 都被打成 gave_up。
+        quota_paused = self._quota_paused(now)
+        if quota_paused:
+            polled = []
+        elif self.budget_exhausted:
             # **推一条通知**（v0.2.254）：日志里的 `budget_gap_note` 只有看容器的人
             # 看得到，手机上一个字都收不到（2026-12-16 / 12-17 实测）。
             # 含 ntfy 推送，放工作线程（v0.2.227 同类约定）。
@@ -1778,7 +1815,7 @@ class AgentMain:
                     # **心跳让路**：额度花得比时间进度快时，上午的心跳不再消耗预算，
                     # 把额度留给下午的真行情。有 `retry` 事件时照跑（那是事件级）。
                     self._record_paced_skip(now)
-                elif not self.budget_exhausted:
+                elif not self.budget_exhausted and not quota_paused:
                     await self._run(self._trigger("heartbeat", events=retry,
                                                   rounds=self.other_rounds,
                                                   deadline=self.other_deadline))
@@ -1854,15 +1891,15 @@ class AgentMain:
         # `_answer_missed_alarms` 用真实收盘数据补答。
         fresh_from = (now - timedelta(minutes=ALARM_MAX_LATE_MIN)).isoformat()
         due_now = due_alarms(self.deps.conn, now, min_due=fresh_from)
-        if cap_full and due_now:
+        if cap_full and due_now and not quota_paused:
             # **必须 count_only**：闹钟 2 秒轮询一次，写明细会在一小时内
             # 灌进 1800 行 `agent_turn`，直接越过 watchdog 的空转阈值（1000/小时）。
             # 同心跳：满额通知含推送，放线程里跑（v0.2.227）。
             await asyncio.to_thread(self._record_cap_skip, now,
                                     wake_kind="alarm", count_only=True)
-        elif paced and due_now:
+        elif paced and due_now and not quota_paused:
             self._record_paced_skip(now, wake_kind="alarm", count_only=True)
-        for alarm in ([] if (self.budget_exhausted or paced or cap_full)
+        for alarm in ([] if (self.budget_exhausted or paced or cap_full or quota_paused)
                       else due_now[:ALARM_MAX_PER_ONCE]):
             # **先认领再跑**：不认领的话，60 秒的闹钟回合期间 2 秒后的下一轮会把同一个
             # 闹钟再取出一次，形成重复回合
@@ -1893,7 +1930,11 @@ class AgentMain:
         # 与心跳不同，这里没有"下一跳"可以推进，只能用当日尝试次数兜住。
         if ((now.hour, now.minute) >= OPEN_TURN_AT
                 and not self._open_turn_done(now.date().isoformat())
-                and self._open_attempts < OPEN_TURN_MAX_ATTEMPTS):
+                and self._open_attempts < OPEN_TURN_MAX_ATTEMPTS
+                # **额度用尽期间不消耗开盘回合的尝试次数**（v0.2.259）：跳过就是
+                # 「推迟」，额度恢复后照常跑；消耗掉次数等于把这一天的开盘简报
+                # 永久判死。
+                and not quota_paused):
             self._open_attempts += 1
             if self.budget_exhausted:
                 # **开盘回合也要门控**（v0.2.100）：额度用完时它同样只会在预检里

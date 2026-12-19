@@ -222,6 +222,16 @@ MIN_TURN_EST_IN = 7000
 #: "轮数用尽"的 why 文案。**必须与 `agent/main.py` 的判定同源**：
 #: 它是"模型自己在 N 轮内没有收敛"，重试必然再次用尽，不该退回闹钟重跑。
 ROUNDS_EXHAUSTED_WHY = "轮数用尽"
+#: "上游日额度用尽"的 why 文案（v0.2.259）。
+#:
+#: 上游中转站的免费额度是「每天（北京时区）最多 N 积分」，用尽后返回 429 并写明
+#: 重置时刻——**重试到天荒地老也等不到恢复**。生产实测 2026-12-17 / 12-18 上午
+#: 09:20-09:47：连续 23 个回合死在同一个 429 上（单次 24~285 秒），开盘段整个被
+#: 卡住 27 分钟，7 条事件直到收盘都没处理。
+#:
+#: `agent/main.py` 按这个前缀判断"上游额度用尽"，暂停调模型一段时间，
+#: 让事件保持 `new`（而不是被标成 escalated 后回收成 gave_up）。
+QUOTA_EXHAUSTED_WHY = "LLM 日额度用尽"
 
 #: 最后一轮注入的收场提醒（v0.2.247）。措辞要求点名 `emit_decision` 并禁止再提工具调用，
 #: 否则模型会在最后一轮继续查数据，回合以 `timeout` 收场、事件被打成 `gave_up`。
@@ -557,8 +567,15 @@ def _grounding_miss_recorder(deps):
 
 
 def _map_llm_error(exc: Exception) -> TurnDecision:
-    """`RetriesExhausted` → timeout（502 是外部故障，不是程序错误）；`NonRetryable` → error。"""
+    """`RetriesExhausted` → timeout（502 是外部故障，不是程序错误）；`NonRetryable` → error。
+
+    `QuotaExhausted` 是 `RetriesExhausted` 的子类，**必须先判它**：上游日额度用尽
+    不是"这次请求太大"，而是"这个端点现在根本发不出请求"——`agent/main.py` 靠这个
+    文案前缀暂停调模型，让事件保持 `new` 而不是被回收成 `gave_up`（v0.2.259）。
+    """
     name = type(exc).__name__
+    if name == "QuotaExhausted":
+        return TurnDecision.timeout(f"{QUOTA_EXHAUSTED_WHY}（不重试，等额度恢复）：{exc}")
     if name == "RetriesExhausted":
         return TurnDecision.timeout(f"LLM 重试耗尽：{exc}")
     if name == "NonRetryable":

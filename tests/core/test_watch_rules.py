@@ -126,9 +126,19 @@ def test_auction_baseline_not_ready():
 def test_auction_gap_and_volume():
     q = mkq(price=10.3, prev_close=10.0, volume=4.0e6)     # 高开 3%，竞价量 4 倍
     ds = eval_auction(q, [1.0e6] * 20, INTRA)
+    # **量能异动单独一类**：罕见且有行动价值（开盘就 3 倍量），跟每天一百来只的
+    # 高低开混在一类里，显著度只能取低的那个，两边都成死配置。
     kinds = [d.kind for d in ds]
-    assert kinds == ["auction_anomaly"]
+    assert kinds == ["auction_vol"]
     assert ds[0].payload["baseline_days"] == 20
+    assert ds[0].payload["reason"] == "high_open+auction_vol"
+
+
+def test_auction_gap_only_keeps_the_gap_kind():
+    """只有高低开、没有量能异常 → 仍是 `auction_anomaly`（保持被抑制：那是常态）。"""
+    ds = eval_auction(mkq(price=10.3, prev_close=10.0, volume=1.0e6), [1.0e6] * 20, INTRA)
+    assert [d.kind for d in ds] == ["auction_anomaly"]
+    assert ds[0].payload["reason"] == "high_open"
 
 
 def test_auction_normal_open_silent():

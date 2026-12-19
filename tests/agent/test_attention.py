@@ -223,7 +223,7 @@ def test_shadow_false_escalates(env):
 def test_channel_mapping():
     assert channel_of("breakout") == "A" and channel_of("breakdown") == "A"
     for kind in ("index_move", "sector_move", "near_breakout", "stall",
-                 "auction_anomaly", "watch_rule", "data_anomaly"):
+                 "auction_anomaly", "auction_vol", "watch_rule", "data_anomaly"):
         assert channel_of(kind) == "B"
 
 

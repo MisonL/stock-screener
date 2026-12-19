@@ -25,7 +25,7 @@ from notify.policy import channel_b_today
 # 通道归属（§5.4.3.1）：C/C′ 组（策略层自己算出来的）走 A，agent 觉得该说的走 B
 CHANNEL_A_KINDS = frozenset({"breakout", "breakdown"})
 CHANNEL_B_KINDS = frozenset({"index_move", "sector_move", "near_breakout", "stall",
-                             "auction_anomaly", "watch_rule", "data_anomaly"})
+                             "auction_anomaly", "auction_vol", "watch_rule", "data_anomaly"})
 DEDUPE_MIN = 30
 MERGE_COUNT = 3
 STATUS_NEW = "new"

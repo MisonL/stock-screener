@@ -153,6 +153,12 @@ def eval_auction(q, baseline_20d: list[float] | None, p, in_focus: bool = True) 
     等于制造噪声——实测一天 860 条，其中**没有一条**是量能异常，全是单纯高低开，
     且没有一条属于自选。这类事件把 `salience` 分布整个压死（97.6% 被抑制），
     阈值怎么调都调不出来。池内的票照常报高低开：那才是你会关心的。
+
+    **量能异动单独一类（`auction_vol`）**：它罕见且有行动价值（开盘就 3 倍量，
+    全市场一天只有几百只），高低开却是每天一百来只的常态。合成一类的话显著度
+    只能取低的那个——`auction_anomaly` 0.35 × focus.watch 1.3 = 0.455 <
+    `salience_min` 0.50，两边一起变成死配置：近 7 日 2368 条竞价事件全是
+    suppressed，agent 从来没被竞价叫醒过。
     """
     if q.prev_close is None or q.price is None or q.prev_close <= 0:
         return []
@@ -162,11 +168,14 @@ def eval_auction(q, baseline_20d: list[float] | None, p, in_focus: bool = True) 
     reasons = []
     if in_focus and abs(chg) >= cfg.gap:
         reasons.append("high_open" if chg > 0 else "low_open")
+    volume_anomaly = False
     if days >= cfg.baseline_days and q.volume is not None:
         mean = sum(baseline_20d) / days
         if mean > 0 and q.volume >= mean * cfg.vol_mult:
             reasons.append("auction_vol")
+            volume_anomaly = True
     if not reasons:
         return []
-    return [Detection("auction_anomaly", q.code,
+    kind = "auction_vol" if volume_anomaly else "auction_anomaly"
+    return [Detection(kind, q.code,
                       {"reason": "+".join(reasons), "chg": chg, "baseline_days": days})]

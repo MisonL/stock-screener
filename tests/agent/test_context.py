@@ -42,6 +42,23 @@ def _insert(conn, e, status="new"):
     conn.commit()
 
 
+def test_event_block_shows_chg_when_there_is_no_price(conn):
+    """竞价/自选/指数/板块事件的 payload 里只有 `chg` 没有 `price`。
+
+    原来事件行显示 "-"，模型只能再调工具去把涨跌幅查回来（生产里大量回合都在
+    补这几次查询）。涨跌幅就是它判断要不要开口要的那个数，直接写进上下文。
+    """
+    e = EventRow(id=1, ts=T0.isoformat(), trade_date=DAY, market="cn_main", kind="auction_vol",
+                 scope="stock", target="sh600519",
+                 payload={"reason": "auction_vol", "chg": 0.023, "baseline_days": 20},
+                 salience=0.55, dedupe_key="k1")
+    _insert(conn, e)
+    group = WakeGroup(id="g", market="cn_main", kind="auction_vol", events=[e],
+                      channel="B", salience=0.55)
+    out = render_event(group, conn, FixedClock(T0), CFG)
+    assert "- sh600519 auction_vol +2.3%" in out.text, out.text[:400]
+
+
 def test_sector_events_capped_at_eight_highest(conn):
     group_ev = _ev(0)
     _insert(conn, group_ev)

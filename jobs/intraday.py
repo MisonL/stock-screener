@@ -141,6 +141,7 @@ class IntradayTick:
                 log.warning("竞价快照全市场 0 量（上游量字段还没出），本次不落库")
                 return False
             dets: list = []
+            focused: list = []
             # **池外票只报竞价量异常**：全市场每天几百只高低开 2%，那不是异动是常态。
             # 把池内（含自选）以外的都算进来，`auction_anomaly` 一天 860 条，
             # 把 salience 分布压死、阈值失效（实测 97.6% 被抑制）。
@@ -155,8 +156,11 @@ class IntradayTick:
                         (code, today, q.volume, q.amount or 0.0),
                     )
                     in_focus = True if focus is None else _is_pool(focus(code))
-                    dets += eval_auction(q, baselines.get(code), self.cfg.strategy.intraday,
+                    found = eval_auction(q, baselines.get(code), self.cfg.strategy.intraday,
                                          in_focus=in_focus)
+                    dets += found
+                    if in_focus:
+                        focused += found
                 self.conn.execute(
                     "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
                     (f"auction.{today}",))
@@ -164,9 +168,13 @@ class IntradayTick:
             rows, overflow, pool_date = self._brief_rows(fresh, today)
             baseline_days = max((len(v or ()) for v in baselines.values()), default=0)
             if self.dispatcher is not None:
+                # **简报只列池内（含自选）的竞价异动**：池外的量能异动每天几百条，
+                # 12-16 的简报 10 行竞价全是池外的北交所票（`cn_bse` 关闭，bj 不在
+                # 池内），把池内自己的高开/低开全挤出去了。简报是「你的池子」，
+                # 池外的事让网页事件流去看。
                 self.dispatcher.open_brief(
                     rows, len(rows), overflow, pool_date, baseline_days=baseline_days,
-                    auction_detections=dets)
+                    auction_detections=focused)
             return True
 
     def _brief_rows(self, quotes: dict, today: int) -> tuple[list[BriefRow], int, int]:

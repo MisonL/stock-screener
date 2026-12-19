@@ -110,6 +110,11 @@ attention:                                                     # §5.4.3 的公�
     watch_rule: 0.45
     breakout: 0.40
     auction_anomaly: 0.35
+    # 竞价放量单独一类（2026-12-19）：罕见且有行动价值。0.55 × 池内 1.0 = 0.55 ≥
+    # salience_min 0.50 → 能叫醒 agent；自选 1.3 → 0.715；池外 0.5 → 0.275 仍压住。
+    # 合成一类时显著度只能取高低开的 0.35（× watch 1.3 = 0.455 < 0.50），近 7 日
+    # 2368 条竞价事件全是 suppressed，agent 从没被竞价叫醒过。
+    auction_vol: 0.55
     stall: 0.30
     near_breakout: 0.25
     data_anomaly: 0.00

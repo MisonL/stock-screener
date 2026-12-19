@@ -211,6 +211,31 @@ def test_capture_auction_writes_volume_in_shares(env):
     assert env.conn.execute("SELECT count(*) FROM event_log WHERE kind='auction_anomaly'").fetchone()[0] == 1
 
 
+def test_open_brief_only_lists_focused_auction_anomalies(env):
+    """**池外的竞价异动不占简报的位置**。
+
+    12-16 的简报里 10 条竞价行全是池外的北交所票（`cn_bse` 关闭，bj 不在池内），
+    把池内自己的高开/低开全挤出去了。简报是「你的池子」，池外的事让网页去看。
+    """
+    q = quote("sh600519", 10.5, volume=4e5, ts=T_AUCTION)   # 池外 + 量能 4 倍
+    env.tick.capture_auction({"sh600519": q}, {"sh600519": [1e5] * 20}, lambda c: "outside")
+    assert env.conn.execute(
+        "SELECT count(*) FROM event_log WHERE kind='auction_vol'").fetchone()[0] == 1, (
+        "池外的量能异动仍要入库：网页事件流要看得到")
+    dets = env.disp.briefs[-1][1]["auction_detections"]
+    assert dets == [], "池外的竞价异动不该进简报"
+
+
+def test_open_brief_lists_pool_auction_anomalies(env):
+    """池内（含自选）的竞价异动照旧进简报。"""
+    q = quote("sh600519", 10.5, volume=4e5, ts=T_AUCTION)
+    env.tick.capture_auction({"sh600519": q}, {"sh600519": [1e5] * 20}, lambda c: "pool")
+    assert env.conn.execute(
+        "SELECT count(*) FROM event_log WHERE kind='auction_vol'").fetchone()[0] == 1
+    dets = env.disp.briefs[-1][1]["auction_detections"]
+    assert dets and dets[0].code == "sh600519" and dets[0].kind == "auction_vol"
+
+
 def test_watch_rule_flagged_watch(env):
     env.conn.execute("INSERT INTO daily_bars(code,date,open,high,low,close,volume,amount,source) "
                      "VALUES ('sh600519',20261029,10.5,11,10.4,10.5,1e6,1e7,'backfill')")

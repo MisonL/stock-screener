@@ -181,6 +181,12 @@ _REQUIRED_STRATEGY = {
                 "watch_rule",
                 "breakout",
                 "auction_anomaly",
+                # **`auction_vol` 故意不列进必填清单**（2026-12-20）：
+                # `config/strategy.yaml` 是**站点保留文件**（`deploy.py` 的
+                # `PRESERVE_ON_TARGET`），老站点里没有这个键，而 `load_config()`
+                # 对必填键缺失是**直接抛 ConfigError** 的——列进来等于让所有老站点
+                # 在升级当天起不来。缺键时由 `core/intraday/salience.py` 退回代码里的
+                # 默认值（0.55），与 `attention.base` 其余键的写法一致。
                 "stall",
                 "near_breakout",
                 "data_anomaly",

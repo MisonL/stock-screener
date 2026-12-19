@@ -33,6 +33,43 @@ def test_data_anomaly_never_escalates(CFG):
     assert salience("data_anomaly", "stock", 1.0, p=CFG.strategy.attention) == 0.0
 
 
+def test_auction_volume_salience_reaches_the_threshold(CFG):
+    """**竞价放量必须够得着阈值**：0.55 × 池内 1.0 = 0.55 ≥ `salience_min` 0.50。
+
+    合成一类的话显著度只能取高低开的那个（0.35——全市场每天一百来只 2% 缺口，
+    那是常态），乘 focus.watch 1.3 也只有 0.455 < 0.50：近 7 日 2368 条竞价事件
+    全是 suppressed，agent 从来没被竞价叫醒过（竞价信号一直是死配置）。
+    """
+    a = CFG.strategy.attention
+    assert salience("auction_vol", "stock", 1.0, p=a) == pytest.approx(0.55)
+    assert salience("auction_vol", "stock", 1.3, p=a) == pytest.approx(0.55 * 1.3)
+    assert salience("auction_vol", "stock", 0.5, p=a) == pytest.approx(0.275)  # 池外仍压住
+
+
+def test_auction_volume_salience_falls_back_when_the_site_config_lacks_the_key():
+    """站点配置缺键时退回代码里的默认值，不能变成 0。
+
+    `config/strategy.yaml` 是站点保留文件，老站点没有新加的 `auction_vol`；
+    缺键若取 0，这条信号就又变回死配置（`auction_anomaly` 死了半年就是这么死的）。
+    站点显式写 0（想关掉）时不能被默认值顶回来。
+    """
+    from types import SimpleNamespace
+
+    a = SimpleNamespace(base={"index_move": 0.7}, breadth={}, focus={})
+    assert salience("auction_vol", "stock", 1.0, p=a) == pytest.approx(0.55)
+    b = SimpleNamespace(base={"auction_vol": 0.0}, breadth={}, focus={})
+    assert salience("auction_vol", "stock", 1.0, p=b) == 0.0
+
+
+def test_auction_volume_event_is_new_not_suppressed(det):
+    """池内票的竞价放量要真的能叫醒 agent（`agent_status='new'`）。"""
+    evs = det.ingest([mk("auction_vol", code="sh600519")], _focus_of)
+    assert evs[0].salience == pytest.approx(0.55)
+    row = det.conn.execute("SELECT agent_status FROM event_log WHERE id=?",
+                            (evs[0].event_id,)).fetchone()
+    assert row["agent_status"] == "new"
+
+
 # ---- level_for -----------------------------------------------------------
 
 def test_level_for_extended_beats_score(CFG):

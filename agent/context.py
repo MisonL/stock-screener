@@ -58,14 +58,29 @@ def _rel(ts: str, now: datetime) -> str:
     return f"{int(delta)}秒前" if delta < 60 else f"{int(delta // 60)}分钟前"
 
 
+def _shown_value(payload) -> str:
+    """事件行里跟在 kind 后面的那个数：有价格报价格，没价格报涨跌幅。
+
+    `auction_anomaly` / `auction_vol` / `watch_rule` / `index_move` / `sector_move`
+    的 payload 里没有 `price` 只有 `chg`——原来一律显示 `-`，模型只能再调工具去
+    查（生产里大量回合都在补这几次查询）。涨跌幅就是判断要不要开口要的那个数。
+    """
+    price = payload.get("price")
+    if isinstance(price, (int, float)):
+        return f"{float(price):.2f}"
+    chg = payload.get("chg")
+    if isinstance(chg, (int, float)):
+        return f"{float(chg):+.1%}"
+    return "-"
+
+
 def _event_block(group) -> tuple[str, list[dict]]:
     lines = []
     rows = []
     for e in group.events:
         price = e.payload.get("price")
-        shown = f"{float(price):.2f}" if isinstance(price, (int, float)) else "-"
-        lines.append(f"- {e.target or e.payload.get('code') or '-'} {e.kind} {shown}"
-                     f"（{e.ts}）")
+        lines.append(f"- {e.target or e.payload.get('code') or '-'} {e.kind} "
+                     f"{_shown_value(e.payload)}（{e.ts}）")
         rows.append({"code": e.target or e.payload.get("code"), "kind": e.kind,
                      "price": price, "ts": e.ts})
     return "\n".join(lines), rows

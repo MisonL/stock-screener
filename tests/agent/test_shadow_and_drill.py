@@ -81,16 +81,24 @@ def _agent_raw():
     return yaml.safe_load(Path("config/agent.yaml").read_text(encoding="utf-8"))
 
 
-def _cfg(shadow=True):
-    """真实配置对象，只覆盖 `agent.attention.shadow_mode`（其余阈值保持文件值）。"""
+def _cfg(shadow=True, budget_agent=None):
+    """真实配置对象，只覆盖 `agent.attention.shadow_mode`（其余阈值保持文件值）。
+
+    `budget_agent`：覆盖 `llm.budget.agent`。**仓库默认现在是 `[0, 0]` = 不限**
+    （v0.2.256），而 `llm_budget` 的耗尽判定只在有限上限下成立——要测那条路径，
+    调用方必须自己钉一个有限上限，不能指望默认值。
+    """
     from core.config import Config
 
     agent = _agent_raw()
     agent.setdefault("attention", {})["shadow_mode"] = shadow
+    llm_doc = yaml_safe_load_llm()
+    if budget_agent is not None:
+        llm_doc["llm"]["budget"]["agent"] = list(budget_agent)
     return Config(json.loads(json.dumps(PROD_CFG._strategy_raw)),
                   json.loads(json.dumps(PROD_CFG._markets_raw)),
                   json.loads(json.dumps(PROD_CFG.notify._d)), agent,
-                  yaml_safe_load_llm())
+                  llm_doc)
 
 
 def _cfg_without_shadow_key():

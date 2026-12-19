@@ -476,4 +476,19 @@ def llm_config_problems(cfg) -> list[str]:
         out.append(
             f"llm.api_key_env 指向 `{env_name}`，但环境变量为空/未设置："
             f"所有回合都会 401（检查 deploy/web.env 或 compose 的 environment）")
+    # 日预算上限：**0 = 该维度不限**（v0.2.256，2026-12-19），负数是配错。
+    # 不查的话要到 `Budget(...)` 构造时（agent 启动 / 建 chat 会话）才抛一句
+    # 裸 ValueError，日志里看不出是哪个文件哪一行配错了。
+    budget = getattr(llm, "budget", None)
+    if budget is not None:
+        for pool in ("agent", "chat"):
+            pair = getattr(budget, pool, None)
+            try:
+                vals = ([int(x) for x in pair]
+                        if isinstance(pair, (tuple, list)) else None)
+            except (TypeError, ValueError):
+                vals = None
+            if vals is None or len(vals) != 2 or any(x < 0 for x in vals):
+                out.append(
+                    f"llm.budget.{pool} 必须是两个非负整数（0 表示不限），收到 {pair!r}")
     return out

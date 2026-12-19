@@ -65,7 +65,7 @@ class _FakeHeartbeat:
 _SEEN: dict = {}
 
 
-def _boot(tmp_path, monkeypatch, factory):
+def _boot(tmp_path, monkeypatch, factory, *, budget_agent=None):
     from agent import main as agent_main
 
     _SEEN.clear()
@@ -74,7 +74,8 @@ def _boot(tmp_path, monkeypatch, factory):
     monkeypatch.setattr("notify.ntfy.NtfyClient", _FakeNtfy)
     monkeypatch.setattr("mcp.westock.WestockMcp", lambda: None)
     monkeypatch.setattr("core.db.make_conn_factory", lambda **k: factory)
-    monkeypatch.setattr("core.config.load_config", lambda *a, **k: _cfg(shadow=True))
+    monkeypatch.setattr("core.config.load_config",
+                        lambda *a, **k: _cfg(shadow=True, budget_agent=budget_agent))
     from core.clock import FixedClock
 
     with pytest.raises(_Stop):
@@ -133,16 +134,15 @@ def test_beat_detail_still_reports_a_spent_budget(tmp_path, monkeypatch):
 
     migrate(seed)
     day = int(T0.strftime("%Y%m%d"))
-    from core.config import load_config
-    from pathlib import Path
-
-    limits = load_config(Path("config")).llm.budget.agent
+    # **有限上限**：仓库默认 `llm.budget.agent` 现在是 `[0, 0]` = 不限（v0.2.256），
+    # 拿默认值写满 `llm_budget` 在"不限"语义下根本判不出耗尽。这里自己钉一个。
+    limits = (300_000, 40_000)
     seed.execute("INSERT OR REPLACE INTO llm_budget(day, pool, tokens_in, tokens_out)"
                  " VALUES (?, 'agent', ?, ?)", (day, limits[0], limits[1]))
     seed.commit()
     seed.close()
 
-    provider = _boot(tmp_path, monkeypatch, _factory_for(db))
+    provider = _boot(tmp_path, monkeypatch, _factory_for(db), budget_agent=limits)
     out = _call_from_other_thread(provider)
     assert "error" not in out, f"provider 在心跳线程里抛错：{out.get('error')}"
     assert out["detail"]["budget_exhausted"] is True, "额度用完要报给 watchdog 去静音停摆告警"

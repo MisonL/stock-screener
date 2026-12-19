@@ -9,16 +9,26 @@ import pytest
 
 from llm.client import LlmResult
 
+#: **仓库默认的日预算上限现在是 `[0, 0]` = 不限**（v0.2.256，2026-12-19 运维决定）。
+#: 本模块的用例测的是"额度用尽之后会怎样"，前提必须是**有限**上限：
+#: 继续读 `cfg.llm.budget.agent` 只会得到 (0, 0)——`deduct()` 扣得动但
+#: `remaining()` 是 inf、`_budget_exhausted_now()` 恒 False，这些用例
+#: 要么红得莫名其妙，要么退化成在测"不限"而根本没走到耗尽路径。
+#: 数值沿用改默认前的仓库出厂配置，让"剩余 5283"这类按生产事故换算的数字继续成立。
+FINITE_AGENT_BUDGET = (10_500_000, 1_100_000)
 
-def _exhaust_budget(conn, cfg, clock, *, out_left: int | None = None) -> None:
+
+def _exhaust_budget(conn, clock, *, out_left: int | None = None) -> None:
     """**把 `llm_budget` 真的写到用完**（走库，不手设内存变量）。
 
     v0.2.100 起 `budget_exhausted` 完全由库推导，所以测试也必须从库出发。
     手设 `main.budget_exhausted = True` 正是第 7 次假绿的形状：
     它绕过 `_budget_exhausted_now()`，真实的重启场景根本不会成立。
+
+    上限用 `FINITE_AGENT_BUDGET`（不是仓库默认值，默认值已是不限）。
     """
     from llm.budget import Budget
-    b = Budget(conn, "agent", cfg.llm.budget.agent, clock=clock)
+    b = Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock)
     used_out = 0 if out_left is None else max(0, b.limit_out - out_left)
     conn.execute(
         "INSERT OR REPLACE INTO llm_budget(day, pool, tokens_in, tokens_out)"
@@ -786,7 +796,7 @@ async def test_budget_exhausted_does_not_rerun_alarms(tmp_path):
                 attempts=1, usage=None)
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_SilentLlm(),
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -797,7 +807,7 @@ async def test_budget_exhausted_does_not_rerun_alarms(tmp_path):
     # **从库把额度写到用完**（v0.2.100 的生产路径）。
     # 手设 `main.budget_exhausted = True` 会被 `_once()` 开头的
     # `_budget_exhausted_now()` 覆盖 —— 那正是第 7 次假绿的形状。
-    _exhaust_budget(conn, cfg, clock)
+    _exhaust_budget(conn, clock)
     main._last_day = clock.today()
     main.next_heartbeat_at = clock.now() + timedelta(hours=1)   # 避开心跳路径
     # 开盘回合先占掉：本测试只关心闹钟，不该被 09:26 之后的开盘回合干扰
@@ -918,7 +928,7 @@ async def test_stale_alarms_are_cancelled_before_the_alarm_loop(tmp_path):
 
     llm = FakeLlm([_silent("盘前无变化"), _silent("回访完成")])
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=llm,
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=AgentPusher(conn, FakeNtfy(), cfg, clock),
@@ -1139,7 +1149,7 @@ async def test_event_retry_terminates_via_gave_up(tmp_path):
             raise RuntimeError("LLM 挂了")
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_BoomLlm(),
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -1215,12 +1225,16 @@ async def test_budget_exhausted_alarm_is_cancelled_not_requeued(tmp_path):
             raise RuntimeError("不该被调用")
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_BoomLlm(),
-                budget=Budget(conn, "agent", (0, 0)),      # 额度已用尽
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
+
+    # **额度写满**（从库推导，v0.2.100 起的生产路径）。
+    # 上限必须是**有限**值：`(0, 0)` 现在是"不限"（v0.2.256），不是"已用尽"。
+    _exhaust_budget(conn, clock)
 
     main = AgentMain(deps, clock)
     await main._run(main._trigger("alarm", rounds=3, deadline=0,
@@ -1283,7 +1297,7 @@ async def test_heartbeat_advances_even_when_a_post_journal_step_raises(
                                    attempts=1, usage=step.usage)
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_ScheduleLlm(),
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -1360,7 +1374,7 @@ async def test_open_turn_has_attempt_cap(tmp_path, monkeypatch):
                 attempts=1, usage=None)
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_SilentLlm(),
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -1536,7 +1550,7 @@ async def test_housekeeping_failure_does_not_stall_the_scheduler(tmp_path, monke
                 attempts=1, usage=None)
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_SilentLlm(),
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -1614,7 +1628,7 @@ async def test_long_turn_does_not_cause_back_to_back_heartbeats(tmp_path, monkey
                 attempts=1, usage=None)
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_SilentLlm(),
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -1692,7 +1706,7 @@ async def test_heartbeat_reanchor_never_shortens_the_planned_gap(tmp_path):
                 attempts=1, usage=None)
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_SlowLlm(),
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -1821,7 +1835,7 @@ async def test_backlog_of_alarms_is_drained_gradually(tmp_path):
             # **必须给 budget**：`_budget_exhausted_now()` 读不到余额时
             # fail-closed 返回 True，会把闹钟全跳过——测试就测不到积压消化了。
             from llm.budget import Budget
-            self.budget = Budget(conn, "agent", cfg.llm.budget.agent, clock=clock)
+            self.budget = Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock)
 
     main = AgentMain(_Deps(), clock)
     claimed = {"n": 0}
@@ -1955,7 +1969,7 @@ async def test_budget_exhausted_flag_follows_the_db_flag(tmp_path):
                 attempts=1, usage=None)
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=_ExhaustedLlm(),
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -2027,7 +2041,7 @@ async def test_poll_failure_does_not_stall_the_scheduler(tmp_path, monkeypatch):
     clock = FixedClock(now)
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=None,
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=None, westock=None)
@@ -2125,7 +2139,7 @@ async def test_restart_with_exhausted_quota_does_not_churn(tmp_path):
     clock = FixedClock(now)
 
     # 库里的额度真的用完了
-    _exhaust_budget(conn, cfg, clock)
+    _exhaust_budget(conn, clock)
     # 8 条待处理事件（复刻那 8 行）
     for i in range(8):
         conn.execute(
@@ -2142,7 +2156,7 @@ async def test_restart_with_exhausted_quota_does_not_churn(tmp_path):
             self.cfg = cfg
             self.clock = clock
             self.llm = None
-            self.budget = Budget(conn, "agent", cfg.llm.budget.agent, clock=clock)
+            self.budget = Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock)
             self.tools = ToolRegistry(conn, cfg, clock, mcp=None)
             self.render = lambda t: Rendered("…", 1, False, {})
             self.pusher = None
@@ -2201,7 +2215,7 @@ async def test_budget_tail_stops_without_writing_rows(tmp_path):
     # 变小了，所以测试数字也要跟着换算——否则测的就不再是那个事故场景。
     # 5283 仍低于 MIN_TURN_EST_IN(7000)，所以应当判成"跑不动"。
     from llm.budget import Budget as _B
-    b = _B(conn, "agent", cfg.llm.budget.agent, clock=clock)
+    b = _B(conn, "agent", FINITE_AGENT_BUDGET, clock=clock)
     conn.execute("INSERT OR REPLACE INTO llm_budget(day, pool, tokens_in, tokens_out)"
                  " VALUES (?, 'agent', ?, 0)", (b.day, b.limit_in - 5283))
     conn.commit()
@@ -2616,13 +2630,19 @@ async def test_budget_exhausted_skips_event_poll_entirely(tmp_path, monkeypatch)
             self.cfg = cfg
             self.clock = clock
             self.pusher = None
+            # **必须给 budget**：没有它 `_budget_exhausted_now()` 读
+            # `self.deps.budget` 抛 AttributeError，兜底 fail-closed 返回 True——
+            # 这条测试就会靠"异常"变绿，根本没走"从库推导耗尽"的路径。
+            # 给了有限上限的 Budget 后，耗尽才真的来自 `_exhaust_budget()` 写的那一行。
+            from llm.budget import Budget
+            self.budget = Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock)
 
     main = AgentMain(_Deps(), clock)
     # **从库把额度写到用完**（v0.2.100 之后唯一的正确姿势）。
     # 原来这里手设 `_quota_exhausted`/`budget_exhausted`——那正是第 7 次假绿：
     # 手设的是"当前进程的内存状态"，而真实故障是"重启后内存丢了"
     # （每次盘中部署都会重启）。这条测试因此永远抓不到真正的问题。
-    _exhaust_budget(conn, cfg, clock)
+    _exhaust_budget(conn, clock)
     main._last_day = clock.today()
     main.next_heartbeat_at = now + timedelta(hours=1)
     # 开盘回合先占掉，聚焦事件路径
@@ -2695,7 +2715,7 @@ async def test_budget_cancelled_alarms_notify_the_user_once(tmp_path):
     from llm.tools import ToolRegistry
 
     deps = Deps(conn=conn, cfg=cfg, clock=clock, llm=None,
-                budget=Budget(conn, "agent", cfg.llm.budget.agent, clock=clock),
+                budget=Budget(conn, "agent", FINITE_AGENT_BUDGET, clock=clock),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
                 pusher=_Pusher(), westock=None)

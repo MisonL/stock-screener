@@ -107,10 +107,11 @@ def conn(tmp_path):
     return c
 
 
-def deps_for(conn, script=None, pusher=None, rendered=None):
+def deps_for(conn, script=None, pusher=None, rendered=None, limits=None):
     clock = FixedClock(T0)
     return Deps(conn=conn, cfg=CFG, clock=clock, llm=FakeLlm(script),
-                budget=Budget(conn, "agent", CFG.llm.budget.agent),
+                budget=Budget(conn, "agent",
+                              limits if limits is not None else CFG.llm.budget.agent),
                 tools=ToolRegistry(conn, CFG, clock, mcp=None),
                 render=rendered or (lambda t: Rendered("…", 1, False, {})),
                 pusher=pusher if pusher is not None else FakePusher(),
@@ -230,9 +231,12 @@ async def test_ctx_grounding_without_tool_calls(conn):
 
 
 async def test_budget_exhausted_skips_model(conn):
-    d = deps_for(conn, script=[emit(speak=True)])
+    # **上限配 0 = 不限**（v0.2.256，仓库默认已改成 [0, 0]）：要测"额度用尽"
+    # 必须自己钉一个有限上限，再把它扣光。
+    limits = (1000, 100)
+    d = deps_for(conn, script=[emit(speak=True)], limits=limits)
     # 新模型没有"事后 charge"：直接把额度扣光（扣到限额）
-    d.budget.deduct(CFG.llm.budget.agent[0], CFG.llm.budget.agent[1])
+    assert d.budget.deduct(*limits), "前提不成立：有限额度没扣进去"
     r = await run_with_deadline(event_trigger(), d)
     assert r.decision.kind == "error" and "预算" in (r.why or "")
     assert d.llm.sent == []                                   # 一次模型都没调

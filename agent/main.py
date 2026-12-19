@@ -597,6 +597,10 @@ class AgentMain:
         agent 从 14:22 起就没再产出回合，而当天真实额度还剩 41%。
         """
         try:
+            # **不限预算时没有"提前耗尽"这回事**（v0.2.256）：上限配 0，
+            # 这段诊断（预扣 vs 真实差几倍）没有对象，出空串。
+            if getattr(self.deps.budget, "unlimited", False):
+                return ""
             limit_in = max(1, int(self.deps.budget.limit_in))
             limit_out = max(1, int(self.deps.budget.limit_out))
             used_in, used_out = self.deps.budget._used()      # noqa: SLF001
@@ -1139,6 +1143,11 @@ class AgentMain:
         """
         try:
             budget = self.deps.budget
+            # **不限预算就没有配速这回事**（v0.2.256）：配速的目的是把一份固定额度
+            # 摊到全天（见 `_paced_out`）；上限配 0 = 不限，没有额度可摊，
+            # 不许再拿 "used / 0" 把心跳永远掐掉。
+            if getattr(budget, "unlimited", False):
+                return 0.0
             limit_in = max(1, int(budget.limit_in))
             limit_out = max(1, int(budget.limit_out))
         except Exception:                               # noqa: BLE001

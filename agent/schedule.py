@@ -135,12 +135,24 @@ def schedule_alarm(conn, turn_id: int, due_at: str, market: str,
     return cur.lastrowid
 
 
-def due_alarms(conn, now: datetime) -> list[dict]:
-    """到期且未认领的闹钟。"""
-    rows = conn.execute(
-        "SELECT id, created_at, due_at, market, target, note, status, fired_turn"
-        " FROM agent_schedule WHERE status = 'pending' AND due_at <= ?"
-        " ORDER BY due_at LIMIT 10", (now.isoformat(),)).fetchall()
+def due_alarms(conn, now: datetime, min_due: str | None = None) -> list[dict]:
+    """到期且未认领的闹钟。
+
+    `min_due`：**只取 `due_at` 不早于它的那些**（ISO 串）。用来把「迟太久、
+    问题已经过时的闹钟」挡在门外（v0.2.255）——它们留在 `pending`，由收盘清扫
+    的 `_answer_missed_alarms` 用真实收盘数据补答，而不是几小时后再补跑一轮
+    去回答一个开盘时的问题。
+
+    **必须在 SQL 里挡，不能取回 10 条再在 Python 里过滤**：积压超过 10 条时，
+    `LIMIT 10` 取回的是最旧的 10 条（全是陈货），新鲜的闹钟反而取不到。
+    """
+    sql = ("SELECT id, created_at, due_at, market, target, note, status, fired_turn"
+           " FROM agent_schedule WHERE status = 'pending' AND due_at <= ?")
+    params: list = [now.isoformat()]
+    if min_due is not None:
+        sql += " AND due_at >= ?"
+        params.append(min_due)
+    rows = conn.execute(sql + " ORDER BY due_at LIMIT 10", params).fetchall()
     return [{"id": r[0], "created_at": r[1], "due_at": r[2], "market": r[3],
              "target": r[4], "note": r[5], "status": r[6], "fired_turn": r[7]}
             for r in rows]

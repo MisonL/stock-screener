@@ -1786,6 +1786,12 @@ async def test_backlog_of_alarms_is_drained_gradually(tmp_path):
     而这正是 `sweep_stale_alarms` docstring 里列为"要防的事故"那种形状。
 
     这里放 10 条同时到期的闹钟，断言单轮只跑 2 条（积压照样能被下一轮消化）。
+
+    **v0.2.255 把积压时间挪进新鲜窗口**（12:20 排、13:00 恢复 = 迟到 40 分钟）：
+    原来用「上午 9:30 排的、13:00 恢复」当场景，而那条线现在正好是**不再补跑**的
+    一类（迟到超过 `ALARM_MAX_LATE_MIN` 的闹钟留给收盘补答，见
+    `test_stale_alarm_not_fired.py`）。本测试要钉的是**每轮限量**，与新鲜度无关，
+    所以只把场景改到窗口内，不改断言。
     """
     from agent.main import ALARM_MAX_PER_ONCE, AgentMain
     from agent.schedule import due_alarms, schedule_alarm
@@ -1798,12 +1804,12 @@ async def test_backlog_of_alarms_is_drained_gradually(tmp_path):
     cfg = load_config(Path("config"))
     conn = connect(tmp_path / "backlog.db")
     migrate(conn)
-    now = datetime(2026, 11, 19, 13, 0, tzinfo=SH)      # 上午宕机，13:00 才恢复
+    now = datetime(2026, 11, 19, 13, 0, tzinfo=SH)      # 午间短暂停摆，13:00 才恢复
     clock = FixedClock(now)
     for i in range(10):
-        due = now.replace(hour=9, minute=30 + i)
+        due = now.replace(hour=12, minute=20 + i)
         schedule_alarm(conn, turn_id=i + 1, due_at=due.isoformat(), market="cn_main",
-                       target="sh600519", note=f"上午的回访{i}", now=due)
+                       target="sh600519", note=f"午间的回访{i}", now=due)
     assert len(due_alarms(conn, now)) == 10, "前提不成立：应当有 10 条同时到期"
 
     class _Deps:

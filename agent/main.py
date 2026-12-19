@@ -79,6 +79,24 @@ ALARM_SWEEP_EVERY_S = 60
 #: 单轮 `_once()` 最多跑几个闹钟回合。宕机后积压十几条同时到期时，
 #: 一口气串行跑完会连着烧掉上百轮 LLM；每轮限 2 条，积压照样被消化。
 ALARM_MAX_PER_ONCE = 2
+#: 闹钟最多允许迟到多少分钟（v0.2.255）。
+#:
+#: 生产实测（56 条已触发的闹钟）：中位迟到 **202 分钟**，`> 60 分钟` 的 35 条
+#: 吃掉 1,600,001 输入 token——占全部闹钟回合 token 的 70%。成因不是宕机，是
+#: 通道 B 的额度闸门：上午 8 条名额 09:35 用满后闹钟一律不认领（"额度一满必被
+#: 丢弃，跑了也是浪费"），到 13:00 / 14:00 窗口重开才放行，于是「开盘 6 分钟后
+#: 看…」这种问题在下午 2 点被回答，用的还是下午的数据。
+#:
+#: 120 分钟这个界线是照着两个**必须保住**的场景取的（见
+#: `test_sweep_keeps_todays_alarms_even_if_late`，v0.2.90）：进程 10:30 才拉起、
+#: 09:20 的回访迟到 70 分钟；盘中短暂重启、09:30 的回访 10:40 恢复迟到 70 分钟。
+#: 两类都远小于 120；而额度闸门积压的实测分布 p50 就是 202 分钟。
+#:
+#: **不认领、不取消**：迟到超过这个线只是本轮不跑，闹钟留在 `pending`，
+#: 15:05 收盘清扫的 `_answer_missed_alarms` 会用真实收盘数据把它们答一遍
+#: （它只查 `status='pending'`），用户照样收到回访结论，只是不再拿下午的数据
+#: 去回答开盘的问题，也不再为它烧一整个回合。
+ALARM_MAX_LATE_MIN = 120
 OPEN_TURN_AT = (9, 26)
 #: 开盘回合每天最多试几次（防"日志写不出来 → 每 2 秒重跑一次"）
 OPEN_TURN_MAX_ATTEMPTS = 3
@@ -1762,16 +1780,24 @@ class AgentMain:
         # **通道 B 满了，闹钟回合同样是纯浪费**：闹钟便签也拿不到 critical，
         # 额度一满必被丢弃。闹钟本身不认领、不消耗，等明天或额度恢复再跑。
         cap_full = self._channel_b_full()
-        if cap_full and due_alarms(self.deps.conn, now):
+        # **迟太久（> `ALARM_MAX_LATE_MIN`）的闹钟不再补跑**（v0.2.255）。
+        # 实测这是额度闸门的常态副作用：上午 8 条名额 09:35 用满 → 闹钟全被
+        # 扣住 → 13:00 / 14:00 窗口重开才放行，56 条已触发闹钟里 35 条迟到
+        # 超 2 小时（中位 202 分钟，160 万输入 token），「开盘 6 分钟后看…」
+        # 在下午 2 点被回答。它们留在 pending，由 15:05 收盘清扫的
+        # `_answer_missed_alarms` 用真实收盘数据补答。
+        fresh_from = (now - timedelta(minutes=ALARM_MAX_LATE_MIN)).isoformat()
+        due_now = due_alarms(self.deps.conn, now, min_due=fresh_from)
+        if cap_full and due_now:
             # **必须 count_only**：闹钟 2 秒轮询一次，写明细会在一小时内
             # 灌进 1800 行 `agent_turn`，直接越过 watchdog 的空转阈值（1000/小时）。
             # 同心跳：满额通知含推送，放线程里跑（v0.2.227）。
             await asyncio.to_thread(self._record_cap_skip, now,
                                     wake_kind="alarm", count_only=True)
-        elif paced and due_alarms(self.deps.conn, now):
+        elif paced and due_now:
             self._record_paced_skip(now, wake_kind="alarm", count_only=True)
         for alarm in ([] if (self.budget_exhausted or paced or cap_full)
-                      else due_alarms(self.deps.conn, now)[:ALARM_MAX_PER_ONCE]):
+                      else due_now[:ALARM_MAX_PER_ONCE]):
             # **先认领再跑**：不认领的话，60 秒的闹钟回合期间 2 秒后的下一轮会把同一个
             # 闹钟再取出一次，形成重复回合
             if not after_alarm(self.deps.conn, alarm["id"]):

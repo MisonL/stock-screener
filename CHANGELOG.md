@@ -1,5 +1,34 @@
 ## [Unreleased]
 
+### 修复：收盘补答不再在 15:00 抢跑，没答上的回访会点名说明
+
+生产实测 2026-12-15 / 12-16：收盘补答在 **15:00:00** 就推出了，正文里一只股票的
+收盘价都没有，只有 14:40 的板块与广度（却标着「以上为收盘数据」），而 EOD 的日线
+15:05 才落库（12-17 / 12-18 正常，15:06 / 15:07 带个股）。差别在一行守门：
+
+    if conn.execute("SELECT 1 FROM daily_bars WHERE date = ? LIMIT 1", (today,)) ...
+
+「当天有任意一行 bar」被**盘中写进来的半成品**满足：09:35 的缺口自愈（`gap_heal`）
+把 tencent 日线里今天那根（收盘价 = 此刻价）原样落进了 `daily_bars`
+（`fetch_log` 里 `sz000972 / backfill / ok / 2026-12-15T09:35:00` 就是那一次）。
+补答因此提前发车，还把 `review.missed_alarms.<日>` 记成已完成，15:05 之后不再重试。
+
+- `jobs/backfill.py`：回填 / 缺口自愈**不写「今天」那根未定盘的 bar**
+  （`_drop_unsettled`，与 `jobs/eod.py` 缺口补拉同一条 `b.date < today` 口径）。
+  今天那根 bar 的权威来源只有 EOD 的收盘快照。
+- `agent/main.py`：守门改成 `_eod_settled(today)` —— 要 `job_state['eod.<日>']`
+  完成标记（`eod_job` / `startup_recovery` 真跑完才写，`eod_watchdog` 15:45 还会补）
+  **且**当天有 bar；盘中任何一行 bar 都不再放行。
+- `agent/main.py` + `agent/review.py`：补答没覆盖到的回访不再静默留到次日被
+  「跨交易日作废」吞掉（生产 12-15~12-18 每天 3~11 条）——摘要里点名
+  「另有 N 条回访这次没能回答：xxx、yyy」，并以 `收盘补答未覆盖（已在摘要中说明）`
+  关闭。名字取 `stock_meta`，板块取当天快照全名，取不到就用代码本身。
+- 测试：`tests/agent/test_missed_alarm_review.py` 的 `conn` 夹具补上 `eod.<日>` 标记，
+  新增 2 条（只有盘中半成品 bar 必须等、标记落地后立刻放行）并改写
+  `test_only_covered_alarms_are_closed`（未覆盖的要点名并以准确原因关闭）；
+  `tests/jobs/test_backfill_settled_bar.py` 新增 2 条（今天那根不落库、
+  上游没带今天那根时历史一根不少）。
+
 ## [0.2.256] - 2026-12-19
 
 ### 变更：日预算不再设上限——`0` 表示不限，agent 不会再因为「额度用完」在盘中闭嘴

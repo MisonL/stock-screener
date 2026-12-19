@@ -80,6 +80,7 @@ def backfill(cfg, http, conn, codes: list[str] | None = None, count: int = 1700,
     report = BackfillReport()
     consec_fail = 0
     total = len(codes)
+    today = _today_ymd()
     for index, code in enumerate(codes, start=1):
         if code in done_codes and code not in pending:
             report.skipped += 1
@@ -103,7 +104,7 @@ def backfill(cfg, http, conn, codes: list[str] | None = None, count: int = 1700,
             continue
         consec_fail = 0
 
-        kept = _drop_placeholders(bars)
+        kept = _drop_placeholders(_drop_unsettled(bars, today))
         if not kept:
             report.empty += 1
             _log(conn, code, 0, "empty")
@@ -214,6 +215,28 @@ def _drop_placeholders(bars):
         for i, bar in enumerate(bars)
         if not bar.is_placeholder(bar.date, prev_close=bars[i - 1].close if i else None)
     ]
+
+
+def _today_ymd() -> int:
+    """执行当天的 YYYYMMDD（上海时区）。单独拎出来是为了测试能钉日期。"""
+    return int(datetime.now(SH).strftime("%Y%m%d"))
+
+
+def _drop_unsettled(bars, today: int):
+    """丢掉"今天"这根还没定盘的 bar（v0.2.257）。
+
+    tencent 日线在盘中会把当前这根一并带回来（收盘价 = 此刻价）。回填 /
+    缺口自愈（09:35 的 gap_heal）若在盘中跑，`_write` 会把这根半成品当
+    "当天收盘"写进 `daily_bars`：
+
+    - 15:00 收盘补答的守门（"当天有 bar"）被这一行误满足 → 补答在 EOD
+      （15:05）之前发车，正文里一只票都没有（生产实测 2026-12-15/16）；
+    - 今天那根 bar 的权威来源是 EOD 的收盘快照（`jobs/eod.py` 的
+      `snapshot_eod`），回填不该抢写。
+
+    `jobs/eod.py` 的缺口补拉早就按 `b.date < today` 滤过，这里照同一条口径。
+    """
+    return [b for b in bars if int(b.date) < today]
 
 
 def _write(conn, code: str, bars) -> None:

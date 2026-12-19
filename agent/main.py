@@ -1264,6 +1264,28 @@ class AgentMain:
         self.deps.conn.commit()
         return cur.rowcount
 
+    def _eod_settled(self, today: int) -> bool:
+        """当天的收盘数据**定盘了没**（v0.2.257）。
+
+        原来的守门是 `SELECT 1 FROM daily_bars WHERE date = ? LIMIT 1`——
+        「当天有任意一行 bar」。它能被盘中写进来的半成品满足：09:35 的
+        gap_heal 回填把 tencent 日线里今天那根（收盘价 = 此刻价）落进
+        `daily_bars`（回填侧 v0.2.257 起已不再写今天那根，但守门不能靠别人
+        不犯错）。生产实测 2026-12-15 / 12-16：补答在 15:00:00 就发车，
+        正文只有 14:40 的板块/广度、个股一个没答，还被标成「以上为收盘数据」。
+
+        判据两条都要：
+        ① `job_state['eod.<日>']` 存在 —— `jobs` 的 EOD（含出池）真跑完才写的
+           （`eod_job` 与 `startup_recovery` 两条路径都会写）；
+        ② 当天至少有一行 bar —— 防御「标记在、数据却空」的异常形态。
+        """
+        conn = self.deps.conn
+        if conn.execute("SELECT 1 FROM job_state WHERE name = ?",
+                        (f"eod.{today}",)).fetchone() is None:
+            return False
+        return conn.execute("SELECT 1 FROM daily_bars WHERE date = ? LIMIT 1",
+                            (today,)).fetchone() is not None
+
     def _answer_missed_alarms(self, now, today: int) -> None:
         """把当天**没跑成**的闹钟，用真实收盘数据合成一条补答。
 
@@ -1298,12 +1320,19 @@ class AgentMain:
             if refused:
                 return self._report_schedule_refusals(today, refused)
             return "done"
-        # **必须等当日日线落库**（v0.2.163，Codex 审查发现）：`close_sweep` 在
-        # 15:00 就被 `now.hour >= 15` 触发，而 `run_eod` 的定时是 **15:05**。
-        # 不等的话补答只能拿到快照广度、正文里一只票都没有，却会把当天所有闹钟
-        # 关成"已用收盘数据补答"——用户拿到的是一句涨停家数，股票一个没答。
-        if conn.execute("SELECT 1 FROM daily_bars WHERE date = ? LIMIT 1",
-                        (today,)).fetchone() is None:
+        # **必须等当日收盘数据定盘**（v0.2.163 起，v0.2.257 收紧判据）：
+        # `close_sweep` 在 15:00 就被 `now.hour >= 15` 触发，而 `run_eod` 的定时
+        # 是 **15:05**。不等的话补答只能拿到快照广度、正文里一只票都没有，却会
+        # 把当天所有闹钟关成"已用收盘数据补答"——用户拿到的是一句涨停家数，
+        # 股票一个没答。
+        #
+        # 原来的守门是「当天有任意一行 bar」，它能被**盘中写进来的半成品**满足：
+        # 09:35 的 gap_heal 回填把 tencent 日线里今天那根（收盘价 = 此刻价）落进了
+        # `daily_bars`。生产实测 2026-12-15 / 12-16：补答在 15:00:00 就发车，
+        # 正文只有 14:40 的板块与广度（还标成「以上为收盘数据」），个股一个没答，
+        # `review.missed_alarms.<日>` 还被记成已完成、15:05 之后不再重试。
+        # 判据改成 `eod.<日>` 完成标记——它由 `jobs` 的 EOD（含出池）真跑完才写。
+        if not self._eod_settled(today):
             return "wait"
         from agent import review
 
@@ -1346,6 +1375,42 @@ class AgentMain:
                         f"（模型可能已经答应过回访，这些不会发生）。")
         except Exception:                            # noqa: BLE001 —— 说明文字不该影响推送
             why = ""
+        # **只关「确实被这条补答答到」的闹钟**（v0.2.163）：正文最多点名 6 只个股
+        # + 3 个指数 + 3 个板块（v0.2.235 起），把 19 条全关会替没答到的那 13 条撒谎。
+        # 无代码的闹钟（问广度/家数）只在正文确实带了广度时才算答到。
+        covered_set = set(covered)
+        has_breadth = "涨停" in body
+        to_close = []
+        left = []
+        for rid, target, note in rows:
+            codes_here = set(review.codes_in([note or ""]))
+            if target:
+                codes_here.add(target)
+            if codes_here:
+                if codes_here & covered_set:
+                    to_close.append(rid)
+                else:
+                    left.append((rid, target, note))
+            elif has_breadth:
+                to_close.append(rid)
+            else:
+                left.append((rid, target, note))
+        # **没答到的回访不能静默留到次日**（v0.2.257）：生产 12-15~12-18 每天
+        # 3~11 条 pending 就这样被 `sweep_stale_alarms` 以「跨交易日作废」吞掉——
+        # 用户既等不到答案，也收不到一句"没答上"。这里在摘要里点名，并在推送
+        # 成功后以准确原因关掉（关闹钟必须在推送成功之后，见下）。
+        if left:
+            labels = []
+            for _rid, target, note in left:
+                code = target or next(iter(review.codes_in([note or ""])), "")
+                if code:
+                    labels.append(review.display_name(conn, today, code))
+                else:
+                    labels.append((note or "").strip()[:14] or "未写标题的回访")
+            shown = "、".join(labels[:6])
+            if len(labels) > 6:
+                shown += f" 等 {len(labels)} 条"
+            body = f"{body}\n另有 {len(left)} 条回访这次没能回答：{shown}。"
         decision = TurnDecision(
             kind="speak", speak=True, level="P2",
             body=f"今日有 {len(rows)} 条回访没跑成{why}。{body}")
@@ -1358,21 +1423,6 @@ class AgentMain:
                 critical=True)
         if not seq:
             return "wait"                # 保留 pending，下一轮重试
-        # **只关「确实被这条补答答到」的闹钟**（v0.2.163）：正文最多点名 6 只个股
-        # + 3 个指数 + 3 个板块（v0.2.235 起），把 19 条全关会替没答到的那 13 条撒谎。
-        # 无代码的闹钟（问广度/家数）只在正文确实带了广度时才算答到。
-        covered_set = set(covered)
-        has_breadth = "涨停" in body
-        to_close = []
-        for rid, target, note in rows:
-            codes_here = set(review.codes_in([note or ""]))
-            if target:
-                codes_here.add(target)
-            if codes_here:
-                if codes_here & covered_set:
-                    to_close.append(rid)
-            elif has_breadth:
-                to_close.append(rid)
         with conn:
             if to_close:
                 marks = ",".join("?" for _ in to_close)
@@ -1381,6 +1431,13 @@ class AgentMain:
                     f" cancelled_reason = ? WHERE id IN ({marks})"
                     f" AND status = 'pending'",
                     ("已用收盘数据补答", *to_close))
+            if left:
+                marks = ",".join("?" for _ in left)
+                conn.execute(
+                    f"UPDATE agent_schedule SET status = 'cancelled',"
+                    f" cancelled_reason = ? WHERE id IN ({marks})"
+                    f" AND status = 'pending'",
+                    ("收盘补答未覆盖（已在摘要中说明）", *(r[0] for r in left)))
             conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')",
                          (key,))
         return "done"

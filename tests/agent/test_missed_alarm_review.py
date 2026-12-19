@@ -38,6 +38,9 @@ def conn(tmp_path):
                   (json.dumps({"rows": [
                       {"code": "a", "price": 11.0, "prev_close": 10.0, "up": 11.0, "down": 9.0},
                       {"code": "b", "price": 9.0, "prev_close": 10.0, "up": 11.0, "down": 9.0}]}),))
+        # EOD 完成标记：`jobs` 的 eod（含出池）真的跑完才写它。
+        # v0.2.257 起收盘补答以它为准，不再只看“当天有没有任意一行日线”。
+        c.execute("INSERT INTO job_state(name, value) VALUES ('eod.20261127', 'done')")
     return c
 
 
@@ -267,6 +270,54 @@ def test_waits_when_data_lands_again(conn):
     assert "飞利信 收 4.01" in pushed[0][0], "日线在却只报了广度"
 
 
+def test_stray_intraday_bar_does_not_trigger_answer(conn):
+    """**当天有任意一行 bar != 日线已落库**（v0.2.257，生产实测 12-15/12-16）。
+
+    现场：09:35 的 gap_heal 把 tencent 日线里**今天那根未定盘的 bar** 写进了
+    `daily_bars`；15:00 收盘清扫的守门 `SELECT 1 FROM daily_bars WHERE date=?`
+    被这一行满足 → 补答在 EOD（15:05）之前就发车，正文里一只票都没有（只有
+    14:40 的板块/广度，却被标成「以上为收盘数据」），还把
+    `review.missed_alarms.<日>` 记成已完成、15:05 之后不再重试。
+
+    判据改成 `eod.<日>` 完成标记：它由 `jobs` 的 EOD（含出池）真跑完才写。
+    """
+    with conn:
+        conn.execute("DELETE FROM daily_bars WHERE date = 20261127")
+        conn.execute("DELETE FROM job_state WHERE name = 'eod.20261127'")
+        # 盘中半成品 bar（gap_heal 写进来的那种），不是闹钟问的票
+        conn.execute(
+            "INSERT INTO daily_bars(code, date, open, high, low, close, volume, amount, source)"
+            " VALUES ('sz000972', 20261127, 3.5, 3.55, 3.49, 3.52, 1, 1, 'tencent')")
+    _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")
+    pushed = []
+    status = _boss(conn, pushed)._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 0, tzinfo=SH), 20261127)
+
+    assert status == "wait", f"只有盘中半成品 bar 就发补答了：{status}"
+    assert pushed == [], "收盘数据没定型就推了消息"
+    assert conn.execute("SELECT status FROM agent_schedule").fetchone()[0] == "pending", \
+        "数据没定型就把闹钟关了"
+    assert conn.execute("SELECT 1 FROM job_state WHERE name = 'review.missed_alarms.20261127'"
+                        ).fetchone() is None, "提前写了幂等键，当天 15:05 之后不会再重试"
+
+
+def test_answer_starts_once_the_eod_marker_lands(conn):
+    """同一套数据，EOD 完成标记一出现就放行——证明 `wait` 是被标记解除的。"""
+    with conn:
+        conn.execute("DELETE FROM job_state WHERE name = 'eod.20261127'")
+    _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")
+    pushed = []
+    boss = _boss(conn, pushed)
+    assert boss._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 5, tzinfo=SH), 20261127) == "wait"
+
+    with conn:
+        conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES ('eod.20261127','done')")
+    assert boss._answer_missed_alarms(
+        datetime(2026, 11, 27, 15, 40, tzinfo=SH), 20261127) == "done"
+    assert len(pushed) == 1 and "飞利信 收 4.01" in pushed[0][0]
+
+
 def test_push_failure_keeps_alarms_pending(conn):
     """**推送没成功就不能关闹钟**：`agent_note` 在通道 B 上限 / ntfy 失败时返回 None。
 
@@ -288,7 +339,12 @@ def test_push_failure_keeps_alarms_pending(conn):
 
 
 def test_only_covered_alarms_are_closed(conn):
-    """**只关真被答到的**：正文最多点名 6 只，把没答到的也关掉就是替它撒谎。"""
+    """**只关真被答到的**：正文最多点名 6 只，把没答到的也关掉就是替它撒谎。
+
+    v0.2.257 起没答到的那条不能再留成 pending 等次日「跨交易日作废」——
+    那等于用户承诺的回访被静默丢弃（生产 12-15~12-18 每天 3~11 条）。
+    现在：摘要里点名说明它没能回答，并以准确原因关掉。
+    """
     _add_alarm(conn, "2026-11-27T14:32:13", "看飞利信能否收回 3.9954")     # 有日线
     _add_alarm(conn, "2026-11-27T14:40:00", "史丹利 7.81 守住没", target="sz002588")  # 无日线
     _add_alarm(conn, "2026-11-27T14:45:00", "涨停家数守住 300 没")           # 纯广度
@@ -297,12 +353,19 @@ def test_only_covered_alarms_are_closed(conn):
     _boss(conn, pushed)._answer_missed_alarms(
         datetime(2026, 11, 27, 15, 30, tzinfo=SH), 20261127)
 
-    closed = {r[0] for r in conn.execute(
-        "SELECT note FROM agent_schedule WHERE status = 'cancelled'")}
-    pending = {r[0] for r in conn.execute(
-        "SELECT note FROM agent_schedule WHERE status = 'pending'")}
-    assert closed == {"看飞利信能否收回 3.9954", "涨停家数守住 300 没"}, closed
-    assert pending == {"史丹利 7.81 守住没", }, f"没答到的被关了：{closed}"
+    closed = {r[0]: r[1] for r in conn.execute(
+        "SELECT note, cancelled_reason FROM agent_schedule WHERE status = 'cancelled'")}
+    assert closed == {
+        "看飞利信能否收回 3.9954": "已用收盘数据补答",
+        "涨停家数守住 300 没": "已用收盘数据补答",
+        "史丹利 7.81 守住没": "收盘补答未覆盖（已在摘要中说明）",
+    }, closed
+    assert conn.execute(
+        "SELECT count(*) FROM agent_schedule WHERE status = 'pending'").fetchone()[0] == 0, \
+        "没被答到的闹钟还留成 pending，次日会被「跨交易日作废」静默吞掉"
+    body = pushed[0][0]
+    assert "sz002588" in body, f"未覆盖的回访没在摘要里点名：{body}"
+    assert "1 条回访这次没能回答" in body, body
 
 
 def test_close_sweep_reports_not_ready(conn):

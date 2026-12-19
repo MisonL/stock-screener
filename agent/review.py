@@ -167,6 +167,26 @@ def _named_sectors(notes, sectors: dict) -> list[str]:
     return [code for _n, _len, code in sorted(scored, key=lambda t: (-t[0], -t[1], t[2]))]
 
 
+def display_name(conn, trade_date: int, code: str) -> str:
+    """代码 → 用户看得懂的名字（v0.2.257）。
+
+    摘要里点名"这次没能回答的回访"时用：个股取 `stock_meta.name`，板块取当天
+    板块快照里的全名，都没有就**原样返回代码**——不编名字。
+    """
+    try:
+        row = conn.execute(
+            "SELECT name FROM stock_meta WHERE code = ? AND name IS NOT NULL"
+            " AND name <> '' AND name <> code", (code,)).fetchone()
+        if row and row[0]:
+            return str(row[0])
+    except sqlite3.Error:
+        pass
+    sec = _sector_moves(conn, trade_date).get(code)
+    if sec and sec.get("name"):
+        return str(sec["name"])
+    return code
+
+
 def build(conn, notes, trade_date: int, *, targets=()) -> tuple[str, list[str]]:
     """生成补答正文与点名的代码列表。
 

@@ -125,6 +125,12 @@ PACE_TOLERANCE_DEFAULT = 0.15
 #: 开盘后的"免配速"地板：刚开盘允许先把开场的事情做完，不能因为它还没花时间就禁言。
 PACE_FLOOR_DEFAULT = 0.35
 
+#: 预算耗尽通知的**发送失败退避**（秒）。
+#:
+#: `budget_exhausted` 分支挂在 2 秒一轮的 `_once()` 上：发送失败时不退避，
+#: 就是每 2 秒撞一次 ntfy（一次阻塞 10 秒），通知通道本身会被拖垮。
+BUDGET_NOTICE_RETRY_S = 300
+
 #: 交易时段（分钟数合计 260）：09:15–11:30 与 13:00–15:05。
 _SESSIONS = ((9 * 60 + 15, 11 * 60 + 30), (13 * 60, 15 * 60 + 5))
 
@@ -597,6 +603,67 @@ class AgentMain:
                          f"[{_ceil_thousand(limit_in * ratio)}, "
                          f"{_ceil_thousand(limit_out * ratio)}]")
         return note
+
+    def _notify_budget_exhausted(self, now) -> None:
+        """预扣额度用尽时推一条运维通知（**每个自然日一条**）。
+
+        为什么这条必须有（2026-12-16 / 12-17 生产实测）：`_once()` 一读到
+        `budget_exhausted` 就 `polled = []`、心跳/闹钟/开盘回合全部分支跳过，
+        于是当天剩下的时间**一条回合都不再产出**——
+
+            | 日期  | 预扣（输入 / 输出）              | 最后一条回合 | 之后 expired 的事件 |
+            |-------|---------------------------------|--------------|---------------------|
+            | 12-16 | 8,687,169/10.5M ; 1,100,000 顶满 | 14:40:19     | 5                   |
+            | 12-17 | 10,496,238/10.5M ; 1,079,000    | 14:29:29     | 7                   |
+            | 正常日 | 3.5-4.1M/10.5M ; 0.39-0.54M     | 14:58-15:02  | 0                   |
+
+        当天真实用量只有限额的 52% / 41%（输入）与 18% / 26%（输出）——先用完的是
+        保守预扣。而此前唯一的痕迹是 `budget_gap_note()` 那一行容器日志：
+        标记 `_gap_noted_day` 在内存里，容器一重启（= 每次盘中部署）就丢，日志也随
+        容器销毁一起没了；`api/watchdog.py` 又按设计因 `budget_exhausted` 静音
+        `agent_stalled` / `llm_down`。结果是手机上什么都不收到，现象只有一个
+        「尾盘忽然不说话」——与 `test_budget_gap_note` 想根治的正是同一件事，
+        只差把诊断从日志搬到推送。
+
+        口径与 `_notify_cap_exhausted` 一致：走豁免通道（`agent_note_ops`，
+        不占行情额度、也不被通道 B 上限挡住——最需要它的时候正好是额度满的时候），
+        **只有真的发出去才写幂等键**（v0.2.177 的坑：先发标记后发消息，
+        库里记着"通知过"而用户没收到）。发送失败按 `BUDGET_NOTICE_RETRY_S` 退避，
+        因为本方法在 2 秒一轮的循环里。
+        """
+        try:
+            day = self.clock.today()
+            key = f"agent.budget_notice.{day}"
+            if self.deps.conn.execute(
+                    "SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone() is not None:
+                return                            # 今天已经通知过
+            last = getattr(self, "_budget_notice_try", None)
+            if last is not None and (now - last).total_seconds() < BUDGET_NOTICE_RETRY_S:
+                return                            # 退避窗口内，别每 2 秒撞一次 ntfy
+            self._budget_notice_try = now
+            pusher = getattr(self.deps, "pusher", None)
+            if pusher is None:
+                return                            # 影子期/测试没有推送通道：不写键
+            note = self.budget_gap_note()
+            if not note:
+                return                            # 诊断算不出来就别推空话，下轮重试
+            from agent.decision import TurnDecision
+
+            body = (f"今日 agent 额度已按预扣口径用尽，"
+                    f"{now.astimezone(SH):%H:%M} 起不再产出行情回合，明天开盘恢复。"
+                    f"{note.replace('**', '')}。")
+            decision = TurnDecision(kind="speak", speak=True, level="P2", body=body)
+            seq = pusher.agent_note(decision, None, None, None,
+                                    exempt_from_total_cap=True,
+                                    exempt_from_channel_b_cap=True,
+                                    critical=True)
+            if not seq:
+                return                            # 没发出去：不写键，退避后重试
+            with self.deps.conn:
+                self.deps.conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, '1')", (key,))
+        except Exception:                          # noqa: BLE001 —— 通知失败绝不能影响主循环
+            logging.getLogger("agent").warning("预算耗尽通知失败", exc_info=True)
 
     def beat_detail(self) -> dict:
         """心跳线程的 `detail`（`service_heartbeat.detail` 的内容）。
@@ -1504,6 +1571,10 @@ class AgentMain:
         self._maybe_probe_budget()
         self.budget_exhausted = self._budget_exhausted_now()
         if self.budget_exhausted:
+            # **推一条通知**（v0.2.254）：日志里的 `budget_gap_note` 只有看容器的人
+            # 看得到，手机上一个字都收不到（2026-12-16 / 12-17 实测）。
+            # 含 ntfy 推送，放工作线程（v0.2.227 同类约定）。
+            await asyncio.to_thread(self._notify_budget_exhausted, now)
             # **额度一耗尽就把差距说清楚**（v0.2.186）：否则现象只有"下午忽然不
             # 说话"，而没人知道真实可能才用了一半。每天只喊一次，避免 2 秒一轮刷屏。
             today = self.clock.today()

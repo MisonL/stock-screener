@@ -863,26 +863,18 @@ def prune_old_images(host: str) -> str | None:
     return str(n)
 
 
-#: **紧急回收**线：磁盘越过这个百分比，构建缓存压到 `CACHE_KEEP_GB_EMERGENCY`。
-#:
-#: 历史：原来只有这一档、定在 95，理由是"这台机器常年 85~90%，清缓存会让
-#: 每次发版满核重建，用 CPU 换磁盘是换错方向"。**那个稳态已经不成立了**：
-#: 2026-12-11 实测磁盘 68%，而 docker 的 builder 缓存**默认没有上限**，
-#: 长到 32.87GB（22.84GB 可回收）——部署越频繁涨得越大，等 95% 才动手时
-#: 其它项目已经在写满边缘。所以加了下面的常规档，本档只负责"逼近写满"。
-DISK_RECLAIM_PCT = 95.0
-
-#: **常规封顶**线：磁盘越过它就把构建缓存压到 `CACHE_KEEP_GB`。
+#: **构建缓存回收线**：磁盘越过它，验收通过后跑一次 `docker builder prune -f`。
 #:
 #: 75% 与 `jobs/cleanup.py` 的 P2 磁盘水位一致：告警说"磁盘高了"的时候，
 #: 下一次部署就顺手把可回收的那部分收掉，而不是只告警不动手。
-#: 两种档位都**不清到 0**：`--keep-storage` 按最久未用先删，最近构建用的层
-#: 都留着，重建代价只落在"上一版之后就没再用过"的旧层上。
 #: 构建缓存无法按项目筛，动它会牵连同机 WeKnora/selfhost/langbot——
 #: 所以 75% 以下一律不碰。
+#:
+#: 这里原本还有第二档（95% 紧急档）和 `CACHE_KEEP_GB(20)` /
+#: `CACHE_KEEP_GB_EMERGENCY(5)` 两个"封顶值"，靠 `--keep-storage` 实现。
+#: **2026-12-18 实测该参数在本机 docker 上已失效**（见 `prune_build_cache`），
+#: 两档差别随之失去意义，一并去掉。
 DISK_CACHE_CAP_PCT = 75.0
-CACHE_KEEP_GB = 20
-CACHE_KEEP_GB_EMERGENCY = 5
 
 
 #: **不能部署的时间窗口（本地时间）**。`up -d --force-recreate` 会同时重启
@@ -1284,23 +1276,27 @@ def host_disk_pct(host: str) -> float | None:
     return min(100.0, max(0.0, 100.0 * used / (used + avail)))
 
 
-def prune_build_cache(host: str, keep_gb: int = 5) -> str:
-    """把构建缓存**压到 `keep_gb` 以内**，返回 `docker` 报的回收量。
+def prune_build_cache(host: str) -> str:
+    """回收**未在用**的构建缓存，返回 `docker` 报的回收量。
+
+    **为什么是 `docker builder prune -f`（不带空间限制），不是 `--keep-storage N GB`**
+    （2026-12-18 生产实测）：本机 buildx 0.31.2 已把 `--keep-storage` 标为废弃
+    （提示改用 `--reserved-space`）；而且在缓存 28.28GB 时，
+    `--keep-storage 20GB`、`--reserved-space 20GB`、`--reserved-space 1GB`、
+    `--max-used-space 1GB`（连原始字节数也试了）**全部返回 `Total: 0B`**——
+    一个字节都收不回来；同一时刻不带限制的 `-f` 收回了 21.39GB
+    （28.28GB → 6.89GB，剩下的是共享/在用那些）。"压到 N GB 以内"这个语义
+    在本机没法实现，只能整体回收未在用部分。代价是下次构建会慢一点
+    （被删的层要重建）——所以只在磁盘越线时才调（见 `DISK_CACHE_CAP_PCT`）。
+
+    **为什么不用 `--filter until=72h`**：`until` 判的是**创建时间**，不是最后使用
+    时间。这台机器一天发十几次版，缓存几乎都是新的——实测返回 `Total: 0B`。
 
     **构建缓存无法按项目筛**（buildx 的缓存记录不带 compose 项目标签），
     所以这条会连带影响同机的 WeKnora / selfhost / langbot——代价只是它们
-    下次构建慢一点，不会中断任何正在跑的东西。正因如此，
-    **只在磁盘越线时才调**（见 `DISK_RECLAIM_PCT`）。
-
-    **为什么不用 `--filter until=72h`**：`until` 判的是**创建时间**，
-    不是最后使用时间。这台机器一天发十几次版，缓存几乎都是新的——
-    实测跑下来返回 `Total: 0B`，也就是**磁盘越线时它一个字节都收不回来**，
-    白跑一趟。`--keep-storage` 判的是总量，行为可预测：
-    跑完之后缓存上限就是 `keep_gb`，且由 docker 自己按最旧的先删。
+    下次构建慢一点，不会中断任何正在跑的东西。
     """
-    code = (
-     f"docker builder prune -f --keep-storage {keep_gb}GB 2>&1 | tail -1"
-     )
+    code = "docker builder prune -f 2>&1 | tail -1"
     out = _capture(["ssh", "-o", "BatchMode=yes", host, "bash -c " + _sh_quote(code)])
     return out.strip().splitlines()[-1] if out.strip() else ""
 
@@ -1319,22 +1315,18 @@ def _post_deploy_cleanup(host: str) -> None:
     elif pruned != "0":
         print(f"已清理 {pruned} 个本项目的旧镜像（悬空，不影响回滚）")
 
-    # **构建缓存无法按项目筛**，只在磁盘有压力时才动。两档：
-    #   · >=95%：逼近写满，压到 5GB（紧急）
-    #   · >=75%：与 P2 磁盘告警同一水位，压到 20GB（常规封顶，防止无上限增长）
+    # **构建缓存无法按项目筛**，只在磁盘有压力时才动：越过 75%（与 P2 磁盘告警
+    # 同一水位）就把未在用的缓存全部收掉。不再分"常规/紧急"两档——那两档靠
+    # `--keep-storage` 区分封顶值，而该参数在本机 buildx 上已失效（见
+    # `prune_build_cache` 的实测记录）。
     pct = host_disk_pct(host)
     if pct is None:
         print("警告：读不到目标机磁盘水位，跳过构建缓存回收")
         return
-    if pct >= DISK_RECLAIM_PCT:
-        keep_gb = CACHE_KEEP_GB_EMERGENCY
-        print(f"目标机磁盘 {pct:.1f}%（>= {DISK_RECLAIM_PCT:.0f}%），紧急回收构建缓存")
-    elif pct >= DISK_CACHE_CAP_PCT:
-        keep_gb = CACHE_KEEP_GB
-        print(f"目标机磁盘 {pct:.1f}%（>= {DISK_CACHE_CAP_PCT:.0f}%），封顶构建缓存")
-    else:
+    if pct < DISK_CACHE_CAP_PCT:
         return
-    freed = prune_build_cache(host, keep_gb=keep_gb)
+    print(f"目标机磁盘 {pct:.1f}%（>= {DISK_CACHE_CAP_PCT:.0f}%），回收构建缓存")
+    freed = prune_build_cache(host)
     # **只把 `Total:` 那行当回收量**：docker 挂了时最后一行是
     # `Cannot connect to the Docker daemon...`，直接打出来像"回收了这么多"。
     if freed.startswith("Total:"):

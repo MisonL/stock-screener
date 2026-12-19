@@ -42,7 +42,7 @@ def _patch_common(monkeypatch, verify="OK", rollback_ok=True, calls=None):
     #磁盘百分比也会 ssh；默认替身成「很空闲」，避免误触缓存回收。
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 10.0)
     #构建缓存回收同理：默认不触发（host_disk_pct替身返回10%）。
-    monkeypatch.setattr(deploy, "prune_build_cache", lambda h, keep_gb=5: "")
+    monkeypatch.setattr(deploy, "prune_build_cache", lambda h: "")
     monkeypatch.setattr(deploy, "prune_old_images", lambda h: "0")
     monkeypatch.setattr(deploy, "pending_risky_migrations",
         lambda applied, d: [])
@@ -897,12 +897,16 @@ def test_host_disk_pct_uses_df_semantics(monkeypatch):
     assert abs(got - 80.0) > 5, f"还在用 used/total：{got}"
 
 
-def test_build_cache_prune_caps_total_size(monkeypatch):
-    """**按总量封顶（`--keep-storage`），不按创建时间（`until`）。**
+def test_build_cache_prune_is_plain_prune(monkeypatch):
+    """构建缓存回收用**不带空间限制的 `docker builder prune -f`**。
 
-    `until` 判的是**创建时间**：这台机器一天发十几次版，缓存几乎都是新的，
-    实测跑下来返回 `Total: 0B`——**磁盘越线时一个字节都收不回来**，白跑一趟。
-    `--keep-storage` 判总量，跑完缓存上限就是给定值，行为可预测。
+    2026-12-18 实测（本站 buildx 0.31.2，缓存总量 28.28GB）：
+    `--keep-storage` 已被标为废弃（提示改 `--reserved-space`），而且
+    `--keep-storage 20GB` / `--reserved-space 20GB` / `--reserved-space 1GB` /
+    `--max-used-space 1GB`（连原始字节数也试了）全部返回 `Total: 0B`——
+    **一个字节都收不回来**；同一时刻不带限制的 `-f` 回收了 21.39GB
+    （28.28GB → 6.89GB，剩下的是共享/在用那些）。`--filter until=` 也不行：
+    判的是创建时间，这台机器一天十几次发布，实测 `until=72h` 返回 `Total: 0B`。
 
     另：**必须有 `-f`**。少了它 ssh 无 TTY，`builder prune` 会等确认
     然后 900s 超时抛异常，把一次成功的部署变成 traceback。
@@ -910,48 +914,44 @@ def test_build_cache_prune_caps_total_size(monkeypatch):
     seen = []
     monkeypatch.setattr(deploy, "_capture",
      lambda cmd: (seen.append(" ".join(cmd)), "Total: 0B")[1])
-    deploy.prune_build_cache("h", keep_gb=5)
+    deploy.prune_build_cache("h")
     cmd = seen[0]
     assert "builder prune" in cmd
     assert "-f" in cmd.split() or "--force" in cmd, f"没有 -f，会卡在确认：{cmd}"
-    assert "--keep-storage 5GB" in cmd, f"没按总量封顶：{cmd}"
+    assert "--keep-storage" not in cmd, f"--keep-storage 在 buildx 0.31.2 上是 no-op：{cmd}"
+    assert "--reserved-space" not in cmd and "--max-used-space" not in cmd, cmd
     assert "until=" not in cmd, f"别再按创建时间判（实测收不回东西）：{cmd}"
 
 
 def test_deploy_reclaims_build_cache_only_when_disk_is_high(monkeypatch, capsys):
-    """**逼近写满才做紧急回收**（>=95% 压到 5GB）。
+    """**逼近写满才做回收**（>=95%）。
 
-    构建缓存无法按项目筛，会牵连同机其它项目；紧急回收留得很小，
-    平时清纯属自找麻烦（见下面两档的用例）。
+    构建缓存无法按项目筛，会牵连同机其它项目；平时清纯属自找麻烦。
     """
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 96.0)
-    seen = []
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), seen.append(keep_gb), "9.9GB")[2])
+     lambda h: (calls.append("cache"), "9.9GB")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
     assert "cache" in calls, "磁盘96%却没回收构建缓存"
     assert "9.9GB" in capsys.readouterr().out
-    assert seen == [5], f"紧急档应压到 5GB，实际 {seen}"
 
 
 def test_deploy_caps_build_cache_at_moderate_pressure(monkeypatch):
-    """**磁盘越过 75% 就做常规封顶**（压到 20GB，不是紧急档的 5GB）。
+    """**磁盘越过 75% 就回收构建缓存**。
 
     2026-12-11：原来只有一个 95% 的紧急档，实测构建缓存长到 32.87GB
     （22.84GB 可回收）而从不回收——docker 的 builder 缓存默认**没有上限**，
     部署越多涨得越大，等 95% 才动手时其它项目已经在写满的边缘。
-    常规档保留 20GB（最近若干次构建的层都在），把增长封在可预期范围内；
-    重建代价只落在"上一版之后就没再用过"的旧层上。
+    75% 与 `jobs/cleanup.py` 的 P2 磁盘告警同一水位：告警说"磁盘高了"时，
+    下一次部署顺手把可回收的那部分收掉。
     """
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 80.0)
-    seen = []
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), seen.append(keep_gb), "3.2GB")[2])
+     lambda h: (calls.append("cache"), "3.2GB")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
-    assert "cache" in calls, "磁盘80%却没做常规封顶 —— 缓存会继续无上限增长"
-    assert seen == [20], f"常规档应压到 20GB，实际 {seen}"
+    assert "cache" in calls, "磁盘80%却没回收构建缓存 —— 缓存会继续无上限增长"
 
 
 def test_deploy_does_not_reclaim_cache_when_disk_is_fine(monkeypatch):
@@ -959,27 +959,23 @@ def test_deploy_does_not_reclaim_cache_when_disk_is_fine(monkeypatch):
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 40.0)
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), "0B")[1])
+     lambda h: (calls.append("cache"), "0B")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
     assert "cache" not in calls, "磁盘40%却清理了构建缓存"
 
 
 def test_deploy_does_not_reclaim_cache_at_steady_state(monkeypatch):
-    """90% 走**常规封顶**，不再像以前那样完全不动。
+    """90% 也走同一个回收：磁盘有压力就收，不设第二档。
 
-    这条测试原来钉的是"稳态 85~90%，绝不能清缓存"——那个前提已经过时：
-    2026-12-11 实测稳态 68%，而构建缓存长到 32.87GB / 22.84GB 可回收。
-    真正要守住的底线没变：**90% 不能按紧急档清到 5GB**（那会让下次发版
-    满核重建）；温和封顶到 20GB 不影响最近构建的层，同时把增长封住。
+    原来 90% 走"常规封顶 20GB"、96% 走"紧急压到 5GB"的两档设计随
+    `--keep-storage` 失效一并去掉（它在这个 buildx 上返回 `Total: 0B`）。
     """
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 90.0)
-    seen = []
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), seen.append(keep_gb), "9.9GB")[2])
+     lambda h: (calls.append("cache"), "9.9GB")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
-    assert seen == [20], (
-        f"90% 应按常规档压到 20GB（不是紧急档 5GB），实际 {seen}")
+    assert calls.count("cache") == 1, f"90% 应回收构建缓存一次：{calls}"
 
 
 def test_failed_deploy_does_not_reclaim_cache(monkeypatch):
@@ -987,7 +983,7 @@ def test_failed_deploy_does_not_reclaim_cache(monkeypatch):
     calls = _patch_common(monkeypatch, verify="FAIL:jobs起不来")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 95.0)
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), "1GB")[1])
+     lambda h: (calls.append("cache"), "1GB")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) != 0
     assert "cache" not in calls
 
@@ -1042,7 +1038,7 @@ def test_cleanup_warns_when_cache_prune_reports_an_error(monkeypatch, capsys):
     _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 95.0)
     monkeypatch.setattr(deploy, "prune_build_cache",
-                        lambda h, keep_gb=5: "Cannot connect to the Docker daemon")
+                        lambda h: "Cannot connect to the Docker daemon")
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
     out = capsys.readouterr().out
     assert "回收失败" in out, out

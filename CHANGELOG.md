@@ -1,5 +1,37 @@
 ## [Unreleased]
 
+### 修复：部署链路的构建缓存封顶用的是已失效的 `--keep-storage`，实测一个字节都收不回
+
+生产实测（2026-12-18 深夜清理磁盘时验证，目标机 buildx 0.31.2 / BuildKit v0.31.2）：
+当时构建缓存 28.28GB（`docker buildx du`：Private 21.44GB + Shared 6.843GB），
+`scripts/deploy.py` 的封顶调用一条都收不回来：
+
+```
+docker builder prune -f --keep-storage 20GB   -> Flag --keep-storage has been
+                                                 deprecated（提示改 reserved-space）
+                                                 Total: 0B
+docker builder prune -f --reserved-space 20GB -> Total: 0B
+docker builder prune -f --reserved-space 1GB   -> Total: 0B
+docker builder prune -f --max-used-space 1GB   -> Total: 0B
+docker builder prune -f                        -> Total: 21.39GB   （28.28GB -> 6.89GB）
+```
+
+也就是说「压到 `CACHE_KEEP_GB` 以内」这个语义在本机已经无法实现：部署日志照样打印
+「封顶构建缓存」，磁盘却照旧涨（当天 21:07 那次报回收 5.24GB，23:55 报 7.3GB，
+到深夜实测同参数返回 0B）。目标机磁盘从 12-15 的 75% 一路到 12-18 的 90%。
+
+- `prune_build_cache(host)`：去掉 `keep_gb` 参数，改跑不带空间限制的
+  `docker builder prune -f`（只删未在用的缓存，实测留下 6.89GB 共享/在用部分，
+  不影响任何在跑的容器）。
+- 去掉 `DISK_RECLAIM_PCT` / `CACHE_KEEP_GB` / `CACHE_KEEP_GB_EMERGENCY`：
+  两档封顶靠的就是失效的那个参数，合并成单档——磁盘 ≥ `DISK_CACHE_CAP_PCT`（75%，
+  与 `jobs/cleanup.py` 的 P2 水位一致）时在验收通过后回收，75% 以下一律不碰。
+- 同步 `deploy/RUNBOOK.md` §磁盘那一节：原来写的还是「≥95% 才清、
+  `--keep-storage 5GB`」，与代码早已脱节，现按实测改写并注明「别再改回去」的依据。
+- 测试：`test_build_cache_prune_is_plain_prune` 断言命令里既没有 `--keep-storage`
+  也没有 `--reserved-space` / `--max-used-space` / `until=`（改回带限制的写法即红），
+  三条档位用例改为断言「越线回收一次、未越线不动」。
+
 ## [0.2.252] - 2026-12-18
 
 ### 修复：08:55 自检的 LLM 探针用 10 秒硬超时，网关一排队就推假 P1；失败原因也不落库

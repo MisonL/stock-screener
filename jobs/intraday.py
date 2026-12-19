@@ -9,14 +9,17 @@ dispatcher.handle」「dispatcher.tick()」「竞价写库」全部在同一把�
 """
 from __future__ import annotations
 
+import logging
 import threading
 from datetime import datetime
 from types import SimpleNamespace
 
-from core.clock import snapshot_is_today
+from core.clock import snapshot_is_auction_window
 from core.intraday.detector import _PRICE_KINDS, EventDetector
 from core.intraday.rules import TickState, eval_pool_stock
 from core.intraday.watch_rules import MoveRing, eval_auction, eval_index, eval_sector, eval_watch
+
+log = logging.getLogger(__name__)
 
 
 def _is_pool(focus_value) -> bool:
@@ -105,26 +108,46 @@ class IntradayTick:
     # ---- 竞价 ------------------------------------------------------------
 
     def capture_auction(self, quotes: dict, baselines: dict[str, list[float] | None],
-                        focus_of) -> None:
-        """09:25:30：写 `auction_daily`（股/元）+ 检测进 `event_log` + 交开盘简报。
+                        focus_of) -> bool:
+        """09:25:30（及 09:27:30 的补跑）：写 `auction_daily`（股/元）+ 检测进 `event_log` + 交开盘简报。
 
         报价来自 pool/market 快照缓存，**本身不发上游请求**（也就不记 `auction` scope）。
-        `ts` 不是今天的行整行跳过：非交易日 / 错日快照不能污染 `auction_daily`。
+
+        **只认撮合之后（09:25:00–09:30:00）的快照**：market 快照循环约 60 秒一轮，
+        09:25:30 那一刻缓存里可能还是 09:24:xx 的——集合竞价尚未撮合，累计量恒为 0。
+        实测 2026-12-11 ~ 12-18 有 5 天全市场 5582 行 `auction_daily` 记成 0，
+        后果是：竞价均量基线被拉到真值的零头，12-15 / 12-16 两天各爆出 1200+ 条
+        假的 `auction_vol` 异动；开盘简报里的「高开/低开」也全是撮合前的虚拟价
+        （12-18 简报 10 条竞价涨跌有 6 条对不上真实开盘价）。
+
+        快照不在窗口内、或全市场 0 量（上游量字段还没出）→ 不落库、不发简报，
+        返回 False，由调度端 09:27:30 的补跑那轮重试。
+
+        采到了要写 `auction.<day>` 标记：补跑那轮必须静默，不能重复落库、重复发简报。
         """
         with self.lock:
             now = self.clock.now()
             today = int(now.strftime("%Y%m%d"))
             today_date = now.date()
+            if self.conn.execute("SELECT 1 FROM job_state WHERE name = ?",
+                                 (f"auction.{today}",)).fetchone() is not None:
+                return False                      # 今天已经采过：补跑那轮直接跳过
+            fresh = {code: q for code, q in quotes.items()
+                     if q.ts is not None and snapshot_is_auction_window(q.ts, today_date)}
+            if not fresh:
+                log.warning("竞价快照不在当日 09:25–09:30 窗口内（缓存还是撮合前的），本次不落库")
+                return False
+            if not any((q.volume or 0) > 0 for q in fresh.values()):
+                log.warning("竞价快照全市场 0 量（上游量字段还没出），本次不落库")
+                return False
             dets: list = []
             # **池外票只报竞价量异常**：全市场每天几百只高低开 2%，那不是异动是常态。
             # 把池内（含自选）以外的都算进来，`auction_anomaly` 一天 860 条，
             # 把 salience 分布压死、阈值失效（实测 97.6% 被抑制）。
             focus = focus_of      # 它本身就是 `focus(code) -> 档位` 这个函数
             with self.conn:
-                for code, q in quotes.items():
+                for code, q in fresh.items():
                     if q.volume is None:
-                        continue
-                    if q.ts is not None and not snapshot_is_today(q.ts, today_date):
                         continue
                     self.conn.execute(
                         "INSERT OR REPLACE INTO auction_daily(code, trade_date, auction_vol, auction_amt) "
@@ -134,13 +157,17 @@ class IntradayTick:
                     in_focus = True if focus is None else _is_pool(focus(code))
                     dets += eval_auction(q, baselines.get(code), self.cfg.strategy.intraday,
                                          in_focus=in_focus)
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
+                    (f"auction.{today}",))
             self.detector.ingest(dets, focus_of)
-            rows, overflow, pool_date = self._brief_rows(quotes, today)
+            rows, overflow, pool_date = self._brief_rows(fresh, today)
             baseline_days = max((len(v or ()) for v in baselines.values()), default=0)
             if self.dispatcher is not None:
                 self.dispatcher.open_brief(
                     rows, len(rows), overflow, pool_date, baseline_days=baseline_days,
                     auction_detections=dets)
+            return True
 
     def _brief_rows(self, quotes: dict, today: int) -> tuple[list[BriefRow], int, int]:
         """池内 Top N 的 `BriefRow`（模板按属性取值，传 `list[str]` 会 AttributeError）。"""

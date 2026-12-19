@@ -239,7 +239,13 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             return "skipped"
 
     def auction_job():
-        """09:25:30：用 pool/market 快照缓存里的报价与 `auction_daily` 基线出简报。"""
+        """09:25:30 与 09:27:30 各跑一次：用 pool/market 快照缓存里的报价与 `auction_daily` 基线出简报。
+
+        两轮是同一个函数：`capture_auction` 只认撮合后（09:25:00–09:30:00）的快照，
+        第一轮的缓存可能还是撮合前的（market 循环约 60 秒一轮，撞不上就得等下一轮），
+        那时它不落库也不发简报；第二轮拿到撮合后的快照才采。采成功后留下
+        `auction.<day>` 标记，第二轮直接跳过，不会重复发简报。
+        """
         if tick is None or not is_trading_day(clock.now()):
             return
         quotes = _cached_quotes(conn, "market") or _cached_quotes(conn, "pool")
@@ -840,6 +846,14 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
     sched.add_job(auction_job,
                     CronTrigger(hour=9, minute=25, second=30, day_of_week="mon-fri", timezone=SH),
                     id="auction", **JOB_DEFAULTS)
+    # 竞价补跑：09:25:00 撮合、09:30:00 开盘，这中间的量就是竞价量。
+    # market 快照循环约 60 秒一轮，09:25:30 那一刻缓存里可能还是 09:24:xx 的
+    # （集合竞价没撮合，累计量恒为 0）——`capture_auction` 会拒收并拒绝落库。
+    # 09:27:30 再来一轮：距撮合 150 秒，必然至少有一轮撮合后的快照。
+    # 同一分钟里两轮不会都落库：第一轮采到就写了 `auction.<day>` 标记。
+    sched.add_job(auction_job,
+                    CronTrigger(hour=9, minute=27, second=30, day_of_week="mon-fri", timezone=SH),
+                    id="auction_retry", **JOB_DEFAULTS)
     sched.add_job(close_digest_job,
                     CronTrigger(hour=15, minute=10, day_of_week="mon-fri", timezone=SH),
                     id="close_digest", **JOB_DEFAULTS)
@@ -1779,13 +1793,20 @@ def _cached_quotes(conn, scope: str) -> dict:
 
 
 def _auction_baselines(conn, today: int, cfg) -> dict[str, list[float]]:
-    """每只票最近 N 个交易日的竞价量（股），供 `eval_auction` 算量能异动。"""
+    """每只票最近 N 个交易日的竞价量（股），供 `eval_auction` 算量能异动。
+
+    **0 不算一个观测**：0 量的日子要么当天没撮合到，要么是采集时缓存还没撮合
+    （v0.2.260 之前的常态——实测 12-11 ~ 12-18 有 5 天全市场都是 0）。把 0 算进
+    均量会把基线压到真值的零头，下一天只要有真值就整片误报 `auction_vol`
+    （12-15 / 12-16 两天各 1200+ 条）。凑不满 `baseline_days` 个真实观测时
+    `eval_auction` 自己会跳过量能判定，这是它原本的行为，不是新加的静默。
+    """
     days = int(cfg.strategy.intraday.auction.baseline_days)
     out: dict[str, list[float]] = {}
     for code, vol in conn.execute(
             "SELECT code, auction_vol FROM auction_daily WHERE trade_date < ? "
             "ORDER BY trade_date DESC", (today,)):
-        if vol is None:
+        if vol is None or float(vol) <= 0:
             continue
         values = out.setdefault(code, [])
         if len(values) < days:

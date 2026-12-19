@@ -117,6 +117,25 @@ def snapshot_is_today(quote_ts: datetime, today: date) -> bool:
     return quote_ts.astimezone(SH).date() == today
 
 
+def snapshot_is_auction_window(quote_ts: datetime, today: date) -> bool:
+    """快照是不是落在当日集合竞价**撮合之后**的窗口 `[09:25, 09:30)`。
+
+    `capture_auction` 用它挡「缓存里的快照还是撮合前（09:14–09:25）的」：
+    竞价没撮合时累计成交量恒为 0（实测 2026-12-11 ~ 12-18 有 5 天全市场 5582 行
+    `auction_daily` 记成 0），拿它写基线会把竞价均量拉到真值的零头——下一天只要
+    有真值就整片误报 `auction_vol`（12-15 / 12-16 两天各 1200+ 条假异动）；
+    简报里的「高开/低开」也成了撮合前的虚拟价（12-18 简报 10 条竞价涨跌有 6 条
+    对不上真实开盘价，最离谱一条报「低开 -2.8%」、实际开盘 +0.07%）。
+
+    09:30 之后累计量混了连续竞价，不再是纯竞价量，同样不收。
+    """
+    if quote_ts.tzinfo is None:
+        local = quote_ts
+    else:
+        local = quote_ts.astimezone(SH)
+    return local.date() == today and _MATCH <= local.time() < _OPEN
+
+
 def _minutes_between(start: time, end: time) -> int:
     return (end.hour * 60 + end.minute) - (start.hour * 60 + start.minute)
 

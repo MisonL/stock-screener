@@ -14,6 +14,7 @@ from apscheduler.triggers.cron import CronTrigger
 from core.clock import FixedClock
 from core.db import connect, migrate
 from core.intraday.detector import EventDetector
+from core.models import Quote
 from jobs.eod import EodReport
 from jobs.intraday import IntradayTick
 from jobs import main as jobs_main
@@ -21,6 +22,8 @@ from jobs.main import make_scheduler, maintenance_on, self_check, startup_recove
 from tests.helpers import SH, _trading_days_rev
 
 T0 = datetime(2026, 10, 30, 10, 0, tzinfo=SH)
+T_PRE = datetime(2026, 10, 30, 9, 24, 50, tzinfo=SH)      # 集合竞价撮合前
+T_MATCH = datetime(2026, 10, 30, 9, 25, 0, tzinfo=SH)      # 撮合时刻
 
 
 class Disp:
@@ -286,17 +289,29 @@ def test_startup_recovery_stops_on_eod_failure(env):
 
 def test_auction_close_digest_and_members_scheduled(env):
     jobs = _jobs(env.sched)
-    assert {"auction", "close_digest", "members"} <= set(jobs)
+    assert {"auction", "auction_retry", "close_digest", "members"} <= set(jobs)
 
     def fields(job):
         return {f.name: str(f) for f in job.trigger.fields}
 
     a = fields(jobs["auction"])
     assert (a["hour"], a["minute"], a["second"]) == ("9", "25", "30")
+    # 补跑：market 快照循环约 60 秒一轮，09:25:30 时缓存可能还是撮合前的
+    r = fields(jobs["auction_retry"])
+    assert (r["hour"], r["minute"], r["second"]) == ("9", "27", "30")
     c = fields(jobs["close_digest"])
     assert (c["hour"], c["minute"]) == ("15", "10")
     m = fields(jobs["members"])
     assert (m["hour"], m["minute"]) == ("8", "50")
+
+
+def _put_market_snapshot(conn, ts):
+    body = json.dumps({"as_of": ts.isoformat(), "source": "tencent", "rows": [
+        {"code": "sh600519", "name": "贵州茅台", "price": 1720.0, "prev_close": 1690.0,
+         "volume": 5000.0, "amount": 8.6e6, "ts": ts.isoformat()}]}, ensure_ascii=False)
+    conn.execute("INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload) VALUES ('market',?,?)",
+                 (ts.isoformat(), body))
+    conn.commit()
 
 
 def test_auction_job_reads_cache_and_passes_brief_rows(env):
@@ -306,11 +321,7 @@ def test_auction_job_reads_cache_and_passes_brief_rows(env):
         "INSERT INTO pool(trade_date, market, code, rank, score, factors, box_days, box_high_adj,"
         " box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
         " VALUES (20261029,'cn_main','sh600519',1,82.9,'{}',40,10.14,9.86,10.14,9.86,10.04,6e6,0.5)")
-    body = json.dumps({"as_of": T0.isoformat(), "source": "tencent", "rows": [
-        {"code": "sh600519", "name": "贵州茅台", "price": 1720.0, "prev_close": 1690.0,
-         "volume": 5000.0, "amount": 8.6e6, "ts": T0.isoformat()}]}, ensure_ascii=False)
-    env.conn.execute("INSERT INTO snapshot_cache(scope, as_of, payload) VALUES ('market',?,?)",
-                     (T0.isoformat(), body))
+    _put_market_snapshot(env.conn, T_MATCH)
     env.conn.commit()
 
     _jobs(env.sched)["auction"].func()
@@ -321,6 +332,77 @@ def test_auction_job_reads_cache_and_passes_brief_rows(env):
     rows = env.tick.dispatcher.briefs[-1][0][0]
     assert rows and all(isinstance(r, BriefRow) for r in rows)
     assert rows[0].code6 == "600519" and rows[0].score == 82.9
+
+
+def test_auction_job_skips_stale_snapshot_and_retry_captures(env):
+    """09:25:30 缓存里还是撮合前的快照 → 不落库、不发简报；补跑那轮采到真值才采。
+
+    生产实测 12-11 ~ 12-18 有 5 天全市场竞价量记成 0，12-18 简报里 10 条
+    竞价涨跌有 6 条用的是虚拟价（最离谱一条报「低开 -2.8%」，实际开盘 +0.07%）。
+    """
+    env.conn.execute(
+        "INSERT INTO pool(trade_date, market, code, rank, score, factors, box_days, box_high_adj,"
+        " box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
+        " VALUES (20261029,'cn_main','sh600519',1,82.9,'{}',40,10.14,9.86,10.14,9.86,10.04,6e6,0.5)")
+    _put_market_snapshot(env.conn, T_PRE)
+
+    _jobs(env.sched)["auction"].func()
+    assert env.conn.execute("SELECT count(*) FROM auction_daily").fetchone()[0] == 0
+    assert env.tick.dispatcher.briefs == []
+
+    # 补跑那一轮：快照已经换成撮合后的
+    _put_market_snapshot(env.conn, T_MATCH)
+    _jobs(env.sched)["auction_retry"].func()
+    assert env.conn.execute(
+        "SELECT auction_vol FROM auction_daily WHERE code='sh600519' AND trade_date=20261030"
+    ).fetchone()[0] == 5000.0
+    assert len(env.tick.dispatcher.briefs) == 1
+
+
+def test_auction_retry_does_not_repeat_after_a_successful_capture(env):
+    """09:25:30 已经采到 → 补跑那轮必须静默，不能再发一遍简报。"""
+    env.conn.execute(
+        "INSERT INTO pool(trade_date, market, code, rank, score, factors, box_days, box_high_adj,"
+        " box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
+        " VALUES (20261029,'cn_main','sh600519',1,82.9,'{}',40,10.14,9.86,10.14,9.86,10.04,6e6,0.5)")
+    _put_market_snapshot(env.conn, T_MATCH)
+
+    _jobs(env.sched)["auction"].func()
+    _jobs(env.sched)["auction_retry"].func()
+    assert len(env.tick.dispatcher.briefs) == 1
+
+
+def test_auction_baselines_ignore_zero_captures(env):
+    """0 量 = 没采到，不进均量基线。
+
+    基线里混着 0 时，均值被拉到真值的零头，第二天只要有真值就整片触发
+    `auction_vol`——12-15 / 12-16 两天各 1200+ 条假异动就是这么来的。
+    """
+    for day in range(20261001, 20261021):
+        env.conn.execute(
+            "INSERT INTO auction_daily(code, trade_date, auction_vol, auction_amt) VALUES (?,?,?,?)",
+            ("sh600519", day, 0.0 if day % 2 else 1e5, 0.0))
+    env.conn.commit()
+    base = jobs_main._auction_baselines(env.conn, 20261030, env.cfg)
+    assert base["sh600519"] == [1e5] * 10, "0 量进了均量基线"
+
+
+def test_auction_volume_anomaly_not_fired_on_zero_polluted_baseline(env):
+    """复现 12-16 的假洪峰：基线一半是 0（没采到的日子）时，当天有真量也不报量能异常。"""
+    for day in range(20261001, 20261021):
+        env.conn.execute(
+            "INSERT INTO auction_daily(code, trade_date, auction_vol, auction_amt) VALUES (?,?,?,0)",
+            ("sh600519", day, 0.0 if day % 2 == 0 else 1e5))
+    env.conn.commit()
+    base = jobs_main._auction_baselines(env.conn, 20261030, env.cfg)
+    env.tick.capture_auction(
+        {"sh600519": Quote("sh600519", "贵州茅台", 1720.0, 1690.0, 1720.0, 1720.0, 1690.0,
+                           2e5, 8.6e9, 1.0, None, None, T_MATCH, [])},
+        base, lambda c: "pool")
+    reasons = [r[0] for r in env.conn.execute(
+        "SELECT payload FROM event_log WHERE kind='auction_anomaly'")]
+    assert not any("auction_vol" in json.loads(p).get("reason", "") for p in reasons), (
+        "基线被 0 拉低后 2e5 也成了「放量」：这是假洪峰")
 
 
 def test_close_digest_and_members_jobs_run(env):

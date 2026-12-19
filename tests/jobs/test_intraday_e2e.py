@@ -12,6 +12,8 @@ from jobs.intraday import IntradayTick
 from tests.helpers import SH
 
 T0 = datetime(2026, 10, 30, 10, 30, tzinfo=SH)
+# `capture_auction` 只认撮合后（09:25–09:30）的快照，竞价用例都得用它
+T_AUCTION = datetime(2026, 10, 30, 9, 26, tzinfo=SH)
 
 
 class Disp:
@@ -201,7 +203,7 @@ def test_empty_pool_tick_still_rearms_detector(env):
 
 
 def test_capture_auction_writes_volume_in_shares(env):
-    q = quote("sh600519", 10.5, volume=123400.0)               # 股
+    q = quote("sh600519", 10.5, volume=123400.0, ts=T_AUCTION)   # 股
     env.tick.capture_auction({"sh600519": q}, {"sh600519": [1e5] * 20}, lambda c: "1.0")
     row = env.conn.execute("SELECT auction_vol, auction_amt FROM auction_daily").fetchone()
     assert row[0] == 123400.0
@@ -260,7 +262,7 @@ def test_auction_gap_only_reports_for_pool_stocks(env):
     实测 11-17 一天 `auction_anomaly` 860 条，全是单纯高低开、没有一条是量能异常、
     也没有一条属于自选——把 salience 分布整个压死（97.6% 被抑制），阈值怎么调都不行。
     """
-    q = quote("sh600519", 10.5, volume=123400.0)      # 相对 prev_close 明显高开
+    q = quote("sh600519", 10.5, volume=123400.0, ts=T_AUCTION)   # 相对 prev_close 明显高开
     # 池外（"outside"）：只写 auction_daily / 简报，不产生 auction_anomaly
     env.tick.capture_auction({"sh600519": q}, {"sh600519": [1e5] * 20},
                              lambda c: "outside")
@@ -283,7 +285,7 @@ def test_auction_gap_reports_for_watchlist_outside_pool(env):
     # 该票不在候选池里
     assert code not in set(env.tick._pool_rows())
 
-    q = quote(code, 10.5, volume=123400.0)          # 相对 prev_close 明显高开
+    q = quote(code, 10.5, volume=123400.0, ts=T_AUCTION)   # 相对 prev_close 明显高开
     assert q.prev_close and q.price / q.prev_close - 1 >= 0.02, "前提不成立：不算高开"
     scope = env.tick.auction_scope_of()
     assert scope(code) == "pool", (

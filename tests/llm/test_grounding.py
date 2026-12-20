@@ -1,7 +1,6 @@
 """出处标记抽取与服务端回核。"""
 import inspect
 
-import pytest
 
 from llm import grounding
 

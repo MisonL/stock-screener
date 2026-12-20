@@ -436,9 +436,7 @@ def test_client_stops_when_deduct_refuses(tmp_path):
 def test_deduct_refusal_blocks_push(tmp_path):
     """扣不动 → 零调用 → 不推送（不会出现"没花到额度却发了消息"）。"""
     import asyncio
-    from unittest.mock import AsyncMock
 
-    from core.config import load_config
     from llm.budget import Budget
 
     conn = connect(tmp_path / "p.db")

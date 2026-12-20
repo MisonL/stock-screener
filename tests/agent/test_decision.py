@@ -1,7 +1,6 @@
 """emit_decision 解析与「方向不可说反」。"""
 import json
 
-import pytest
 
 from agent.decision import (EMIT_DECISION_TOOL, TurnDecision, parse_decision, title_for)
 

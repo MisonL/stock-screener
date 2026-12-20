@@ -58,6 +58,33 @@ def test_speak_without_body_is_invalid():
     assert d.kind == "invalid"
 
 
+def test_missing_speak_inferred_from_body():
+    """生产 2026-11-30 / 12-16 / 12-17 三条 `参数缺少 speak 布尔值`：
+    模型漏写 speak 但正文在场——开口意图无歧义，按 body 推断，别把整轮烧掉。"""
+    d = parse_decision(json.dumps({"body": "现价 32.90（get_quote.data.price）"},
+                                  ensure_ascii=False),
+                       channel="B", event_kind=None)
+    assert d.kind == "speak" and d.speak is True
+    assert d.body.startswith("现价")
+
+
+def test_missing_speak_inferred_from_why_silent():
+    """漏写 speak 但只有沉默理由在场 → 沉默。"""
+    d = parse_decision(json.dumps({"why_silent": "已在 10 分钟前说过"},
+                                  ensure_ascii=False),
+                       channel="B", event_kind=None)
+    assert d.kind == "silent" and d.speak is False
+
+
+def test_missing_speak_ambiguous_stays_invalid():
+    """body 与 why_silent 都在或都不在 → 真有歧义，维持 invalid。"""
+    both = parse_decision(json.dumps({"body": "要说的话", "why_silent": "不想说"},
+                                     ensure_ascii=False),
+                          channel="B", event_kind=None)
+    neither = parse_decision(json.dumps({"direction": "none"}), channel="B", event_kind=None)
+    assert both.kind == "invalid" and neither.kind == "invalid"
+
+
 def test_extra_keys_rejected_by_schema():
     """strict 模式下多给的键要能被 schema 拒掉（additionalProperties:false）。"""
     fn = EMIT_DECISION_TOOL["function"]

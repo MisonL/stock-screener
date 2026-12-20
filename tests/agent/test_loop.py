@@ -176,6 +176,33 @@ async def test_no_tool_calls_is_invalid(conn):
     assert (await run(conn, script=[text_only("好的")])).decision.kind == "invalid"
 
 
+class _BrokenEmit:
+    """参数是坏 JSON 的 emit_decision：模拟生产 2026-12-17 10:17 的回合。"""
+
+    id = "emit_decision"
+
+    def __init__(self, raw):
+        self.name = "emit_decision"
+        self.function = SimpleNamespace(name="emit_decision", arguments=raw)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+
+async def test_invalid_emit_logs_args_length_not_content(conn, caplog):
+    """invalid 的 emit 参数只留**长度**样本：区分「截断」与「乱码」，
+    不把参数原文（可能含模型正文/间接的用户内容）写进日志（v0.2.227 同口径）。"""
+    import logging as _logging
+
+    raw = '{"speak": tr'
+    with caplog.at_level(_logging.WARNING, logger="agent.loop"):
+        r = await run(conn, script=[Step(tool_calls=[_BrokenEmit(raw)])])
+    assert r.decision.kind == "invalid"
+    msg = " ".join(rec.getMessage() for rec in caplog.records)
+    assert f"参数长度={len(raw)}" in msg
+    assert "speak" not in msg, "原文不能进日志"
+
+
 async def test_deadline_returns_timeout_with_rendered(conn):
     """超时回合仍带 rendered（wait_for 取消后 run_turn 局部变量全丢）。"""
     r = await run(conn, script=[Step(delay=30)], deadline=0.2)

@@ -112,8 +112,22 @@ def parse_decision(args_json: str, channel: str, event_kind: str | None) -> Turn
         args = json.loads(args_json)
     except (TypeError, ValueError) as exc:
         return TurnDecision.invalid(f"emit_decision 参数不是 JSON：{exc}")
-    if not isinstance(args, dict) or not isinstance(args.get("speak"), bool):
-        return TurnDecision.invalid("emit_decision 参数缺少 speak 布尔值")
+    if not isinstance(args, dict):
+        return TurnDecision.invalid("emit_decision 参数不是 JSON 对象")
+    speak = args.get("speak")
+    if not isinstance(speak, bool):
+        # **缺 speak 时按在场的那份推断**（v0.2.263）。生产 2026-11-30 / 12-16 /
+        # 12-17 共 3 条 `参数缺少 speak 布尔值`：模型漏写了这个键，但
+        # body / why_silent 恰好只有一个在场——意图无歧义，按在场者推断；
+        # 两个都在或都不在才是真歧义，维持 invalid（闹钟会被释放重跑）。
+        has_body = isinstance(args.get("body"), str) and bool(args["body"].strip())
+        has_why = isinstance(args.get("why_silent"), str) and bool(args["why_silent"].strip())
+        if has_body and not has_why:
+            speak = True
+        elif has_why and not has_body:
+            speak = False
+        else:
+            return TurnDecision.invalid("emit_decision 参数缺少 speak 布尔值")
 
     pending = args.get("pending_action")
     if pending in (None, "", {}):
@@ -124,7 +138,7 @@ def parse_decision(args_json: str, channel: str, event_kind: str | None) -> Turn
         return TurnDecision.invalid("pending_action.args 必须是对象")
 
     body = args.get("body")
-    speak = bool(args["speak"])
+    speak = bool(speak)
     if not speak and not args.get("why_silent"):
         return TurnDecision.invalid("沉默必须带理由（why_silent 为空）")
     if speak and not (isinstance(body, str) and body.strip()):

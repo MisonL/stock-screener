@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
@@ -22,6 +23,8 @@ from agent.context import Rendered, render_event, render_heartbeat
 from agent.decision import EMIT_DECISION_TOOL, TurnDecision, parse_decision
 from llm.budget import CHARS_TO_TOKENS
 from llm.grounding import GroundedText, enforce
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     #只在类型检查时导入：`agent/push.py`运行期会反向依赖本模块，
@@ -474,8 +477,15 @@ async def run_turn(trigger: Trigger, deps: Deps, rendered: Rendered,
 
         emit = next((c for c in calls if _name(c) == "emit_decision"), None)
         if emit is not None:
-            decision = parse_decision(_args(call=emit), channel=trigger.channel or "B",
+            raw_args = _args(call=emit)
+            decision = parse_decision(raw_args, channel=trigger.channel or "B",
                                       event_kind=_event_kind(trigger))
+            if decision.kind == "invalid":
+                # 留诊断样本：`why` 里有 JSON 报错位置，补上参数**长度**才能区分
+                # 「截断」和「乱码」。**不记原文**——emit 的参数里是模型正文，
+                # 可能间接带着用户内容（与 grounding v0.2.227 同口径）。
+                log.warning("emit_decision invalid：%s 参数长度=%d",
+                            decision.why, len(raw_args or ""))
             return await _finalize(decision, rounds, tool_calls, rendered, state, started, deps,
                                    trigger, tool_returns)
 

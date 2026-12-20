@@ -1,5 +1,20 @@
 ## [Unreleased]
 
+### 修复：模型漏写 speak 时按在场字段推断，不再整轮作废
+
+生产 `agent_turn` id 2044 / 4142 / 4443（2026-11-30、12-16、12-17）的
+`decision=invalid` 都是同一个形状：`emit_decision 参数缺少 speak 布尔值`。
+模型漏写了这个键，但 `body` 或 `why_silent` 恰好只有一个在场——开口/沉默的
+意图其实无歧义，旧代码却整轮作废（闹钟被释放重跑，白烧一次完整回合）。
+
+现在按在场的那份推断：有正文 → `speak=True`；只有沉默理由 → `speak=False`；
+两个都在或都不在才是真歧义，维持 `invalid`。
+
+- `agent/loop.py` 对剩余的 invalid 补一条只带**参数长度**的诊断日志（不记原文，
+  用来区分「截断」与「乱码」——`why` 里已有 JSON 报错位置）；
+- 测试：`tests/agent/test_decision.py` 3 条（按 body 推断 / 按 why_silent 推断 /
+  歧义仍 invalid）、`tests/agent/test_loop.py` 1 条（invalid 日志带长度不带原文）。
+
 ## [0.2.262] - 2026-12-20
 
 ### 修复：模型声称「数据均未返回 / 均为 None」时也要过出处校验

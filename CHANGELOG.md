@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### 修复：模型声称「数据均未返回 / 均为 None」时也要过出处校验
+
+2026-12-18 10:22 生产（`push_log` 1045）：模型对 4 只 watch_rule 标的推送
+「行情数据均未返回有效值……现价、量比、昨收等字段（`get_quote.sh600506.data.price`、
+…）实际均为 None，涨跌幅无从计算」，而同回合的 4 个 `get_quote` 信封里
+价格全在（15.24 / 5.12 / 50.99 / 18.47）。`grounding.extract()` 只抓
+「数字 + 出处」，这类没有数字、只有路径的缺失声明整句绕过校验、原样推送。
+
+现在新增 `check_absence()`：同一分句里出现缺失措辞（未返回 / 缺失 / 为 None 等）
+又引用了本轮工具路径的，去对应信封里按路径取值；取到数值就判
+`absence_contradicted`，走原有「重写一次 → 仍错换占位句」流程，并记进
+`job_state.grounding.miss.<day>`（bucket `absence_contradicted|get_quote|data`）。
+
+- 代码限定路径（`get_quote.sh600506.data.price`）只认 `data.code == 代码` 的信封；
+  非代码路径只在工具本轮仅 1 个信封时解析，多信封不猜；
+- 只把取到的数值（int/float）算矛盾：`reason = reject_box_no_window`、
+  `rows` 为 None 这类真实缺失照旧放行。12-01 以来生产 `push_log` 的 484 条
+  推送里有 40 句带缺失措辞，逐句核对路径形态只有 1045 这一句引用了有数值的字段；
+- 重写提示对 absence 声明改为「`get_quote.data.price` 被说成没有数据，实际返回
+  15.24」，不再把占位的 0.0 当成模型说过的数字回灌。
+
+测试：`tests/llm/test_grounding.py` 4 条（代码路径有值拒绝 / 为 None 放行 /
+`get_pattern.reason` 放行 / 缺失词与出处跨分句不误杀）、
+`tests/agent/test_token_accounting.py` 1 条（重写提示不回灌 0.0）。
+
 ## [0.2.261] - 2026-12-20
 
 ### 改进：竞价放量单独成类（能叫醒 agent），开盘简报只列池内的竞价异动

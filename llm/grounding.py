@@ -107,7 +107,7 @@ class Mismatch:
     sentence: str
     claim: Claim
     actual: float | None
-    reason: Literal["path_missing", "value_differs"]
+    reason: Literal["path_missing", "value_differs", "absence_contradicted"]
 
 
 @dataclass
@@ -399,6 +399,97 @@ def check(claims: list[Claim], returns: dict[str, list[dict]]) -> list[Mismatch]
     return out
 
 
+# ---- 「没有数据」声明（v0.2.262） -------------------------------------------
+#
+# 2026-12-18 10:22 生产（`push_log` 1045）：模型说四只 watch_rule 标的
+# 「行情数据均未返回有效值：……现价、量比、昨收等字段（get_quote.sh600506.data.price、
+# …）实际均为 None」，而同回合的 4 个 `get_quote` 信封里价格都在（15.24 / 5.12 /
+# 50.99 / 18.47）。
+# `extract()` 只抓「数字 + 出处」，这种**没有数字、只有路径的缺失声明**整句绕过
+# 校验、原样推送。这里单独查：句子里有缺失措辞、又引用了本轮工具路径的，
+# 去对应信封里按路径取值——取得到数值就说明数据明明在，声明为假。
+
+#: 缺失措辞。宁可窄：只认明确的「没有 / None / 缺失」说法，避免误伤普通叙述。
+_ABSENCE_WORD = re.compile(
+    r"未返回|没有返回|无返回|未获取|未拿到|拿不到|取不到|读不到|查不到|"
+    r"数据缺失|字段缺失|数值缺失|缺失|"
+    r"(?:均|全|都)?(?:为|是)\s*(?:None|null|空)|"
+    r"返回空|为空"
+)
+#: 句子里引用的 `工具.路径`（不含数字前缀的也算）。
+_CITE_TOKEN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z0-9_]+(?:\.[A-Za-z0-9_\[\]]+)*)")
+#: 路径里夹在工具名后的股票代码（模型自创的写法：`get_quote.sh600506.data.price`）。
+_CODE_SEG = re.compile(r"(?:sh|sz|bj)\d{6}", re.I)
+
+
+def _present_numbers(returns: dict[str, list[dict]], tool: str, rest: str) -> list[float]:
+    """`tool.rest` 在本轮信封里取到的数值；取不到/不能确定指哪只票时返回空。"""
+    envs = returns.get(tool) or []
+    if not envs:
+        return []
+    seg, _, tail = rest.partition(".")
+    code = seg if _CODE_SEG.fullmatch(seg) else None
+    if code is not None:
+        # 代码限定：只认 `data.code == 代码` 的那个信封，再按其余路径走
+        chosen = [e for e in envs
+                  if isinstance(e, dict) and isinstance(e.get("data"), dict)
+                  and str(e["data"].get("code", "")).lower() == code.lower()]
+        if not chosen:
+            return []
+        path = tail
+    else:
+        if len(envs) != 1:
+            return []                     # 多信封时不知道说的是哪只票，不猜
+        chosen = envs
+        path = rest
+    out: list[float] = []
+    for env in chosen:
+        try:
+            val = _walk(env, path)
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            out.append(float(val))
+    return out
+
+
+def check_absence(text: str, returns: dict[str, list[dict]]) -> list[Mismatch]:
+    """「没有数据」声明与工具返回矛盾 → `absence_contradicted`。
+
+    只在**同一分句**里找：「缺失」和出处被逗号/分号隔开时不认（v0.2.262
+    实现自查：`量比缺失，现价 15.24（get_quote.data.price）` 里的出处说的是
+    现价，不是缺失的量比）。
+    """
+    out: list[Mismatch] = []
+    for sent in _SENT_SPLIT.split(text or ""):
+        s = sent.strip()
+        if not s or not _ABSENCE_WORD.search(s):
+            continue
+        for clause in re.split(r"[，,；;]", s):
+            if not _ABSENCE_WORD.search(clause):
+                continue
+            seen: set[tuple[str, str]] = set()
+            hit = False
+            for m in _CITE_TOKEN.finditer(clause):
+                tool, rest = m.group(1), m.group(2)
+                if (tool, rest) in seen:
+                    continue
+                seen.add((tool, rest))
+                vals = _present_numbers(returns, tool, rest)
+                if not vals:
+                    continue
+                seg, _, tail = rest.partition(".")
+                path = tail if _CODE_SEG.fullmatch(seg) else rest
+                claim = Claim(value=0.0, shown_decimals=0, tool=tool, path=path)
+                out.append(Mismatch(sentence=s, claim=claim, actual=vals[0],
+                                    reason="absence_contradicted"))
+                hit = True
+                break                     # 一句命中一处就够，整句会被换成占位句
+            if hit:
+                break
+    return out
+
+
 def _with_sentences(text: str, mismatches: list[Mismatch]) -> list[Mismatch]:
     """给每条 Mismatch 补上原句：重写提示词要指名「哪句的哪个数对不上」。"""
     sentences = [s for s in _SENT_SPLIT.split(text or "") if s.strip()]
@@ -432,12 +523,14 @@ async def enforce(text: str, returns: dict[str, list[dict]],
                   on_miss: Callable[[str, str, str], None] | None = None) -> GroundedText:
     claims, ungrounded = extract(text)
     bad = _with_sentences(text, check(claims, returns))
+    bad += check_absence(text, returns)
     if not bad:
         return GroundedText(text=text, ungrounded=bool(ungrounded), failed=False)
 
     retried = await rewrite(text, bad)
     claims2, ungrounded2 = extract(retried)
     still = _with_sentences(retried, check(claims2, returns))
+    still += check_absence(retried, returns)
     if still:
         # 重写一次仍然对不上：把出问题的句子换成固定文案，别把错数字发出去
         # **留下诊断样本**（v0.2.225）：2026-12-08 当天 24 条推送里 9 条（37%）

@@ -163,11 +163,19 @@ def make_rewriter(deps: Deps, state: dict) -> Callable[[str, list], Awaitable[st
     算进轮数会把合格回合误判成多轮（2 轮）。用量照样记账、预算照样查。
     """
     async def rewrite(text: str, bad: list) -> str:
-        wrong = "\n".join(f"- {m.claim.value}（{m.claim.tool}.{m.claim.path or m.claim.expr}）"
-                          f" 实际 {m.actual}" for m in bad)
+        lines = []
+        for m in bad:
+            where = f"{m.claim.tool}.{m.claim.path or m.claim.expr}"
+            if getattr(m, "reason", "") == "absence_contradicted":
+                # 「无数据」声明不是数字差（v0.2.262）：claim.value 是占位的 0.0，
+                # 回灌模型会把 0.0 当成它自己说的数。
+                lines.append(f"- {where} 被说成没有数据，实际返回 {m.actual}")
+            else:
+                lines.append(f"- {m.claim.value}（{where}） 实际 {m.actual}")
+        wrong = "\n".join(lines)
         msgs = [{"role": "system", "content": "只输出改写后的正文，不要解释。"},
-                {"role": "user", "content": f"{text}\n\n以下数字与工具返回不一致：\n{wrong}\n"
-                                            "请改正这些数字后只输出正文。"}]
+                {"role": "user", "content": f"{text}\n\n以下内容与工具返回不一致：\n{wrong}\n"
+                                            "请改正这些内容后只输出正文。"}]
         # 重写也是一次真实调用：额度不够就不发（否则「预算已耗尽仍能靠重写超支」）
         rewrite_out = _max_out(deps, tools=False)
         if not deps.budget.allow(est_in=_est_in(msgs), est_out=rewrite_out):

@@ -390,6 +390,77 @@ async def test_on_miss_is_not_called_when_rewrite_fixes_it():
     assert out.failed is False and seen == []
 
 
+async def test_absence_claim_with_code_path_is_rejected_when_value_present():
+    """生产 2026-12-18 10:22：模型说四只票价格“均为 None”，工具里全有值。
+
+    `push_log` 1045 的四段 `get_quote.sh600506.data.price` 之类路径不是合法信封路径
+    （信封根是 `get_quote.data.price`），但旧 extract 只抓「数字 + 出处」，这类
+    “没有数字、只有路径的缺失声明”整句绕过校验，错误推送原样发出。
+    """
+    text = ("这批 4 只 watch_rule 的行情数据均未返回有效值：统一股份、岩山科技、"
+            "中国神华、巨人网络的现价字段（get_quote.sh600506.data.price、"
+            "get_quote.sz002195.data.price、get_quote.sh601088.data.price、"
+            "get_quote.sz002558.data.price）实际均为 None，涨跌幅无从计算。")
+    returns = {"get_quote": [
+        {"data": {"code": "sh600506", "price": 15.24}},
+        {"data": {"code": "sz002195", "price": 5.12}},
+        {"data": {"code": "sh601088", "price": 50.99}},
+        {"data": {"code": "sz002558", "price": 18.47}},
+    ]}
+    seen = []
+
+    async def rewrite(s, bad):
+        return s                              # 重写无效，走占位兜底
+
+    out = await grounding.enforce(text, returns, rewrite,
+                                  on_miss=lambda reason, tool, head: seen.append(
+                                      (reason, tool, head)))
+    assert out.failed is True
+    assert "数据校验失败，请查网页" in out.text
+    assert "实际均为 None" not in out.text
+    assert seen and seen[0][0] == "absence_contradicted"
+
+
+async def test_absence_claim_with_code_path_passes_when_value_is_none():
+    """工具里确实是 None 时，缺失声明必须放行，不能把真缺数据也杀掉。"""
+    text = "统一股份的现价字段（get_quote.sh600506.data.price）实际为 None。"
+    returns = {"get_quote": [{"data": {"code": "sh600506", "price": None}}]}
+
+    async def rewrite(s, bad):
+        return s
+
+    out = await grounding.enforce(text, returns, rewrite)
+    assert out.failed is False
+    assert "实际为 None" in out.text
+
+
+async def test_absence_claim_about_rejection_reason_is_not_false_positive():
+    """真实缺数据常见写法：`get_pattern.reason = reject_box_no_window`，不能误杀。"""
+    text = "箱体上沿取不到（get_pattern.reason = reject_box_no_window），不给失效位。"
+    returns = {"get_pattern": [{"ok": False, "data": None,
+                                "reason": "reject_box_no_window"}]}
+
+    async def rewrite(s, bad):
+        return s
+
+    out = await grounding.enforce(text, returns, rewrite)
+    assert out.failed is False
+    assert "箱体上沿取不到" in out.text
+
+
+async def test_absence_word_in_other_clause_does_not_implicate_present_citation():
+    """缺失词和出处不在同一分句时不认：`量比缺失，现价 15.24（get_quote.data.price）`
+    里的出处说的是现价，不是缺失的量比。"""
+    text = "量比字段缺失，现价 15.24（get_quote.data.price）照常。"
+    returns = {"get_quote": [{"data": {"price": 15.24, "volume_ratio": None}}]}
+
+    async def rewrite(s, bad):
+        return s
+
+    out = await grounding.enforce(text, returns, rewrite)
+    assert out.failed is False
+
+
 async def test_on_miss_is_optional():
     """不传回调时行为不变（chat 走这条）。"""
     async def rewrite(text, bad):

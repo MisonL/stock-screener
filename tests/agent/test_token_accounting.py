@@ -214,6 +214,33 @@ def test_rewrite_charges_and_counts_separately(tmp_path):
     assert state.get("rewrites") == 1
 
 
+def test_rewrite_prompt_for_absence_claim_uses_actual_value(tmp_path):
+    """「无数据」声明回灌重写时不能把占位的 0.0 当成模型说过的数（v0.2.262）。"""
+    from agent.loop import make_rewriter
+    from llm.grounding import Claim, Mismatch
+
+    state: dict = {"rounds": 1, "usage": None}
+    seen: dict = {}
+
+    class _Llm2:
+        async def chat(self, msgs, *a, **k):
+            seen["prompt"] = msgs[-1]["content"]
+            return SimpleNamespace(content="改写后", usage=None)
+
+    conn = connect(tmp_path / "r.db")
+    migrate(conn)
+    deps = SimpleNamespace(budget=_Budget(), llm=_Llm2(), conn=conn)
+    bad = [Mismatch(sentence="统一股份现价缺失。",
+                    claim=Claim(value=0.0, shown_decimals=0, tool="get_quote",
+                                path="data.price"),
+                    actual=15.24, reason="absence_contradicted")]
+    out = asyncio.run(make_rewriter(deps, state)("原正文", bad))
+    assert out == "改写后"
+    assert "get_quote.data.price" in seen["prompt"]
+    assert "15.24" in seen["prompt"]
+    assert "- 0.0" not in seen["prompt"]
+
+
 def test_nonretryable_carries_usage(tmp_path):
     """不可重试出口也要带累计用量（前面翻倍重试过的尝试真计费了）。"""
     import asyncio

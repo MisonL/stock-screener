@@ -23,8 +23,13 @@ const PAD = 40;
  * 几十~上千根 bar 用 SVG 画，不引图表库——体积与离线可用性都更好。
  * 颜色沿用全局红涨绿跌（§8.1），实体按 `close >= open` 上色。
  */
-export function KLineChart({ bars, overlays }: { bars: KBar[]; overlays: { value: number; label: string }[] }) {
-  if (bars.length < 2) return <p className="muted">没有足够的 K 线</p>;
+export function KLineChart({ bars, overlays, emptyHint }: {
+  bars: KBar[];
+  overlays: { value: number; label: string }[];
+  /** 还在加载时显示它，而不是直接断言"没有足够的 K 线"。 */
+  emptyHint?: string;
+}) {
+  if (bars.length < 2) return <p className="muted">{emptyHint ?? "没有足够的 K 线"}</p>;
 
   // **无效的 overlay 必须在算坐标轴之前就滤掉**：
   // `Math.max(..., undefined)` 是 NaN，top/bottom 一起变 NaN，
@@ -101,6 +106,9 @@ export function Stock({ code, market }: { code: string; market: string }) {
   // 留下的空数组 —— 于是**请求还没回来**，页面就先显示「没有足够的 K 线」。
   const [klinePhase, setKlinePhase] = useState<"loading" | "ok" | "error">("loading");
 
+  // **请求要能被取消**：切周期（日→周）时旧的慢响应晚回来，会把周线覆盖成日线，
+  // 而图表按 `period=week` 聚合日线 → 蜡烛数量、箱体位置全错，且没有任何报错。
+  // 同时失败必须留痕：`setDaily([])` 会让页面显示"没有足够的 K 线"（像是没数据）。
   useEffect(() => {
     let gone = false;   // 切票/切周期时丢掉上一只票的迟到响应
     setKlineErr(null);
@@ -177,7 +185,7 @@ export function Stock({ code, market }: { code: string; market: string }) {
       ) : klinePhase === "loading" ? (
         <Loading label="正在拉 K 线…" />
       ) : (
-        <KLineChart bars={bars} overlays={pool ? boxOverlay(pool, bars) : []} />
+        <KLineChart bars={bars} overlays={pool ? boxOverlay(pool, bars, adjust) : []} />
       )}
 
       {poolErr && (

@@ -181,6 +181,12 @@ _REQUIRED_STRATEGY = {
                 "watch_rule",
                 "breakout",
                 "auction_anomaly",
+                # **`auction_vol` 故意不列进必填清单**（2026-12-20）：
+                # `config/strategy.yaml` 是**站点保留文件**（`deploy.py` 的
+                # `PRESERVE_ON_TARGET`），老站点里没有这个键，而 `load_config()`
+                # 对必填键缺失是**直接抛 ConfigError** 的——列进来等于让所有老站点
+                # 在升级当天起不来。缺键时由 `core/intraday/salience.py` 退回代码里的
+                # 默认值（0.55），与 `attention.base` 其余键的写法一致。
                 "stall",
                 "near_breakout",
                 "data_anomaly",
@@ -189,6 +195,7 @@ _REQUIRED_STRATEGY = {
         "breadth": {"stock": None, "sector_merged_3": None, "market": None},
         "focus": {k: None for k in ("outside", "pool", "watch", "market", "sector")},
         "salience_min": None,
+        "salience_critical": None,
     },
     "by_market": {m: dict(_MARKET_PARAMS) for m in ("cn_main", "cn_gem", "cn_star", "cn_bse")},
 }
@@ -227,9 +234,17 @@ _REQUIRED_AGENT = {
     "context": {"max_chars": None, "sector_events": None, "own_history": None},
     # `context.own_history_trim` 已移除（v0.2.105）：全仓无读取点，也无明确语义
     "channel_b_daily_cap": None,
+    # `budget_pace` 三键同样**故意不列进必填清单**（agent.yaml 是站点保留文件）。
+    # **`channel_b_critical_extra` / `agent_note_min_gap_s` 故意不列在这里**：
+    # `config/agent.yaml` 是站点保留文件（PRESERVE_ON_TARGET），旧站点没有这两个键，
+    # 而 `load_config()` 对必填键缺失是**直接抛 ConfigError** 的——列进来等于
+    # 让所有老站点在升级当天起不来。读取方全部用 `getattr(..., 默认值)`，
+    # 缺键时行为与 `_EMPTY_AGENT` 一致。
     "fatigue": {"free": None, "step": None, "raise": None},
-    # memory 三键已移除（全仓无读取点），保留允许列表条目仅为兼容旧配置文件
-    "memory": {"judgment_days": None, "per_target": None, "ignored_focus": None},
+    # **`memory` 三键已彻底移除**（v0.2.152），整套记忆子系统也已删除（v0.2.162）：
+    # `agent_memory` 表生产上**一行都没有**，`agent/memory.py::write()` 全仓零调用点，
+    # 上下文里的【相关记忆】块永远不出现。三个键连"调参"的对象都不存在。
+    # 旧站点的 `agent.yaml` 里若还留着这三行，加载时被忽略——多余键不报错。
     "pending_action_ttl_h": None,
     "llm_down": {"consecutive": None, "minutes": None},
     "attention": {"shadow_mode": None},
@@ -262,11 +277,9 @@ def _paths(template: dict, prefix: tuple[str, ...] = ()) -> list[tuple[str, ...]
     return out
 
 
-REQUIRED_KEYS: list[tuple[str, ...]] = (
-    _paths(_REQUIRED_STRATEGY) + _paths(_REQUIRED_MARKETS) + _paths(_REQUIRED_NOTIFY)
-    + [("agent",) + rest for rest in _paths(_REQUIRED_AGENT)]
-    + [("llm",) + rest for rest in _paths(_REQUIRED_LLM)]
-)
+# `REQUIRED_KEYS` 已删除（v0.2.160）：它是所有必填键的合集，但 `load_config()`
+# 早在内部逐文件校验（strategy/markets/notify 用 `_paths(...)`，agent/llm 另走
+# 一个循环），**全仓零引用**。留着只会让人误以为有一条统一的契约入口。
 
 _EMPTY_AGENT = {
     "heartbeat": {"base_min": 5, "tight_min": 2, "max_min": 10, "tight": [], "relaxed": []},
@@ -274,8 +287,13 @@ _EMPTY_AGENT = {
     "heartbeat_turn": {"rounds": 6, "deadline_s": 0},
     "context": {"max_chars": 6000, "sector_events": 8, "own_history": 10},
     "channel_b_daily_cap": 15,
+    # 预算配速：心跳让路、事件优先（见 agent/main.py::_paced_out）
+    "budget_pace": {"enabled": True, "tolerance": 0.15, "floor": 0.35},
+    # 极端行情可突破日上限的**额外**条数（见 agent/push.py::agent_note）
+    "channel_b_critical_extra": 3,
+    # 两条普通便签之间的最小间隔（秒）；0 = 不限制
+    "agent_note_min_gap_s": 45,
     "fatigue": {"free": 10, "step": 5, "raise": 0.5},
-    "memory": {"judgment_days": 5, "per_target": 3, "ignored_focus": 0.7},
     "pending_action_ttl_h": 24,
     "llm_down": {"consecutive": 5, "minutes": 10},
     "attention": {"shadow_mode": True},
@@ -426,3 +444,57 @@ def is_placeholder_host(host: str | None) -> bool:
     if not h:
         return False
     return any(h == d or h.endswith("." + d) for d in _PLACEHOLDER_HOSTS)
+
+
+def llm_config_problems(cfg) -> list[str]:
+    """启动期就能查出来的 LLM 配置问题（返回人话描述，空列表=没问题）。
+
+    **不查的话要到第一次调模型才炸**（v0.2.170）：仓库默认 `config/llm.yaml` 的
+    `base_url` 是 `https://api.example.com/v1`（RFC 2606 保留域名），
+    而 `api_key_env` 只是个**变量名**，值在环境里。站点漏配时，进程启动、
+    健康检查、选池、推送全都正常，只有 agent 第一次调模型拿到 DNS 失败 / 401，
+    而那时错误信息是 `UpstreamError` 之类，看不出「你根本没配 LLM」。
+
+    这里只看两件最能说明问题的事：占位域名、密钥变量为空。
+    """
+    import os
+    from urllib.parse import urlparse
+
+    out: list[str] = []
+    llm = getattr(cfg, "llm", None)
+    # **必须套用与客户端相同的覆盖顺序**（v0.2.177，审查发现）：`llm/client.py`
+    # 是"环境变量优先"，而这里原来只读 YAML。按推荐方式用 `LLM_BASE_URL` /
+    # `LLM_API_KEY` 覆盖的站点，每次启动都会打两条假 warning——把真问题淹掉。
+    env_base = (os.environ.get("LLM_BASE_URL") or "").strip()
+    base = env_base or (getattr(llm, "base_url", "") or "").strip()
+    if base and env_base:
+        env_name = ""
+    else:
+        env_name = (getattr(llm, "api_key_env", "") or "").strip()
+        host = urlparse(base).hostname
+        if is_placeholder_host(host):
+            out.append(
+                f"llm.base_url 仍是占位值 {base}：agent 第一次调模型就会失败"
+                f"（改 config/llm.yaml 或设 LLM_BASE_URL）")
+    if (os.environ.get("LLM_API_KEY") or "").strip():
+        env_name = ""                          # 已用环境变量直接给了密钥
+    if env_name and not (os.environ.get(env_name) or "").strip():
+        out.append(
+            f"llm.api_key_env 指向 `{env_name}`，但环境变量为空/未设置："
+            f"所有回合都会 401（检查 deploy/web.env 或 compose 的 environment）")
+    # 日预算上限：**0 = 该维度不限**（v0.2.256，2026-12-19），负数是配错。
+    # 不查的话要到 `Budget(...)` 构造时（agent 启动 / 建 chat 会话）才抛一句
+    # 裸 ValueError，日志里看不出是哪个文件哪一行配错了。
+    budget = getattr(llm, "budget", None)
+    if budget is not None:
+        for pool in ("agent", "chat"):
+            pair = getattr(budget, pool, None)
+            try:
+                vals = ([int(x) for x in pair]
+                        if isinstance(pair, (tuple, list)) else None)
+            except (TypeError, ValueError):
+                vals = None
+            if vals is None or len(vals) != 2 or any(x < 0 for x in vals):
+                out.append(
+                    f"llm.budget.{pool} 必须是两个非负整数（0 表示不限），收到 {pair!r}")
+    return out

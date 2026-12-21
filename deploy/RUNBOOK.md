@@ -323,7 +323,7 @@ docker compose -f deploy/docker-compose.yml --project-directory . start jobs
 ## 7.5 从备份恢复数据库
 
 备份由 `cleanup` 之后的 `backup` 任务每天 23:30 写 `data/backups/market-YYYYMMDD.db`
-（`sqlite3.backup` 在线快照 + `integrity_check`，保留 7 份）。
+（`sqlite3.backup` 在线快照 + `integrity_check`，保留 `jobs.backup.BACKUP_KEEP = 5` 份——覆盖一周业务日；98G 盘上每份 1.3G，从 7 份降到 5 份省下 2.5G）。
 
 **恢复是唯一必须停服务的数据操作**——SQLite 文件被换成旧版时，若 jobs/api 还开着，
 它们要么继续写旧句柄（改动丢失），要么在 WAL 上读到混搭状态。
@@ -346,8 +346,14 @@ cp data/backups/market-YYYYMMDD.db data/market.db
 
 # 5) 恢复前先验一次（不验就起服务，等于把事故变成两次）
 docker run --rm -v "$PWD/data:/d" python:3.12-slim-bookworm \
-  python -c "import sqlite3; c=sqlite3.connect('/d/market.db'); print(c.execute('PRAGMA integrity_check').fetchone()[0]); print('bars', c.execute('select count(*) from daily_bars').fetchone()[0])"
+  python -c "import sqlite3; c=sqlite3.connect('/d/market.db'); print(c.execute('PRAGMA quick_check').fetchone()[0]); print('bars', c.execute('select count(*) from daily_bars').fetchone()[0])"
 # 期望：ok 且 bars > 0
+#
+# **用 quick_check，别用 integrity_check**（2026-11-28 实测）：1.3 GB 库在
+# 512 MB 内存上限的 api 容器里跑 integrity_check **跑不完**（试了 4 分钟仍无输出、
+# 进程堆叠），换宿主机后 quick_check 只需 **2.8 秒**。备份创建时已经跑过完整
+# integrity_check，恢复前要确认的是「文件能开、数据在」，quick_check 够用。
+# 也**不要 `docker exec` 进 api 容器**做这件事——那是 512m 内存的容器。
 
 # 6) 起服务
 docker compose -f deploy/docker-compose.yml --project-directory . start jobs api agent
@@ -365,6 +371,74 @@ docker logs --tail 30 stock-screener-jobs-1       # 无 traceback、心跳恢复
    的 bar/事件/信号——恢复后要跑一次 `eod` 补当天，必要时用 §7 的回填补缺口。
 3. **别用 `docker compose down -v` 图省事**：`data/` 是 bind mount，`down -v` 删的是
    命名卷，对 bind mount 无影响，但会顺带停掉 ntfy/cloudflared，恢复面变大。
+
+### 7.5.1 恢复演练（已做，结果为「可恢复」）
+
+2026-11-28 在 81.4 上按只读方式演练过一整套（拷备份到 `/tmp` 临时目录、验
+`quick_check`、查关键表，**全程不碰生产库**）：
+
+```
+[1] 拷贝 1311 MB 用时 9.6s
+[2] quick_check = ok（2.8s）
+[3] daily_bars      (8226203, 20261127)
+[3] daily_bars_adj  (8226203,)
+[3] push_log        (541,)
+[3] event_log       (5941,)
+[3] signals         (230,)
+[4] 结论：**备份可恢复**
+```
+
+结论：备份文件本身完好，恢复路径通。**建议每次改完备份逻辑后重跑一次**，
+因为「备份生成成功」和「备份能恢复」是两件事。
+
+## 7.6 LLM 冗余（当前**单端点**，故障转移不会生效）
+
+站点现在只配了 1 个端点，`llm.fallbacks` 为空。这意味着：
+
+- 供应商侧一旦出问题（密钥权限被收、限流、宕机），**agent 整段静默，没有替代路径**；
+- 代码里的故障转移、熔断、`llm_failover` 告警这套机制**不会执行**——不是坏了，是没有对象；
+- 启动日志会打一行 `LLM 只有 1 个端点（无 llm.fallbacks）…`，看到它就是当前状态。
+
+**2026-11-27 的实例**：唯一供应商 `403 权限丢失`，agent 从 09:15 静默到 10:53，
+四小时里所有行情都没说。当天 `llm_down` P0 告警正常发出，但发告警不能替代备用渠道。
+
+要开冗余，在 `config/llm.yaml` 加（**该文件是站点保留文件，部署不会覆盖**）：
+
+```yaml
+llm:
+  base_url: https://主渠道/v1
+  model: 主模型
+  api_key_env: LLM_API_KEY
+  fallbacks:
+    - base_url: https://备用渠道/v1
+      model: 备用模型
+      api_key_env: LLM_FALLBACK_KEY     # 在 ~/.config/stock-screener/llm.env 里放这个键
+```
+
+配好后：启动日志不再告警、`LlmClient.endpoints` 变 2、主渠道失败自动切换并写
+`job_state: llm_failover.last` + 推一条 P1「LLM 已切换备用端点」。
+
+> **v0.2.164 之前，这一段是彻头彻尾的谎话**：`core/config.py::_freeze()` 把 YAML 的
+> `list` 递归变成 **tuple**，而客户端判定写的是 `isinstance(raw, list)` —— 生产拿到
+> tuple 直接 `return`，`fallbacks` **配了也永远不生效**，启动日志还会告诉你「无
+> `llm.fallbacks`」，把已经配好的运维引向错误结论。单测用普通 list 假配置，全绿。
+> 现在收 `(list, tuple)`，并有一条走**真实 `load_config`**（经 `_freeze`）的回归用例。
+
+### 7.6.1 启动日志里这几行要会读
+
+这三个告警都只在**启动**打一次，出现即代表对应能力不可用，不是噪音：
+
+| 日志片段 | 含义 | 怎么办 |
+|---|---|---|
+| `LLM 只有 1 个端点` | 没配 `llm.fallbacks`，供应商故障即全静默 | 按 §7.6 加备用端点 |
+| `LLM 配置：llm.base_url 仍是占位值` | 跑的是 `api.example.com` 这种保留域名 | 改 `config/llm.yaml` 或设 `LLM_BASE_URL` |
+| `LLM 配置：llm.api_key_env 指向 …` | 变量名对，但环境里没有值 | 查 `deploy/web.env` 与 compose 的 `environment` |
+| `交易日历：…` | 内置节假日表覆盖到 **2027-10-07**，临近或已超出 | 按新年度国办发明电补 `core/clock.py::builtin_holidays` |
+
+> **交易日历过期不报错、只静默跑错**：`is_trading_day()` 的判据是「周一至周五
+> 且不在 `builtin_holidays` 里」。表过期后，元旦/春节这些**落在工作日的假**会被
+> 当成正常交易日——开盘扫描、EOD、agent 回合照跑，推出来的是空转，日志里
+> 一个字都不提。所以加了这条启动提醒，2027-07-01 起开始喊。
 
 ## 8. 上线（首次与日常）
 
@@ -398,10 +472,10 @@ docker compose -f deploy/docker-compose.yml --project-directory . down
 
 `jobs` 在容器内用 `sqlite3.Connection.backup()` 备份（`python:3.12-slim` **没有 sqlite3 CLI**；
 WAL 模式下也不能用 `cp` 热拷——未 checkpoint 的数据在 `-wal` 里）。写完
-`integrity_check == ok` 才原子改名，保留最近 7 份；失败发 P0 `backup` 告警。
+`integrity_check == ok` 才原子改名，保留最近 `jobs.backup.BACKUP_KEEP = 5` 份；失败发 P0 `backup` 告警。
 
 ```bash
-ls data/backups/          # 期望：market-YYYYMMDD.db，≤ 7 份
+ls data/backups/          # 期望：market-YYYYMMDD.db，≤ 5 份
 ```
 
 > 备份落在同一块盘上挡不住磁盘故障，定期把 `data/backups/` 同步到另一台机。
@@ -591,7 +665,7 @@ ERR Connection terminated error="accept stream listener error: failed to accept
 ```bash
 cd ~/stock-screener
 env -u TAG docker compose -p stock-screener -f deploy/docker-compose.yml restart cloudflared
-curl -s https://stock.431695.xyz/healthz      # 应返回 {"ok":true,...}
+curl -s https://stock.example.com/healthz      # 应返回 {"ok":true,...}（换成你的 public_host）
 ```
 
 **为什么必须手工**：`restart: unless-stopped` 只在**进程退出**时生效，
@@ -629,6 +703,7 @@ root 权限交给一个容器，与"最小暴露面"的取舍冲突，目前**�
 | 窗口 | 原因 |
 |---|---|
 | `15:00–15:40` | EOD 写库（约 3 分钟）+ `archive` 归档（15:30） |
+| `15:58–16:08` | 每日清理（16:00，写 6 张表 + `PRAGMA optimize`） |
 | `23:25–23:50` | 每日备份（23:30 起，约 8 分钟，含 `integrity_check`） |
 | `08:35–09:10` | 开盘前补跑 EOD / 除权刷新 / 自检（08:40~09:00） |
 
@@ -856,7 +931,7 @@ docker volume prune -f
 2026-11-21 在 81.4 上实测：`docker builder prune -f` 回收 **15.69 GB**，
 根分区从 85%（14G 可用）回到 70%（29G 可用）。
 
-**不需要**动 `data/backups/`（7 份日备份 ≈8.5 GB，是恢复演练依赖的资产）。
+**不需要**动 `data/backups/`（5 份日备份 ≈6.1 GB，是恢复演练依赖的资产）。
 
 ### 12.1 测试容器不许长期留守（2026-11-21 事故）
 
@@ -903,20 +978,23 @@ docker volume prune -f
 
 **③ 部署链路回收构建缓存（按磁盘压力触发）**
 
-磁盘 ≥ **95%** 时才 `docker builder prune -f --keep-storage 5GB`。
+磁盘 ≥ **75%** 时（与 `jobs/cleanup.py` 的 P2 磁盘告警同一水位）跑
+`docker builder prune -f`，删掉**未在用**的构建缓存。75% 以下一律不碰。
 
-**为什么不是 80%、不是 `--filter until=72h`**（这两个数都改过，别再改回去）：
+**为什么是不带空间限制的 `-f`，不是 `--keep-storage` / `--filter until=`**
+（都是实测数字，别再改回去）：
 
-- `until` 判的是**创建时间**，不是最后使用时间。这台机器一天发十几次版，
-  缓存几乎都是新的，实测跑下来返回 `Total: 0B`——**磁盘越线时一个字节都收不回来**。
-  `--keep-storage` 判总量，跑完上限就是给定值，行为可预测。
-- 阈值定在 95% 而不是 80%：清缓存会把本项目的 pip/npm/vite 层一起删掉，
-  下次部署要**满核几分钟**重建（`pip install pandas/numpy/TA-Lib` + 两次 `npm ci`）。
-  本机痛点是**负载**（曾实测 ssh 卡住、healthz 530），不是磁盘写满
-  （常年还有 10G）。**用 CPU 换磁盘是换错方向**，所以只在真逼近写满时才动。
-构建缓存**无法按项目筛**（缓存记录不带 compose 项目标签），所以这条会
-连带影响同机其它项目——代价只是它们下次构建慢一点。正因如此才要
-「越线才动」，平时清纯属自找麻烦。
+- 2026-12-18 实测（本站 buildx 0.31.2，缓存 28.28GB）：`--keep-storage` 已被标为
+  废弃（提示改 `--reserved-space`），且 `--keep-storage 20GB`、`--reserved-space 20GB`、
+  `--reserved-space 1GB`、`--max-used-space 1GB`（连原始字节数也试过）**全部返回
+  `Total: 0B`**——一个字节都收不回来；同一时刻不带限制的 `-f` 回收了 21.39GB
+  （28.28GB → 6.89GB，剩下的是共享/在用那些）。
+- `--filter until=...` 判的是**创建时间**，不是最后使用时间。这台机器一天发十几次版，
+  缓存几乎都是新的，实测 `until=72h` 返回 `Total: 0B`。
+- 构建缓存**无法按项目筛**（缓存记录不带 compose 项目标签），所以这条会连带影响
+  同机其它项目——代价只是它们下次构建慢一点，不会中断任何正在跑的东西。
+  正因如此才「越线才动」，平时清纯属自找麻烦。
+- 原来还有 95% 紧急档、压到 5GB/20GB 的两档封顶，随 `--keep-storage` 失效一并去掉。
 
 **不再需要宿主机 crontab。** 早前的 `scripts/host_disk_guard.sh` 已删除。
 
@@ -942,3 +1020,20 @@ docker volume prune -f
 
 若将来出现「本项目容器可写层确实在长」的迹象（`docker ps -s` 里大小超过
 GB 级），再引入 cAdvisor 不迟。
+
+## 10. 已知未修：EOD 漏跑一个交易日时 startup_recovery 补不回来
+
+**现象**：若某天 15:05–15:10 之间 jobs 容器不在（部署/重启/崩溃），且第二天才拉起，
+那天的 `sh000300` bar 不会被写入，于是 `TradingCalendar` 里根本没有那一天。
+
+**为什么补不回来**（2026-11-30 审查确认）：
+1. `startup_recovery` 的补跑候选来自 `cal.days`——而那正好是漏掉的那天不在的集合；
+2. 即使硬塞进去，`_DayClock(day)` 把 `today()` 钉成过去某天，而 `run_eod` 的日期闸
+   要求上游快照时间等于那一天；上游快照只能是"现在"，于是必然 `skipped` 并 `break`。
+
+**当前兜底**：人工在收盘后跑 `python -m scripts.backfill --date <缺的日>`（逐只补 K 线），
+再 `rebuild_adj`。不要依赖自动补跑。
+
+**正确的修法（未做，需要完整设计）**：候选改成"最后成功 EOD 之后的工作日 − 内置节假日"
+独立推算；补跑走独立的"按 K 线日期落库"路径，而不是拿现在的快照合成历史 bar。
+不要在收尾阶段仓促改这条路径——它牵涉 EOD 全部写逻辑，错误的修复比漏掉更糟。

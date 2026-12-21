@@ -14,8 +14,7 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
-import math
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal
@@ -24,6 +23,8 @@ from agent.context import Rendered, render_event, render_heartbeat
 from agent.decision import EMIT_DECISION_TOOL, TurnDecision, parse_decision
 from llm.budget import CHARS_TO_TOKENS
 from llm.grounding import GroundedText, enforce
+
+log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     #只在类型检查时导入：`agent/push.py`运行期会反向依赖本模块，
@@ -111,9 +112,7 @@ class Deps:
     budget: Any
     tools: Any
     render: Callable[[Trigger], Rendered]
-    # 字符串注解 + None 默认：`agent/memory.py` 在 Task 12 组装点之前不应被 import
     pusher: AgentPusher | None = None
-    memory: "Any | None" = None
     westock: Any = None
 
 
@@ -167,11 +166,19 @@ def make_rewriter(deps: Deps, state: dict) -> Callable[[str, list], Awaitable[st
     算进轮数会把合格回合误判成多轮（2 轮）。用量照样记账、预算照样查。
     """
     async def rewrite(text: str, bad: list) -> str:
-        wrong = "\n".join(f"- {m.claim.value}（{m.claim.tool}.{m.claim.path or m.claim.expr}）"
-                          f" 实际 {m.actual}" for m in bad)
+        lines = []
+        for m in bad:
+            where = f"{m.claim.tool}.{m.claim.path or m.claim.expr}"
+            if getattr(m, "reason", "") == "absence_contradicted":
+                # 「无数据」声明不是数字差（v0.2.262）：claim.value 是占位的 0.0，
+                # 回灌模型会把 0.0 当成它自己说的数。
+                lines.append(f"- {where} 被说成没有数据，实际返回 {m.actual}")
+            else:
+                lines.append(f"- {m.claim.value}（{where}） 实际 {m.actual}")
+        wrong = "\n".join(lines)
         msgs = [{"role": "system", "content": "只输出改写后的正文，不要解释。"},
-                {"role": "user", "content": f"{text}\n\n以下数字与工具返回不一致：\n{wrong}\n"
-                                            "请改正这些数字后只输出正文。"}]
+                {"role": "user", "content": f"{text}\n\n以下内容与工具返回不一致：\n{wrong}\n"
+                                            "请改正这些内容后只输出正文。"}]
         # 重写也是一次真实调用：额度不够就不发（否则「预算已耗尽仍能靠重写超支」）
         rewrite_out = _max_out(deps, tools=False)
         if not deps.budget.allow(est_in=_est_in(msgs), est_out=rewrite_out):
@@ -226,6 +233,22 @@ MIN_TURN_EST_IN = 7000
 #: "轮数用尽"的 why 文案。**必须与 `agent/main.py` 的判定同源**：
 #: 它是"模型自己在 N 轮内没有收敛"，重试必然再次用尽，不该退回闹钟重跑。
 ROUNDS_EXHAUSTED_WHY = "轮数用尽"
+#: "上游日额度用尽"的 why 文案（v0.2.259）。
+#:
+#: 上游中转站的免费额度是「每天（北京时区）最多 N 积分」，用尽后返回 429 并写明
+#: 重置时刻——**重试到天荒地老也等不到恢复**。生产实测 2026-12-17 / 12-18 上午
+#: 09:20-09:47：连续 23 个回合死在同一个 429 上（单次 24~285 秒），开盘段整个被
+#: 卡住 27 分钟，7 条事件直到收盘都没处理。
+#:
+#: `agent/main.py` 按这个前缀判断"上游额度用尽"，暂停调模型一段时间，
+#: 让事件保持 `new`（而不是被标成 escalated 后回收成 gave_up）。
+QUOTA_EXHAUSTED_WHY = "LLM 日额度用尽"
+
+#: 最后一轮注入的收场提醒（v0.2.247）。措辞要求点名 `emit_decision` 并禁止再提工具调用，
+#: 否则模型会在最后一轮继续查数据，回合以 `timeout` 收场、事件被打成 `gave_up`。
+LAST_ROUND_NOTE = ("轮数提醒：这是本回合的最后一轮（第 {n}/{n} 轮）。"
+                   "现在必须调用 emit_decision 收场：有可核的新事实就 speak，"
+                   "没有就 silent 并在 why_silent 里写清缺哪一项。本轮不要再提工具调用。")
 
 #: 兜底硬上限（秒）。只在"上游彻底不回包"时才会撞上，不是正常的时长约束。
 #: 取 10 分钟，**刻意小于 `api/watchdog.py` 的 `AGENT_TURN_STALE_S`（15 分钟）**：
@@ -379,8 +402,17 @@ async def run_turn(trigger: Trigger, deps: Deps, rendered: Rendered,
     tool_returns: dict[str, list[dict]] = {}
     rounds = 0
     usage = None
+    nudged = False
 
     while rounds < trigger.rounds_budget:
+        # **最后一轮点名要求收场**（v0.2.247）。实测 2026-12-17：事件回合 117 个里
+        # 43 个 `timeout`，其中 78 个跑到 `rounds=3`——模型把预算全花在查数据上，
+        # 一轮不留给 `emit_decision`，于是白烧三次调用、事件最终 `gave_up`
+        # （当天 38 条自选股事件从未送达）。提醒放在预算检查之前，估算才含它。
+        if not nudged and rounds == trigger.rounds_budget - 1:
+            nudged = True
+            msgs = msgs + [{"role": "user",
+                            "content": LAST_ROUND_NOTE.format(n=trigger.rounds_budget)}]
         timeout_s = _call_timeout(deps.cfg.llm.timeouts.agent_call_s,
                                   trigger.deadline_s, started)
         # **每一轮都查**：只在回合开头查的话，首轮把额度用光后，后续工具轮与
@@ -445,8 +477,15 @@ async def run_turn(trigger: Trigger, deps: Deps, rendered: Rendered,
 
         emit = next((c for c in calls if _name(c) == "emit_decision"), None)
         if emit is not None:
-            decision = parse_decision(_args(call=emit), channel=trigger.channel or "B",
+            raw_args = _args(call=emit)
+            decision = parse_decision(raw_args, channel=trigger.channel or "B",
                                       event_kind=_event_kind(trigger))
+            if decision.kind == "invalid":
+                # 留诊断样本：`why` 里有 JSON 报错位置，补上参数**长度**才能区分
+                # 「截断」和「乱码」。**不记原文**——emit 的参数里是模型正文，
+                # 可能间接带着用户内容（与 grounding v0.2.227 同口径）。
+                log.warning("emit_decision invalid：%s 参数长度=%d",
+                            decision.why, len(raw_args or ""))
             return await _finalize(decision, rounds, tool_calls, rendered, state, started, deps,
                                    trigger, tool_returns)
 
@@ -512,9 +551,49 @@ async def run_with_deadline(trigger: Trigger, deps: Deps) -> TurnResult:
 # ---------------------------------------------------------------- 内部
 
 
+def _grounding_miss_recorder(deps):
+    """把「哪类引用对不上」计数进 `job_state`，一天一行 JSON。
+
+    为什么是回调而不是直接打日志：`grounding` 不知道库，而进程日志随部署清空
+    （2026-12-15 当天 15 条便签 8 条带占位句，第二天已无从追查）。桶键只放
+    「原因 + 工具 + 路径首段」，不带原句，也不带用户内容。
+
+    写库失败要吞掉：诊断坏了不能反过来把回合搞挂。
+    """
+    key = f"grounding.miss.{deps.clock.today()}"
+
+    def record(reason: str, tool: str, head: str) -> None:
+        import json as _json
+
+        bucket = f"{reason}|{tool}|{head}"
+        try:
+            row = deps.conn.execute(
+                "SELECT value FROM job_state WHERE name = ?", (key,)).fetchone()
+            data = _json.loads(row[0]) if row and row[0] else {}
+            if not isinstance(data, dict):
+                data = {}
+            data[bucket] = int(data.get(bucket, 0)) + 1
+            with deps.conn:
+                deps.conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value) VALUES (?,?)",
+                    (key, _json.dumps(data, ensure_ascii=False)))
+        except Exception:                          # noqa: BLE001 —— 诊断不能影响回合
+            pass
+
+    return record
+
+
+
 def _map_llm_error(exc: Exception) -> TurnDecision:
-    """`RetriesExhausted` → timeout（502 是外部故障，不是程序错误）；`NonRetryable` → error。"""
+    """`RetriesExhausted` → timeout（502 是外部故障，不是程序错误）；`NonRetryable` → error。
+
+    `QuotaExhausted` 是 `RetriesExhausted` 的子类，**必须先判它**：上游日额度用尽
+    不是"这次请求太大"，而是"这个端点现在根本发不出请求"——`agent/main.py` 靠这个
+    文案前缀暂停调模型，让事件保持 `new` 而不是被回收成 `gave_up`（v0.2.259）。
+    """
     name = type(exc).__name__
+    if name == "QuotaExhausted":
+        return TurnDecision.timeout(f"{QUOTA_EXHAUSTED_WHY}（不重试，等额度恢复）：{exc}")
     if name == "RetriesExhausted":
         return TurnDecision.timeout(f"LLM 重试耗尽：{exc}")
     if name == "NonRetryable":
@@ -532,7 +611,8 @@ async def _finalize(decision: TurnDecision, rounds: int, tool_calls: list[dict],
     # grounding 只在真的说话时跑：沉默回合 body 为空，extract(None) 会抛 TypeError
     if decision.kind == "speak" and decision.body:
         returns = {**tool_returns, "ctx": [rendered.ctx]}
-        base.grounded = await enforce(decision.body, returns, rewrite=make_rewriter(deps, state))
+        base.grounded = await enforce(decision.body, returns, rewrite=make_rewriter(deps, state),
+                                      on_miss=_grounding_miss_recorder(deps))
         # 重写可能带来**主调用没给的 usage**：结果里的 usage 以 state 为准，
         # 否则预算记了 500/20、`agent_turn.tokens_*` 还是 NULL
         base.usage = state.get("usage") or base.usage
@@ -552,23 +632,71 @@ async def _finalize(decision: TurnDecision, rounds: int, tool_calls: list[dict],
         # 半路提醒…）由 jobs 的模板通道负责第一段，agent 这边**没有第一段可追加**——
         # 一律走 second_segment 的话，B 事件的开口决定会被静默丢弃。
         ev = trigger.events[0] if trigger.events else None
-        code = ev.target if ev is not None and getattr(ev, "scope", None) == "stock" else None
-        target = getattr(ev, "target", None) if ev is not None else None
+        if ev is not None:
+            code = ev.target if getattr(ev, "scope", None) == "stock" else None
+            target = getattr(ev, "target", None)
+        else:
+            # **闹钟/心跳回合没有事件，但唤醒自带标的**（v0.2.186，审查发现）：
+            # 这里原来只看 `trigger.events`，而闹钟回合的 `events` 恒为空，
+            # 于是 `target`/`code` 永远是 None —— 所有"回访某只票"的便签都退化成
+            # 无标的市场便签：标题里没有股票名、`_note_seq` 拼成
+            # `note-market-cn_main-*`，**同票去重也完全失效**（不同票被当成同一条）。
+            target = getattr(trigger, "target", None) or None
+            code = target if _is_stock_target(target) else None
         push = deps.pusher
         if trigger.wake_kind == "event" and trigger.channel == "A":
             base.push_seq = await asyncio.to_thread(
                 push.second_segment, trigger.group.events[0].id, decision, base.grounded)
         elif trigger.wake_kind == "event":
             base.push_seq = await asyncio.to_thread(
-                push.agent_note, decision, base.grounded, code, target)
+                push.agent_note, decision, base.grounded, code, target,
+                critical=_is_critical(ev, deps.cfg))
         elif trigger.wake_kind == "open":
             base.push_seq = await asyncio.to_thread(
                 push.open_second_segment, deps.clock.today(), decision, base.grounded)
         elif trigger.wake_kind in ("heartbeat", "alarm"):
             base.push_seq = await asyncio.to_thread(
-                push.agent_note, decision, base.grounded, code, target)
+                push.agent_note, decision, base.grounded, code, target,
+                critical=_is_critical(ev, deps.cfg))
     base.level = decision.level
     return base
+
+
+def _is_stock_target(target) -> bool:
+    """这个标的是不是**个股**（而不是指数/板块）。
+
+    `_note_seq` 对指数（`sh*`/`sz*` 但市场判为 INDEX）与板块（`pt*`）
+    各有自己的分支，把它们当股票传会让 `push_log.code` 写进一个指数代码，
+    下游按股票聚合的地方（复盘、个股页）就全乱了。
+    """
+    if not target:
+        return False
+    try:
+        from core.market import INDEX, SECTOR, classify_market
+        kind = classify_market(str(target))
+    except Exception:                                  # noqa: BLE001 —— 判不了就当不是个股
+        return False
+    return kind is not None and kind not in (INDEX, SECTOR)
+
+
+def _is_critical(ev, cfg) -> bool:
+    """这条便签是不是**极端行情**（可突破通道 B 日上限）。
+
+    判据只有显著度：`salience >= strategy.attention.salience_critical`。
+    2026-11-27：指数事件实测显著度 1.12，而当天 15 条额度 13:22 就打满，
+    13:43 的「涨停破 250」被静默丢弃——用户在最猛的行情里一条没收到。
+
+    读不到配置时**返回 False**（保守）：宁可少放几条，也不能因为配置写错
+    把日上限整个打开。
+    """
+    if ev is None:
+        return False
+    try:
+        threshold = float(cfg.strategy.attention.salience_critical)
+        salience = float(getattr(ev, "salience", 0) or 0)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return salience >= threshold
 
 
 def _result(decision: TurnDecision, rounds: int, tool_calls: list[dict], rendered: Rendered,

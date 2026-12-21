@@ -53,11 +53,22 @@ def _warn_if_placeholder_config(cfg) -> None:   # pragma: no cover - 进程入�
         # 触发条件：`public_host` 已配成真域名（说明这是对外部署），
         # 而不是仍为 RFC 2606 占位域 / 空（本地开发）。
         if not is_placeholder_host(host):
+            # **显式豁免**（v0.2.243）：README 的快速开始让人把 public_host 改成真域名，
+            # 于是有人在本机看效果时 api 会 crashloop（restart: unless-stopped 无限重启）。
+            # 豁免必须是"知道自己在做什么"的显式动作，且日志必须写明网页不鉴权。
+            allow_open = (os.environ.get("SS_ALLOW_OPEN_WEB") or "").strip().lower() \
+                in ("1", "true", "yes")
+            if allow_open:
+                logging.getLogger("api").warning(
+                    "SS_ALLOW_OPEN_WEB 已设：public_host=%s 而没有 SS_WEB_PASS，"
+                    "**网页与接口完全不鉴权**。仅限本机或可信内网调试，"
+                    "公网请务必配口令并去掉这个变量", host)
+                return
             raise SystemExit(
                 "SS_WEB_PASS 未配置且 public_host 已设为真域名 "
                 f"({host})：拒绝启动。这也是唯一一道「人在门外」的关口，"
                 "不能 fail-open。请创建 ~/.config/stock-screener/web.env 并写 "
-                "SS_WEB_PASS=<口令>。")
+                "SS_WEB_PASS=<口令>；仅本机调试可临时设 SS_ALLOW_OPEN_WEB=1。")
         logging.getLogger("api").warning("%s（当前 public_host 仍是占位值，视为本地开发，继续启动）", msg)
 
 _cfg = load_config(Path("config"))
@@ -78,4 +89,12 @@ _dispatcher = Dispatcher(
     NtfyClient(_cfg.notify.ntfy_url, _cfg.notify.topic, os.environ.get("NTFY_TOKEN")),
     _cfg, _clock,
 )
+# **LLM 故障转移必须有人看得见**（v0.2.152）：客户端只发信号，落账在这里做。
+# 不注册的话 `last_failover` 只活在内存和日志里——11-27 那次就是"换了供应商没人知道"。
+from llm.client import set_failover_sink  # noqa: E402
+from llm.failover import record as _record_failover  # noqa: E402
+
+set_failover_sink(lambda info: _record_failover(
+    _conn, info, _clock.today(), _dispatcher))
+
 app = create_app(_cfg, _factory, _clock, dispatcher=_dispatcher)

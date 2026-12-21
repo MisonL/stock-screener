@@ -560,3 +560,53 @@ def test_schema_mutation_does_not_leak_into_next_call(db):
     first = reg.schema("chat")
     first[0]["function"]["name"] = "PWNED"
     assert reg.schema("chat")[0]["function"]["name"] != "PWNED"
+
+
+# ---- 指数昨收不能用 None 糊过去（v0.2.217）---------------------------------
+#
+# 2026-12-07 09:27 的生产推送里指数行 `prev_close` 是 None，模型只能写
+# 「深证成指 10605.19 对昨收 None」，整句被判无法校验，最后变成
+# 「数据校验失败，请查网页。」——当天 20 条推送里 4 条带这个占位句。
+
+
+def test_index_snapshot_fills_missing_prev_close_from_bars(conn):
+    """上游没给昨收时，用日线里最近一根补上，别让模型写出「对昨收 None」。"""
+    import json as _json
+
+    from tests.helpers import seed_daily_bars
+
+    # 指数行：prev_close 缺失（模拟竞价阶段上游字段为空）
+    row_only = quote_row("sh000001", 3600.0)     # 先按正常行造，再抹掉昨收
+    row_only["prev_close"] = None
+    seed_snap(conn, "pool", [row_only])
+    days = seed_daily_bars(conn, "sh000001", 3, close=3550.0)
+    for d in days:
+        conn.execute(
+            "INSERT OR REPLACE INTO daily_bars_adj(code,date,open,high,low,close,volume,factor,vol_factor)"
+            " VALUES ('sh000001',?,?,?,?,?,?,?,1.0)", (d, 3550, 3550, 3550, 3550, 1e6, 1.0))
+    conn.commit()
+
+    reg = make_reg(conn)
+    env = reg.invoke("get_index_snapshot", {}, kind="chat")
+    row = next(r for r in env["data"]["rows"] if r["code"] == "sh000001")
+    assert row["prev_close"] == 3550.0, f"昨收没补上：{row['prev_close']!r}"
+
+
+def test_index_snapshot_keeps_upstream_prev_close(conn):
+    """上游给了昨收就用上游的，不要被日线覆盖。"""
+    seed_snap(conn, "pool", [quote_row("sh000001", 3600.0, prev=3599.5)])
+    reg = make_reg(conn)
+    env = reg.invoke("get_index_snapshot", {}, kind="chat")
+    row = next(r for r in env["data"]["rows"] if r["code"] == "sh000001")
+    assert row["prev_close"] == 3599.5
+
+
+def test_index_snapshot_does_not_mutate_shared_rows(conn):
+    """补值只能补在返回的副本上，不能改快照缓存里的共享行。"""
+    row_only = quote_row("sh000001", 3600.0)
+    row_only["prev_close"] = None
+    seed_snap(conn, "pool", [row_only])
+    reg = make_reg(conn)
+    reg.invoke("get_index_snapshot", {}, kind="chat")
+    again = reg._snap.row_for("pool", "sh000001")
+    assert again["prev_close"] is None, "共享快照行被就地改了，会影响别的消费者"

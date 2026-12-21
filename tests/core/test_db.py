@@ -81,7 +81,14 @@ def test_concurrent_migrate_from_two_connections(tmp_path):
     # 迟早有人为了让测试变绿而删掉断言。
     from core.db import SCHEMA_DIR
     every = sorted(p.name for p in SCHEMA_DIR.glob("*.sql"))
-    assert sorted(results) == [[], [], [], every]  # 只应用一次，其余空跑
+    # **断言的是「每个文件恰好应用一次」，不是「只有一个线程拿到全部」**：
+    # `migrate()` 是逐文件一个事务（BEGIN IMMEDIATE + 版本检查 + 执行 + 记账），
+    # 线程 A 提交 001/002 之后被调度走，线程 B 拿到锁就会接着领 003——这是
+    # 实现允许的交错，且每个文件仍只应用一次。旧断言在 9 个迁移文件时靠
+    # 「第一个线程跑得够快」侥幸成立，加到 10 个后高负载下稳定复现分裂
+    # （2026-12-13 实测：线程 A 返回 ['001','002']、线程 B 返回其余）。
+    applied = [name for batch in results for name in batch]
+    assert sorted(applied) == every, f"迁移被重复应用或缺漏：{applied}"
     conn = connect(path)
     # 版本表条数 == 磁盘上的迁移文件数（不写死 2：加了 003 就该是 3）
     assert (conn.execute("SELECT count(*) FROM schema_version").fetchone()[0]
@@ -129,3 +136,28 @@ def test_write_retry_backs_off(tmp_path):
         "INSERT INTO job_state(name, value) VALUES ('k', 'v')").rowcount)
     assert rows == 1
     assert conn.execute("SELECT value FROM job_state WHERE name='k'").fetchone()[0] == "v"
+
+
+def test_migrate_fast_path_takes_no_write_lock(tmp_path):
+    """全部 schema 都已应用时，`migrate()` 不能再去拿写锁。
+
+    2026-12-16 15:05 生产事故：agent 的 `conn_factory()` 默认 `migrate_each=True`，
+    主循环每 2 秒调一次；`migrate()` 对**每个** schema 文件都 `BEGIN IMMEDIATE`，
+    哪怕早都应用过了。EOD 写事务持锁超过 busy_timeout(5s) 时，
+    `sqlite3.OperationalError: database is locked` 从 `run()` 里抛出、进程重启
+    （`docker inspect` restarts=1，15:05:07 重新拉起）。
+    """
+    path = tmp_path / "t.db"
+    first = connect(path)
+    migrate(first)
+
+    blocker = connect(path)
+    blocker.execute("BEGIN IMMEDIATE")
+    try:
+        other = connect(path)
+        other.execute("PRAGMA busy_timeout = 100")     # 撞写锁立刻失败，不陪等 5 秒
+        t0 = time.monotonic()
+        assert migrate(other) == []
+        assert time.monotonic() - t0 < 1.0, "已全部应用的 migrate 仍在等写锁"
+    finally:
+        blocker.rollback()

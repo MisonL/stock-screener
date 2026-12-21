@@ -12,16 +12,32 @@
 """
 from __future__ import annotations
 
+import contextlib
+import re
+
+from core.clock import SH
+
 import json
 import logging
 import os
 
-from core.clock import SH
-from notify.policy import (NON_PUSH_KINDS, agent_notes_today, channel_b_today,
+from notify.policy import (QUOTA_EXEMPT_KINDS, agent_notes_today, channel_b_today,
+                           channel_b_window_cap, last_agent_note_at,
                            pushed_today, recent_independent_push)
 from notify.templates import Message, render_confirm_card
 
+#: 缺键时的默认值，**必须与 `core/config.py::_EMPTY_AGENT` 一致**。
+#: 站点 `agent.yaml` 是保留文件，升级时可能还没有这两个键；写 0 等于
+#: 功能默认关闭，而运维以为已经开了。2026-11-27 的两条 UX 修复都靠它。
+_CRITICAL_EXTRA_DEFAULT = 3
+_NOTE_GAP_DEFAULT = 45
+
 AGENT_NOTE_KIND = "agent_note"       # channel_b_today / recent_independent_push 都按它识别
+#: 运维性通知单独一种 kind（v0.2.227，评审 P1）：它们绕开通道 B 上限，但原来
+#: 仍以 `agent_note` 记账，于是 `channel_b_today()` 照样把它们数进去——8 条普通
+#: + 1 条豁免之后，当天只剩 6 个行情名额，白丢一个。分开 kind 后，额度计数
+#: 与间隔节流（`last_agent_note_at`）天然只认 `agent_note`。
+AGENT_NOTE_OPS_KIND = "agent_note_ops"
 CONFIRM_KIND = "confirm_card"
 OPEN_SEQ = "open-{trade_date}"
 DRILL_ENV = "SS_DRILL"
@@ -131,12 +147,18 @@ class AgentPusher:
 
     def _insert(self, *, code, kind, level, seq_id, segment, body, event_id, signal_id,
                 trade_date, status="pending"):
+        # **写入前**先记：调用方是否已经开着事务（写后就分不清是谁开的了）。
+        # 原来无条件 `self.conn.commit()`，调用方若正开着更大的事务
+        # （日志 + 通知 + 状态包在一起），这里会把**别人半条事务**一起提交，
+        # 对方后面失败本该回滚，前半截却已经落库（v0.2.207，审查发现）。
+        own_tx = not self.conn.in_transaction
         cur = self.conn.execute(
             "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, body, event_id,"
             " signal_id, trade_date, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (self.clock.now().isoformat(), code, kind, level, seq_id, segment, body,
              event_id, signal_id, trade_date, status))
-        self.conn.commit()
+        if own_tx:
+            self.conn.commit()
         return cur.lastrowid
 
     _fail_streak = 0
@@ -149,7 +171,7 @@ class AgentPusher:
         每条故障独立成行，便于在网页上看到"故障持续了多久"。
         """
         now = self.clock.now()
-        with self.conn:
+        with self._own_tx():
             self.conn.execute(
                 "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, trade_date, status, error)"
                 " VALUES (?, NULL, 'push_channel_down', 'P2', ?, 1, ?, 'failed', ?)",
@@ -157,6 +179,28 @@ class AgentPusher:
                  f"agent 连续 {self._fail_streak} 次发布失败"),
             )
         self._fail_streak = 0
+
+    @contextlib.contextmanager
+    def _own_tx(self):
+        """只提交**本对象开的**事务。
+
+        v0.2.207（审查发现）：本文件原来有 5 处 `with self.conn:` 和 4 处裸
+        `commit()`，全都无条件提交。调用方把「写日志 + 发通知 + 记状态」包成
+        一个更大的事务时，内层这一下会把**别人半条事务**提交掉——对方后半截
+        失败本该整体回滚，结果前半截已经落库。
+
+        判据用**进入时**的 `in_transaction` 快照：写过之后就分不清是谁开的了。
+        """
+        own = not self.conn.in_transaction
+        try:
+            yield
+        except BaseException:
+            if own:
+                self.conn.rollback()
+            raise
+        else:
+            if own:
+                self.conn.commit()
 
     def _send(self, row_id: int, msg: Message) -> str | None:
         """发出去并把 `ntfy_id`/status 回写。失败返回 None（清掉这条腾出 seq）。"""
@@ -166,7 +210,7 @@ class AgentPusher:
         try:
             ntfy_id = self.ntfy.publish(msg)
         except Exception as exc:                       # noqa: BLE001
-            with self.conn:
+            with self._own_tx():
                 self.conn.execute("UPDATE push_log SET status = 'failed', error = ? WHERE id = ?",
                                   (str(exc)[:200], row_id))
             self._fail_streak += 1
@@ -179,7 +223,7 @@ class AgentPusher:
                 self._channel_down()
             return None
         self._fail_streak = 0
-        with self.conn:
+        with self._own_tx():
             self.conn.execute("UPDATE push_log SET status = 'accepted', ntfy_id = ? WHERE id = ?",
                               (ntfy_id, row_id))
         return str(msg.seq_id or "")
@@ -211,17 +255,44 @@ class AgentPusher:
                               seq_id=first["seq_id"], segment=2, body=body,
                               event_id=first["event_id"], signal_id=None,
                               trade_date=first["trade_date"])
+        # 写入前先记：调用方是否已经开着事务（写后就分不清是谁开的了）
+        own_tx = not self.conn.in_transaction
         # signal_id 与第一段保持一致（第二段行不重新关联信号）
         self.conn.execute("UPDATE push_log SET signal_id = (SELECT signal_id FROM push_log"
                           " WHERE id = ?) WHERE id = ?", (first["id"], row_id))
-        self.conn.commit()
+        if own_tx:
+            self.conn.commit()
         return self._send(row_id, msg)
 
     # ---- 通道 B ----------------------------------------------------------
 
+    def _audit_unverified(self, today: int) -> None:
+        """记一笔"因为整条没内容而没发的便签"。
+
+        **不能静默丢**：这是用户看不见的抑制，必须留痕，收盘摘要里会报出来。
+        只加计数、不写 `push_log`——没发出去的东西不该进推送账本，
+        否则 `pushed_today` 会把它算掉当天的名额。
+        """
+        key = f"agent.note.unverified.{today}"
+        sql = ("INSERT INTO job_state(name, value) VALUES (?, '1')"
+               " ON CONFLICT(name) DO UPDATE SET value ="
+               " CAST(CAST(value AS INTEGER) + 1 AS TEXT)")
+        try:
+            # **不能无条件 `with conn:`**（codex 评审指出）：调用方若已经开着
+            # 事务，`with conn` 会把它**提前提交**——这个项目为同一类事故
+            # （`cannot start a transaction within a transaction`）已经修过两次。
+            if self.conn.in_transaction:
+                self.conn.execute(sql, (key,))       # 交给外层一起提交
+            else:
+                with self._own_tx():
+                    self.conn.execute(sql, (key,))
+        except Exception:                     # noqa: BLE001 —— 记账失败不能把这一轮搞挂
+            log.warning("「无内容便签」计数写入失败", exc_info=True)
+
     def agent_note(self, decision, grounded, code: str | None = None,
-                   target: str | None = None, *, exempt_from_total_cap: bool = False
-                   ) -> str | None:
+                   target: str | None = None, *, exempt_from_total_cap: bool = False,
+                   exempt_from_channel_b_cap: bool = False,
+                   critical: bool = False) -> str | None:
         """通道 B 便签。
 
         `exempt_from_total_cap`：**运维性通知**（"N 条回访被放弃"）不占
@@ -233,28 +304,105 @@ class AgentPusher:
 
         之所以能安全豁免：这类便签由 `_flush_give_up()` 按原因每天最多各一条，
         且仍然受 `channel_b_daily_cap`(15) 约束——不存在刷屏风险。
+
+        `exempt_from_channel_b_cap`：**运维性通知**（收盘清扫、放弃回访、满额提示）
+        不占通道 B 的行情名额，落库时用 `agent_note_ops` 这个独立 kind，
+        因此 `channel_b_today()` 与 `last_agent_note_at()` 都不会把它算进去
+        （v0.2.227，评审 P1：原来只绕上限、照样计数，白丢一个行情名额）。
+
+        **两个 flag 通常一起传**（运维通知）。kind 由
+        `exempt_from_channel_b_cap` 决定：只传 `exempt_from_total_cap` 的调用方
+        仍按行情便签记账、仍受通道 B 上限约束——那是"只豁免总额度"，
+        不是"运维通知"（v0.2.229 评审澄清）。
         """
         if self._drill_skip("agent_note", code=code, target=target):
             return None
+        # **整条都是"数据校验失败"的便签不发**（v0.2.202）。
+        # 生产实测近 7 天 135 条推送里 35 条（26%）带这句占位符，11-30 那天
+        # 24 条里 12 条；最狠的一条正文只有 24 字，内容就是两句占位句——
+        # 用户看完既不知道发生了什么，也无从行动，却实打实占掉通道 B
+        # 每天 15 个名额里的一个（名额是给行情信号的）。
+        # **不是静默丢弃**：计数落 `job_state`，收盘摘要里会报。
         conn = self.conn
         today = self.clock.today()
         cap = int(self.cfg.agent.channel_b_daily_cap)
+        if not _has_substance(getattr(grounded, "text", None) or ""):
+            self._audit_unverified(today)
+            return None
 
         # **额度检查、去重判断与 seq 认领必须在同一个写事务里。**
         # 分两步做时，jobs 的通道 A 与 agent 的通道 B 会各自读到 59/60 然后都放行，
         # 实际发到 61——SQLite 的写串行化救不了"事务外已经做出的额度决定"。
         # `BEGIN IMMEDIATE` 先拿写锁再读，读到的就是别人已提交的最新值。
-        conn.execute("BEGIN IMMEDIATE")
+        #
+        # **调用方已开事务时不能再 BEGIN**（v0.2.207，审查发现）：会抛
+        # `cannot start a transaction within a transaction`——这个项目为同一类
+        # 事故修过两次（见同文件 `_audit_unverified`）。已有事务说明额度判定
+        # 本来就在更大的写事务里，串行化只会更强，不需要也不允许再开一层。
+        own_tx = not conn.in_transaction
+        if own_tx:
+            conn.execute("BEGIN IMMEDIATE")
         try:
-            if channel_b_today(conn, today) >= cap:
+            used_b = channel_b_today(conn, today)
+            # **极端行情可突破日上限，但只有有限额度**（`critical` 由调用方按
+            # 事件显著度判定）。硬上限会在最强的那天挡掉最重要的消息：
+            # 2026-11-27 涨停 250→306，15 条额度 13:22 打满，13:43「涨停破 250」
+            # 被静默丢弃。额度仍然要有——只是不能"前面说了 15 条"就把
+            # "今天最该说的那条"永久挡死。
+            extra = int(getattr(self.cfg.agent, "channel_b_critical_extra",
+                                 _CRITICAL_EXTRA_DEFAULT) or 0)
+            # **运维性通知要能穿透通道 B 上限**（v0.2.223）：`exempt_from_total_cap`
+            # 只豁免 `notify.daily_cap`（推送总上限），**不豁免通道 B 的 15 条**。
+            # 2026-12-07 的后果很具体：15 条 + 3 条 critical 额外额度在白天用光，
+            # 收盘清扫那条「N 条回访没跑成」的豁免通知被这里挡下 → `agent_note`
+            # 返回 None → 清扫永远 "wait" → `agent_close` 标记不写 → 无限重试，
+            # 用户既没等到收盘补答，也永远等不到那句说明。
+            # 同一道闸还挡住了「额度已用满」这条提示本身——最需要它的时候正好发不出去。
+            #
+            # 这类通知按设计**每天各至多一条**（`_flush_give_up` / 收盘清扫 /
+            # 满额提示），不存在刷屏风险；挡掉它们只会把故障变成静默。
+            # **上午封顶必须在这里生效**（v0.2.226，评审 P1）：`_channel_b_full()`
+            # 只被 heartbeat / alarm 两条路径调用，而**事件路径**（`agent/loop.py`
+            # 的 event B）是直接调 `agent_note` 的。于是 v0.2.215 的「上午只花 8 条、
+            # 剩下的留给下午」对事件完全无效——而上午恰恰是事件最密集的时候。
+            # Codex 用临时库+假 ntfy 实测：10:00、cap=15、morning=8，事件 accepted 15/15。
+            # 放在这里才是**唯一收口处**：所有通道 B 便签都要过这道判断。
+            # 运维性通知（`exempt_from_channel_b_cap`）不受上午封顶约束——
+            # 它们本来就绕开日上限，且每天各至多一条。
+            # 窗口（上午 8 / 13:00-14:00 累计 11 / 14:00 后 15）只有
+            # `notify.policy.channel_b_window_cap` 一份定义（v0.2.242）：
+            # 这里、`agent/main.py::_channel_b_full` 与喂模型的容量提示
+            # 必须同一个数，分家就会「告诉模型还能发、推送侧把它丢掉」。
+            limit_base = cap
+            if not exempt_from_channel_b_cap:
+                limit_base = channel_b_window_cap(
+                    self.cfg.agent, cap, self.clock.now().astimezone(SH).hour)
+            limit = limit_base + (extra if critical else 0)
+            if (not exempt_from_channel_b_cap and used_b >= limit):
                 # **超限时只写 agent_turn，不写 push_log**：写 suppressed 行会污染 seq 计数
                 conn.rollback()
                 self._audit_cap("通道 B 日上限")
                 return None
+            # **突发节流**：实测 13:01:24-13:02:30 66 秒内推了 5 条，把一天的
+            # 额度烧掉三分之一；额度本该留给后面的真行情。极端行情不受此限。
+            if not critical:
+                gap = int(getattr(self.cfg.agent, "agent_note_min_gap_s",
+                                  _NOTE_GAP_DEFAULT) or 0)
+                last = last_agent_note_at(conn, today)
+                if gap > 0 and last:
+                    from datetime import datetime as _dt
+                    try:
+                        elapsed = (self.clock.now() - _dt.fromisoformat(last)).total_seconds()
+                    except (TypeError, ValueError):
+                        elapsed = float(gap)          # 解析不了就别拦
+                    if elapsed < gap:
+                        conn.rollback()
+                        self._audit_cap(f"通道 B 间隔 {gap}s")
+                        return None
             if not exempt_from_total_cap:
                 total_cap = int(self.cfg.notify.daily_cap)
                 used = pushed_today(conn, channel=None, exclude_segments=(2,),
-                                    exclude_kinds=NON_PUSH_KINDS, day=today)
+                                    exclude_kinds=QUOTA_EXEMPT_KINDS, day=today)
                 if used >= total_cap:
                     conn.rollback()
                     self._audit_cap("推送总日上限")
@@ -278,12 +426,18 @@ class AgentPusher:
 
             text = getattr(grounded, "text", None) or getattr(decision, "body", "") or ""
             seq_id = self._note_seq(code, target, today)
-            row_id = self._insert(code=code6_of(code) if code else None, kind=AGENT_NOTE_KIND,
+            # **运维通知不进行情额度的账**（v0.2.227）：计数口径只认
+            # `agent_note`，所以豁免行必须用另一个 kind 落库。seq 编号仍
+            # 共用 `agent_notes_today`（它数两种 kind），不会撞号。
+            kind = AGENT_NOTE_OPS_KIND if exempt_from_channel_b_cap else AGENT_NOTE_KIND
+            row_id = self._insert(code=code6_of(code) if code else None, kind=kind,
                                   level="P2", seq_id=seq_id, segment=1, body=text,
                                   event_id=None, signal_id=None, trade_date=today)
-            conn.commit()                    # 先落 `pending` 占住额度
+            if own_tx:
+                conn.commit()                # 先落 `pending` 占住额度
         except BaseException:
-            conn.rollback()
+            if own_tx:
+                conn.rollback()
             raise
 
         # **真正的发送放在事务外**：网络调用不该占着写锁
@@ -304,12 +458,32 @@ class AgentPusher:
         return f"note-market-{market[0] if market else 'cn_main'}-{today}-{n}"
 
     def _audit_cap(self, why: str) -> None:
-        with self.conn:
+        """记一条「这条本该发、但被门控拦下」。
+
+        **同时累加当天计数**（`job_state: push.dropped.<day>.<why>`）：
+        原来只在 `agent_turn` 里留一行 `why`，而 `agent_turn` 是回合流水，
+        没人会去数"今天被丢了多少条"。2026-11-27 复盘时我查了半天才发现
+        13:43 那条根本没进 `push_log`——**被静默丢弃且没有任何可见痕迹**。
+        计数落库后，`/api/status` 与复盘脚本都能直接读到。
+
+        **审计行不是回合**（2026-12-11）：原来 `wake_kind` 硬编码 `heartbeat`、
+        `decision` 写 `speak`，实测当天 19 条丢弃行全被记成心跳发言（真正的心跳
+        发言只有 4 条），而且 `decision='speak'` 会刷新 `llm_down` 的 `last_ok`、
+        让真正的 LLM 故障被"推送被压"洗白。现在用 `suppressed` 单独标记：
+        统计能分开、`_history_block` 会排除、`llm_down` 也不把它当成功。
+        """
+        now = self.clock.now()
+        key = f"push.dropped.{self.clock.today()}.{why}"
+        with self._own_tx():
             self.conn.execute(
                 "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision, why,"
                 " fallback, market) VALUES (?,?,?,?,?,?,?,?)",
-                (self.clock.now().isoformat(), "heartbeat", f"通道B被压 {why}", 1, "speak",
+                (now.isoformat(), "suppressed", f"通道B被压 {why}", 0, "suppressed",
                  f"超{why}", 0, "cn_main"))
+            self.conn.execute(
+                "INSERT INTO job_state(name, value) VALUES (?, '1')"
+                " ON CONFLICT(name) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+                (key,))
 
     # ---- 确认卡 ----------------------------------------------------------
 
@@ -331,11 +505,11 @@ class AgentPusher:
         row_id = self._insert(code=None, kind=CONFIRM_KIND, level="P2",
                               seq_id=f"confirm-{turn_id}", segment=1, body=desc,
                               event_id=None, signal_id=None, trade_date=self.clock.today())
-        self.conn.execute("UPDATE agent_turn SET pending_status = 'pending' WHERE id = ?"
-                          " AND pending_status IS NULL", (turn_id,))
-        self.conn.execute("UPDATE agent_turn SET pending_action = COALESCE(pending_action, ?)"
-                          " WHERE id = ?", (payload, turn_id))
-        self.conn.commit()
+        with self._own_tx():
+            self.conn.execute("UPDATE agent_turn SET pending_status = 'pending' WHERE id = ?"
+                              " AND pending_status IS NULL", (turn_id,))
+            self.conn.execute("UPDATE agent_turn SET pending_action = COALESCE(pending_action, ?)"
+                              " WHERE id = ?", (payload, turn_id))
         sent = self._send(row_id, msg)
         if sent is None:
             # **卡没发出去就别留着 pending**：`api/routes.py` 的确认入口只校验
@@ -343,14 +517,43 @@ class AgentPusher:
             # 没看到的 pending，24 小时内理论上仍可被执行，也一直占着"待确认"，
             # 让模型以为自己在等一个不会来的答复。
             # 与 `chat/session.py` 的同类路径同一语义（那边发送失败立刻置 expired）。
-            self.conn.execute(
-                "UPDATE agent_turn SET pending_status = 'expired'"
-                " WHERE id = ? AND pending_status = 'pending'", (turn_id,))
-            self.conn.commit()
+            with self._own_tx():
+                self.conn.execute(
+                    "UPDATE agent_turn SET pending_status = 'expired'"
+                    " WHERE id = ? AND pending_status = 'pending'", (turn_id,))
         return sent
 
 
 # ---------------------------------------------------------------- 小工具
+
+
+#: 去掉占位句之后，正文至少还要剩这么多"实字"才算有内容。
+#:
+#: **只拦"什么都没剩下"，不拦"短但有话"**（v0.2.202，codex 评审纠正）：
+#: 第一版定 12 字，会把「数据校验失败，请查网页。跌破支撑，先减仓」这种
+#: "一句坏了、一句有用"的便签整条吞掉——那 8 个字恰恰是用户最需要的。
+#: 4 只用来滤掉"。。。"这种纯标点残渣。
+_MIN_SUBSTANCE_CHARS = 4
+
+
+def _has_substance(text: str) -> bool:
+    """正文是否还剩够读的内容。
+
+    生产实测（近 7 天）有整条正文就是两句「数据校验失败，请查网页。」的推送，
+    占了通道 B 每天 15 个名额里的一个，用户看完无从行动。
+
+    **只在真的出现占位句时才判**（v0.2.202，被测试纠正过一次）：
+    第一版只看"剩下的字数够不够"，把 `Recorder("说")` 这类正常短正文
+    也拦了——14 条测试立刻红。真正要拦的是"校验失败把内容冲光了"，
+    不是"正文写得很短"。没出现占位句就一律放行。
+    """
+    from llm.grounding import UNVERIFIED_SENTENCE
+
+    if UNVERIFIED_SENTENCE not in (text or ""):
+        return True
+    rest = re.sub(r"[\s/／\\\-—、,，。；;:：()（）\[\]【】]+", "",
+                  text.replace(UNVERIFIED_SENTENCE, ""))
+    return len(rest) >= _MIN_SUBSTANCE_CHARS
 
 
 def _title(decision, name: str = "") -> str:

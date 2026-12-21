@@ -303,29 +303,31 @@ def test_commit_failure_leaves_no_staged_residue(release_sandbox):
 # ---------------------------------------------------------------------------
 
 def test_apply_pushes_commit_and_tag(release_sandbox):
-    """发版成功后**必须把 commit 和 tag 都推到远端**。
+    """发版成功后**必须把 commit 和 tag 一起推到远端**，且是一次原子推送。
 
     背景：`v0.2.141/142/144/147` 四次 main CI 变红，全是「tag 打了没推」。
     脚本原来只做到本地 tag，最后印一句「别忘了 push --tags」——
     靠人记得的事，四次足以证明记不住。CI 那边报的是「没有 tag」，
     和真相之间差一整轮排查。
 
-    判据落在**行为**上：git 调用序列里必须出现这两个 push，
-    而不是"源码里有 push 这俩字"。
+    2026-12-11 又栽在同一处，但换了形态：commit 和 tag 分两条 push 推，
+    分支那条一落地就触发 CI，checkout 可能抢在 tag 那条之前读 tag，
+    版本门禁照样报「没有 tag」（v0.2.182 起连续 40+ 次红）。
+    所以判据从「推了两次」升级成「两个 ref 在同一条 `--atomic` push 里」，
+    落到**行为**上：git 调用序列为准，不是"源码里有 push 这俩字"。
     """
     sandbox, fake, log = release_sandbox
     out = _run("0.3.0", "--apply", cwd=sandbox,
                env={"PATH": f"{fake}:{_real_path()}", "FAKE_GIT_LOG": str(log)})
     assert out.returncode == 0, f"发版失败：{out.stdout}{out.stderr}"
-    calls = log.read_text(encoding="utf-8")
-    assert "git push origin HEAD" in calls, \
-        f"没有推送发版提交：\n{calls}"
-    assert "git push origin v0.3.0" in calls, \
-        f"没有推送 tag（这正是 CI 变红的原因）：\n{calls}"
-    # **顺序**：先推 commit 再推 tag。反过来的话 tag 可能指向远端不存在的提交，
-    # 远端会拒收，而错误信息是 "cannot update ref"，与发布八竿子打不着。
-    assert calls.index("push origin HEAD") < calls.index("push origin v0.3.0"), \
-        f"推送顺序错了（tag 必须后推）：\n{calls}"
+    calls = log.read_text(encoding="utf-8").splitlines()
+    pushes = [c for c in calls if c.startswith("git push")]
+    assert len(pushes) == 1, (
+        f"push 必须只有一条（分两次推会让 CI 抢在 tag 之前 checkout）：\n{pushes}")
+    push = pushes[0]
+    assert "--atomic" in push, f"没有 --atomic，两个 ref 可能只上去一个：\n{push}"
+    assert " origin HEAD" in push, f"没有推送发版提交：\n{push}"
+    assert " v0.3.0" in push, f"没有推送 tag（这正是 CI 变红的原因）：\n{push}"
 
 
 def test_no_push_skips_push_and_says_ci_will_be_red(release_sandbox):
@@ -340,7 +342,7 @@ def test_no_push_skips_push_and_says_ci_will_be_red(release_sandbox):
     assert "git commit" in calls and "git tag" in calls, f"本地步骤缺失：\n{calls}"
     text = out.stdout + out.stderr
     assert "未推送" in text, "没告诉用户这次没有推送"
-    assert "git push origin v0.3.0" in text, "没给补推命令"
+    assert "git push --atomic origin HEAD v0.3.0" in text, "没给补推命令（要一条推完两个 ref）"
     assert "红" in text, "没提醒不推送会让 CI 变红"
 
 
@@ -362,7 +364,8 @@ def test_push_failure_keeps_local_state_and_gives_next_step(release_sandbox):
     assert out.returncode != 0, "推送失败却返回成功"
     text = out.stdout + out.stderr
     assert "本地" in text and "补推" in text, f"没说清本地状态与下一步：\n{text}"
-    assert "git push origin v0.3.0" in text, f"没给 tag 的补推命令：\n{text}"
+    assert "git push --atomic origin HEAD v0.3.0" in text, \
+        f"没给补推命令（commit 和 tag 要一起推）：\n{text}"
     # 本地状态必须完好：版本已是新的，tag 步骤也执行过
     assert 'VERSION = "0.3.0"' in (sandbox / "core" / "version.py").read_text(encoding="utf-8"), \
         "推送失败后把已提交的新版本回滚了"

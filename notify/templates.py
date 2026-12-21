@@ -87,6 +87,17 @@ class CloseStats:
     by_kind: dict[str, int]
     by_level: dict[str, int]
     pool_sizes: dict[str, int]
+    # ---- 当日市场概况（可选：取不到就是 None，摘要不渲染这一行）----
+    # 2026-11-27 的教训：那天涨停 250→306，收盘统计却只写"推送 26 条 | 压制 0 条"，
+    # **对当天的行情只字未提**。用户想知道的核心是"今天是什么日子"，不是推送条数。
+    limit_up: int | None = None
+    limit_down: int | None = None
+    up_n: int | None = None
+    down_n: int | None = None
+    # ---- 因通道上限/节流**被丢弃**的条数（v0.2.151 起有据可查）----
+    # 原来的"压制 0 条"是错的：被日上限丢掉的那些根本不写 push_log，
+    # 于是摘要报 0，而实际当天丢了 31 条。
+    dropped: int = 0
 
 
 _AUCTION_LABEL = {"high_open": "高开", "low_open": "低开", "auction_vol": "竞价放量"}
@@ -254,7 +265,8 @@ _BODY_MAX_BYTES = 3900
 
 def render_open_brief(rows: list[BriefRow], n: int, secret: bytes, cfg, overflow=None,
                       pool_date=None, baseline_days=None,
-                      auction_detections: list | None = None) -> Message:
+                      auction_detections: list | None = None,
+                      seq_date=None) -> Message:
     """开盘简报：池子 Top N（按总分 序号. 代码 名称  总分）+ 竞价异常（§7.2）。"""
     shown = rows[:n]
     # 调用方可能只传 Top N 行、把余下的放进 `overflow`：标题与「完整 N 只」都要是整池数
@@ -313,7 +325,13 @@ def render_open_brief(rows: list[BriefRow], n: int, secret: bytes, cfg, overflow
         lines.append(f"（Top {n} 只列前 {shown_n} 条，完整见网页）")
     lines += tail
 
-    trade_date = pool_date or 0
+    # **`seq_id` 必须用「这条消息是哪天的」，不能用池子日期**（v0.2.164，多代理
+    # 审查发现）：开盘简报推的是**昨日选出的池子**，`pool_date` 恒等于 T−1；
+    # 而 agent 追加「LLM 解读」时用 `clock.today()` 拼 `open-<今天>` 去查第一段
+    # （`agent/loop.py` → `push.open_second_segment`）。两边口径不一致 →
+    # `_first_segment()` 永远返回 None → 第二段从上线起就**一条都没发出去**，
+    # 且静默无日志。`push_log` 那一行的 `trade_date` 本来就是今天，本就自相矛盾。
+    trade_date = seq_date or pool_date or 0
     return Message(
         title=f"📋 今日观察池 {total} 只", body="\n".join(lines), priority=4, tags=["memo"],
         click=_link(cfg, "/pool", secret), seq_id=f"open-{trade_date}",
@@ -327,6 +345,18 @@ def render_close_digest(stats: CloseStats, cfg, trade_date: int = 0,
         " · ".join(f"{k} {v}" for k, v in sorted(stats.by_kind.items())) or "无",
         "池子：" + ("、".join(f"{k} {v}" for k, v in sorted(stats.pool_sizes.items())) or "无"),
     ]
+    # **当日行情放在最前面之前**只有统计没有行情。有数据才渲染：
+    # 快照缺失（节假日/抓取失败）时不能凭空写 0 涨停。
+    if stats.limit_up is not None:
+        breadth = f"涨停 {stats.limit_up}"
+        if stats.limit_down is not None:
+            breadth += f" ｜ 跌停 {stats.limit_down}"
+        if stats.up_n is not None and stats.down_n is not None:
+            breadth += f" ｜ 上涨 {stats.up_n} / 下跌 {stats.down_n}"
+        body.insert(0, breadth)
+    if stats.dropped > 0:
+        # 这条必须显眼：它说明**今天有该说的没说出去**。
+        body.append(f"⚠️ 通道额度已满，丢弃 {stats.dropped} 条发言")
     # **图标只留一处**：标题不写 emoji，交给 `tags` 渲染。
     # 两边都写时手机端显示两个图标（实机验证：两个夕阳）。
     return Message(title="收盘统计", body="\n".join(body), priority=3, tags=["city_sunset"],
@@ -347,6 +377,10 @@ _ALERT_TITLE = {
     "backup_stale": "备份断档",
     "jobs_down": "盘中监控已停止",
     "llm_down": "LLM 连续不可用",
+    # 故障转移不是故障，是**降级**：主渠道 401/403 后已切到备用。
+    # 必须让人知道——否则"悄悄换了供应商"，而备用渠道可能更贵/更慢/结论更差。
+    "llm_failover": "LLM 已切换备用端点",
+    "llm_recovered": "LLM 已恢复",
     # 进程内自报（agent/main.py、api/routes.py）
     "agent_main_crash": "agent 主循环异常",
     "confirm": "确认执行失败",
@@ -360,9 +394,18 @@ _ALERT_TITLE = {
     "disk_p0": "磁盘水位告警（P0）",
     "disk_unknown": "磁盘水位无法读取",
     "backup": "备份失败",
+    # v0.2.209：备份与生产库同盘（AGENTS.md §8 要求独立卷，本机做不到）
     "members": "成分股刷新失败",
+    # v0.2.234：08:50 刷新后行业投影仍然全空（同板块合并/上下文会静默失效）
+    "industry_empty": "行业数据未生成",
+    "name_bad": "股票名称异常",
     "archive": "agent_turn 归档失败",
     "self_check": "自检失败",
+    "actions": "除权数据刷新失败",
+    "cleanup_job": "每日清理失败",
+    "gap_backlog": "日线缺口积压",
+    "eod_job": "收盘作业(EOD)失败",
+    "gap_heal": "日线缺口自愈",
     "westock_renew": "腾讯自选股授权过期",
     "pool": "股票池异常",
     # `jobs/snapshot.py` 通过 `on_alert` 回调传 kind，正则扫不到，手工补

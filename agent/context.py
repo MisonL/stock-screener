@@ -9,6 +9,10 @@
 
 仍超预算 → **只留前两段**，`truncated=True`。宁可少说，也不能把第一段裁掉——
 模型会拿着半截上下文一本正经地讲另一件事。
+
+第一段（事件行 / 心跳摘要行）里还捎一句**今日回访容量**（`_review_room`）：
+它必须跟着不可裁剪的那段走，否则模型在事件最多的那些回合里又变成"看不见名额"，
+照旧承诺排不下的回访。
 """
 from __future__ import annotations
 
@@ -16,7 +20,8 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from agent.memory import recall
+from agent.schedule import followup_room
+
 
 DEFAULT_MAX_CHARS = 6000
 #: **兜底值**。真实来源是 `config/agent.yaml::context.*`（v0.2.105 接线）。
@@ -27,7 +32,6 @@ DEFAULT_MAX_CHARS = 6000
 #: `OWN_HISTORY_TAIL` 更是连代码里都没人用，已删除。
 SECTOR_EVENTS = 8
 OWN_HISTORY = 10
-MEMORY_LIMIT = 3
 BOX_BARS = 3
 
 
@@ -54,14 +58,29 @@ def _rel(ts: str, now: datetime) -> str:
     return f"{int(delta)}秒前" if delta < 60 else f"{int(delta // 60)}分钟前"
 
 
+def _shown_value(payload) -> str:
+    """事件行里跟在 kind 后面的那个数：有价格报价格，没价格报涨跌幅。
+
+    `auction_anomaly` / `auction_vol` / `watch_rule` / `index_move` / `sector_move`
+    的 payload 里没有 `price` 只有 `chg`——原来一律显示 `-`，模型只能再调工具去
+    查（生产里大量回合都在补这几次查询）。涨跌幅就是判断要不要开口要的那个数。
+    """
+    price = payload.get("price")
+    if isinstance(price, (int, float)):
+        return f"{float(price):.2f}"
+    chg = payload.get("chg")
+    if isinstance(chg, (int, float)):
+        return f"{float(chg):+.1%}"
+    return "-"
+
+
 def _event_block(group) -> tuple[str, list[dict]]:
     lines = []
     rows = []
     for e in group.events:
         price = e.payload.get("price")
-        shown = f"{float(price):.2f}" if isinstance(price, (int, float)) else "-"
-        lines.append(f"- {e.target or e.payload.get('code') or '-'} {e.kind} {shown}"
-                     f"（{e.ts}）")
+        lines.append(f"- {e.target or e.payload.get('code') or '-'} {e.kind} "
+                     f"{_shown_value(e.payload)}（{e.ts}）")
         rows.append({"code": e.target or e.payload.get("code"), "kind": e.kind,
                      "price": price, "ts": e.ts})
     return "\n".join(lines), rows
@@ -122,6 +141,11 @@ def _sector_block(conn, group, anchor: int, cfg=None) -> tuple[str, list[dict]]:
     industries = {e.industry for e in group.events if getattr(e, "industry", None)}
     seen = {e.id for e in group.events}
     rows = []
+    # 同一屏的候选里同板块的代码会重复出现（两个板块的外层循环也会重复查同一个
+    # 代码），缓存一次省掉 N 次查询。**必须建在循环外**（2026-12-11）：
+    # 原来写在 `for r in ...` 的循环体里，每行重建一个空 dict，永远命中不了，
+    # 一次渲染实际打了「板块数 × 候选行数」条 stock_meta 查询。
+    _ind_cache: dict = {}
     for ind in industries:
         for r in conn.execute(
                 "SELECT id, ts, target, kind, payload, salience FROM event_log"
@@ -133,7 +157,19 @@ def _sector_block(conn, group, anchor: int, cfg=None) -> tuple[str, list[dict]]:
                 payload = json.loads(r[4]) if r[4] else {}
             except (TypeError, ValueError):
                 payload = {}
-            if payload.get("industry") != ind:
+            # **行业以 `stock_meta` 为准，不能只信 payload**（v0.2.177，审查发现）：
+            # `attention.attach_industry()` 只把 industry 写进**内存里的事件对象**，
+            # 从不落回 `event_log.payload`；而这里是从表里重新 SELECT 出来的 payload。
+            # 于是 v0.2.165 修完"industry 从未写入"之后，这一段**依然 100% 不命中**，
+            # 【同板块事件】永远不会出现——改的是一半。
+            code_industry = payload.get("industry")
+            if not code_industry:
+                if r[2] not in _ind_cache:
+                    meta = conn.execute(
+                        "SELECT industry FROM stock_meta WHERE code = ?", (r[2],)).fetchone()
+                    _ind_cache[r[2]] = (meta[0] if meta else None)
+                code_industry = _ind_cache[r[2]]
+            if code_industry != ind:
                 continue
             rows.append({"id": r[0], "ts": r[1], "code": r[2], "kind": r[3],
                          "industry": ind, "salience": float(r[5])})
@@ -147,30 +183,13 @@ def _sector_block(conn, group, anchor: int, cfg=None) -> tuple[str, list[dict]]:
     return "\n".join(lines), rows
 
 
-def _memory_block(conn, group, now: datetime) -> tuple[str, list[dict]]:
-    out = []
-    seen = set()
-    for target, scope in ((group.events[0].target, "stock"),
-                          (next(iter([e.industry for e in group.events
-                                      if getattr(e, "industry", None)]), None), "sector")):
-        if not target or (scope, target) in seen:
-            continue
-        seen.add((scope, target))
-        for m in recall(conn, target, now, limit=MEMORY_LIMIT, scope=scope):
-            out.append({"id": m.id, "scope": m.scope, "target": m.target,
-                        "content": m.content, "created_at": m.created_at})
-    if not out:
-        return "", []
-    lines = ["【相关记忆】"]
-    for m in out[:MEMORY_LIMIT]:
-        lines.append(f"- [{m['created_at']}] {m['content']}")
-    return "\n".join(lines), out
-
-
 def _history_block(conn, now: datetime, limit: int) -> tuple[str, list[dict]]:
     since = (now - timedelta(days=1)).date().isoformat()
+    # **`suppressed` 不是"我说过"**（2026-12-11）：被门控丢弃的便签会写一条
+    # 审计行留痕，把它读回上下文会让模型以为自己发过那条实际被丢掉的提醒。
     rows = conn.execute(
         "SELECT id, ts, why FROM agent_turn WHERE ts >= ? AND why IS NOT NULL AND why != ''"
+        " AND wake_kind != 'suppressed'"
         " ORDER BY id DESC LIMIT ?", (since, int(limit))).fetchall()
     if not rows:
         return "", []
@@ -178,6 +197,38 @@ def _history_block(conn, now: datetime, limit: int) -> tuple[str, list[dict]]:
     for r in reversed(rows):
         lines.append(f"- {_rel(r[1], now)}：{r[2]}")
     return "\n".join(lines), [{"id": r[0], "ts": r[1], "why": r[2]} for r in rows]
+
+
+def _review_room(conn, cfg, now: datetime) -> tuple[str, dict | None]:
+    """「今天最多还能兑现几条回访」那一行，以及它的原始数据。
+
+    **为什么必须有这一行**（v0.2.230）：v0.2.224 加排期闸门时的原话是
+    「宁可少排、让模型在排期时做取舍」，但那个数从来没进过上下文——模型每轮照常
+    承诺「我 30 分钟后再来看」，`_run()` 在推送**之后**静默拒排。生产实测
+    2026-12-09/10 各有 **33 / 24** 次排期被拒，每一条都是一句已经发出去、
+    并且不会兑现的话。收盘说明只是事后承认，用户当时已经被骗过一次。
+
+    取的数来自 `agent.schedule.followup_room`：排期名额**和**通道 B 推送额度取小的
+    那个——上午只花 8 条，额度花完时回访照样跑、便签却被丢掉，光报排期余量等于
+    换一种方式放空承诺。
+
+    名额读不到（返回 None）时**整行不写**：按「不注入任何阈值数值」的老规矩，
+    宁可模型不知道，也不能给它一个编出来的数当事实引用。
+
+    跨零点的排期（`schedule_next` 上千分钟）在闸门那边算的是明天的名额，这里报的是
+    今天——盘后没有心跳（`next_heartbeat` 直接跳到次日 09:15），这条路走不到。
+    """
+    room = followup_room(conn, getattr(cfg, "agent", None), now)
+    if room is None:
+        return "", None
+    detail = f"已排 {room['scheduled']}/{room['cap']}"
+    if room["pushed"] is not None:
+        detail += f"，推送已用 {room['pushed']}/{room['push_cap']}"
+    if room["left"] <= 0:
+        return (f"【回访容量】今天回访名额已用完（{detail}）—— "
+                "不要承诺稍后回访，把结论现在说完"), room
+    return (f"【回访容量】今天最多还能兑现 {room['left']} 次回访（{detail}）"
+            f"—— 超过 {room['left']} 次不要承诺，引用出处写 ctx.review_room.left"), room
 
 
 def _confirm_block(conn, now: datetime) -> tuple[str, list[dict]]:
@@ -222,26 +273,32 @@ def render_event(group, conn, clock, cfg) -> Rendered:
     now = clock.now()
     anchor = clock.today()
     e_block, e_rows = _event_block(group)
+    room_line, room = _review_room(conn, cfg, now)
+    # 容量跟着**第一段**走：超预算裁剪时第一段不会被裁，模型也就永远看得见它。
     head = f"【事件】{group.market} {group.kind}（{len(group.events)} 条）"
+    if room_line:
+        head += "\n" + room_line
     bars_block, bars_ctx = _bars_block(conn, group, anchor)
 
     first_two = head + "\n" + e_block + "\n\n" + bars_block
     sec_block, sec_rows = _sector_block(conn, group, anchor, cfg)
-    mem_block, mem_rows = _memory_block(conn, group, now)
     hist_block, hist_rows = _history_block(
         conn, now, _limit(cfg, "own_history", OWN_HISTORY))
 
     conf_block, conf_rows = _confirm_block(conn, now)
-    rest = "\n\n".join(b for b in (conf_block, sec_block, mem_block, hist_block) if b)
+    rest = "\n\n".join(b for b in (conf_block, sec_block, hist_block) if b)
     text = first_two + ("\n\n" + rest if rest else "")
     truncated = False
     if len(text) > _budget(cfg):
-        # 超预算：只留前两段（丢板块事件/记忆/历史），**绝不裁第一段**
+        # 超预算：只留前两段（丢板块事件/历史），**绝不裁第一段**
         text = first_two
         truncated = True
-        sec_rows, mem_rows, hist_rows, conf_rows = [], [], [], []
+        sec_rows, hist_rows, conf_rows = [], [], []
     ctx = {"event": e_rows, "stock": bars_ctx, "sector_events": sec_rows,
-           "memory": mem_rows, "own_history": hist_rows, "confirmed": conf_rows}
+           "own_history": hist_rows, "confirmed": conf_rows}
+    if room is not None:
+        # 出处校验能按 `ctx.review_room.left` 引用它（`agent/loop.py` 把 ctx 当信封传入）
+        ctx["review_room"] = room
     return Rendered(text=text, chars=len(text), truncated=truncated, ctx=ctx)
 
 
@@ -266,7 +323,13 @@ def render_heartbeat(window_start, conn, clock, cfg) -> Rendered:
         "SELECT code, pos_in_box FROM pool WHERE trade_date = (SELECT max(trade_date) FROM pool)"
         " AND pos_in_box >= 0.99 ORDER BY pos_in_box DESC LIMIT 10")]
 
-    parts = [f"【自上次心跳以来】{len(rows)} 条事件"]
+    room_line, room = _review_room(conn, cfg, now)
+    # 容量跟在**第一行**里：超预算时 `parts[:1]` 是唯一被保留的一段，
+    # 单列一段会在裁剪后消失，而「排不下还承诺回访」恰恰多发于事件很多的那些回合。
+    summary = f"【自上次心跳以来】{len(rows)} 条事件"
+    if room_line:
+        summary += "\n" + room_line
+    parts = [summary]
     for r in rows[:20]:
         parts.append(f"- {r['code']} {r['kind']} 显著度{r['salience']:.2f}（{r['ts']}）")
     if near:
@@ -289,4 +352,6 @@ def render_heartbeat(window_start, conn, clock, cfg) -> Rendered:
         hist_rows, conf_rows = [], []
     ctx = {"events": rows, "near_breakout": near, "pending_retry": retry,
            "own_history": hist_rows, "confirmed": conf_rows}
+    if room is not None:
+        ctx["review_room"] = room
     return Rendered(text=text, chars=len(text), truncated=truncated, ctx=ctx)

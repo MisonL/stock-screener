@@ -146,4 +146,13 @@ def _ts(value: str) -> datetime | None:
     text = value.strip()
     if len(text) < 14 or not text.isdigit():
         return None
-    return datetime.strptime(text[:14], "%Y%m%d%H%M%S").replace(tzinfo=SH)
+    # **必须兜住 ValueError**（v0.2.166，审查发现）：上面只挡了"非数字/太短"，
+    # 挡不住"14 位但日期非法"（如 `20260230000000`）。`strptime` 抛的是**裸
+    # ValueError**，而 `registry._call` 只捕 `UpstreamError/Blocked/Timeout/
+    # ForbiddenHost` —— 于是这个异常既不切备源、也不记一次失败，直接穿透到
+    # snapshot / eod 的调用方，整轮作废。新浪的 `_ts` 一直是 `except ValueError: None`，
+    # 两边口径不一致。
+    try:
+        return datetime.strptime(text[:14], "%Y%m%d%H%M%S").replace(tzinfo=SH)
+    except ValueError:
+        return None

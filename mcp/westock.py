@@ -225,12 +225,17 @@ class WestockMcp:
         ≥7 天的规则推到下周才重试（0.2.33 就栽在这上面）。不抛异常——周刷新失败
         不该把 jobs 主链路带崩。
         """
-        from core.datasource.westock import CorpAction
-
         out: dict[str, list] = {}
         codes = list(codes)
         done: set[str] = set()
+        #: **按分块记录的"问过并得到回答"的代码**（v0.2.198）。与 `done` 的区别：
+        #: `done` 是"真的返回了这些票的块"（上游确认真实存在），
+        #: `answered` 是"这个 chunk 上游回包了"——**空包也是回答**（新股/无分红）。
+        #: 游标必须按 `answered` 前移，否则会遇到"整段都没有分红数据就永远走不动"
+        #: 的死锁；而**完全没回包的 chunk 一个都不算**，避免把没确认的票静默跳过。
+        answered: set[str] = set()
         failed_chunks = 0
+        answered_chunks = 0
         # **整轮退避总预算**：一次滚动的耗时必须明显小于调度器的
         # `misfire_grace_time`（300 秒），否则下一次触发会被静默丢弃。
         # 6 个 chunk × (30+60) 秒 = 540 秒就超了，所以这里封顶。
@@ -244,6 +249,9 @@ class WestockMcp:
                 part, years, backoff_s=backoff_s, retries=retries, budget_s=remaining)
             spent += waited
             done.update(handled)
+            if data is not None:
+                answered_chunks += 1
+                answered.update(part)      # 这个 chunk 上游回包了（空包也算）
             if data is None:
                 # **单个 chunk 失败不再整体放弃**：5000 多只票要发 100 多个请求，
                 # 全丢会让整个周刷新白跑，而且因为不盖时间戳会每次启动都重来一遍。
@@ -279,12 +287,21 @@ class WestockMcp:
                 if actions:
                     out.setdefault(code, []).extend(actions)
         if not done:
-            # **一个代码都没确认处理**：真的没取到数据，别盖"已完成"
-            return None, done
+            # **一个代码都没确认出「有分红」**，但这有两种完全不同的含义，
+            # 混为一谈会出致命后果（v0.2.198，生产 15 天卡死）：
+            #   ① 所有批次都**没拿到响应** → 上游故障/限频 → 返回 None，游标不许动。
+            #   ② 批次**有响应，只是这些票都没有分红记录**（新股、B 股、退市票）
+            #      → 返回 `{}`，调用方要能把游标走过去。
+            # 原来一律返回 None，于是当游标滚到末尾那 8 只没有分红数据的新股时
+            # （`sz301697`…），每一轮都"失败"、游标永远不动——
+            # `refresh_actions.last` 停在 20261117，全市场 15 天没刷新过一次。
+            if answered_chunks:
+                return {}, done, answered
+            return None, done, answered
         if failed_chunks:
             log.warning("分红取数 %d 个批次未取全（多为上游限频），已取到 %d/%d 只",
                         failed_chunks, len(done), len(codes))
-        return out, done
+        return out, done, answered
 
     def _fetch_chunk(self, part, years, backoff_s: float, retries: int,
                      budget_s: float | None = None):
@@ -622,26 +639,59 @@ def _unwrap(data):
     return data
 
 
-def _rows(data) -> list[dict]:
-    """工具返回的形状归一：list / {data|rows|list|stocks: [...]} / 单对象。"""
+_ROW_KEYS = ("data", "rows", "list", "stocks", "items", "tips")
+
+
+def _rows(data, depth: int = 0) -> list[dict]:
+    """工具返回的形状归一：list / {data|rows|list|stocks|items|tips} / 单对象。
+
+    **真实上游是两层信封**（v0.2.241，2026-12-15 生产实测）：
+
+        {"ok": true, "data": {"ok": true, "data": {"items": [...]}}}
+
+    `read_alerts` 还多一层（`…data.data.data.tips`）。只拆一层时，每行都取不到
+    `code`——`import_watchlist` 静默返回 0（生产 `watch_stock` 里
+    `source='westock'` 一条都没有，这条链从来没成功过）；更险的是
+    `set_alert` 里「先读回填、全量覆盖写」，读回空列表会把用户手设的提醒整份清掉。
+
+    `depth` 上限 4 层：真实结构最多 3 层，再多就是坏数据，返回 `[data]`
+    让上层按"单对象、没有代码"处理，而不是无限递归。
+    """
     if isinstance(data, list):
         return [row for row in data if isinstance(row, dict)]
     if isinstance(data, dict):
-        for key in ("data", "rows", "list", "stocks", "items", "tips"):
+        for key in _ROW_KEYS:
             value = data.get(key)
             if isinstance(value, list):
                 return [row for row in value if isinstance(row, dict)]
+        if depth < 4:
+            for key in _ROW_KEYS:
+                value = data.get(key)
+                if isinstance(value, dict):
+                    inner = _rows(value, depth + 1)
+                    if inner and inner != [value]:
+                        return inner
         return [data]
     return []
 
 
+#: A 股市场：只有这些进 `watch_stock`。港股/美股/指数不进来——
+#: 自选股快照（`get_watch_quote`）只查 A 股快照，带进来的 hk/us 只会永远是 missing。
+_CN_MARKETS = ("cn_main", "cn_gem", "cn_star", "cn_bse")
+
+
 def _code_of(row: dict) -> str | None:
-    """取一个**带市场前缀**的代码；`600519` 这种裸代码不算（`classify_market` 返回 None）。"""
+    """取一个**带市场前缀的 A 股代码**；裸代码不算（`classify_market` 返回 None）。
+
+    **只收 A 股**（v0.2.241）：`classify_market` 对 `usANT`/`hk00700` 也返回市场，
+    原来只判 `is not None`，于是美股、港股会混进 `watch_stock`——而它们不在
+    行情宇宙里，`get_watch_quote` 每次都会多一条 missing。
+    """
     raw = row.get("code") or row.get("symbol") or row.get("stock_code")
     if not isinstance(raw, str):
         return None
     code = raw.strip().lower()
-    return code if code and classify_market(code) is not None else None
+    return code if code and classify_market(code) in _CN_MARKETS else None
 
 
 def _is_sys(row: dict) -> bool:

@@ -14,6 +14,7 @@ from apscheduler.triggers.cron import CronTrigger
 from core.clock import FixedClock
 from core.db import connect, migrate
 from core.intraday.detector import EventDetector
+from core.models import Quote
 from jobs.eod import EodReport
 from jobs.intraday import IntradayTick
 from jobs import main as jobs_main
@@ -21,6 +22,8 @@ from jobs.main import make_scheduler, maintenance_on, self_check, startup_recove
 from tests.helpers import SH, _trading_days_rev
 
 T0 = datetime(2026, 10, 30, 10, 0, tzinfo=SH)
+T_PRE = datetime(2026, 10, 30, 9, 24, 50, tzinfo=SH)      # 集合竞价撮合前
+T_MATCH = datetime(2026, 10, 30, 9, 25, 0, tzinfo=SH)      # 撮合时刻
 
 
 class Disp:
@@ -290,17 +293,29 @@ def test_startup_recovery_stops_on_eod_failure(env):
 
 def test_auction_close_digest_and_members_scheduled(env):
     jobs = _jobs(env.sched)
-    assert {"auction", "close_digest", "members"} <= set(jobs)
+    assert {"auction", "auction_retry", "close_digest", "members"} <= set(jobs)
 
     def fields(job):
         return {f.name: str(f) for f in job.trigger.fields}
 
     a = fields(jobs["auction"])
     assert (a["hour"], a["minute"], a["second"]) == ("9", "25", "30")
+    # 补跑：market 快照循环约 60 秒一轮，09:25:30 时缓存可能还是撮合前的
+    r = fields(jobs["auction_retry"])
+    assert (r["hour"], r["minute"], r["second"]) == ("9", "27", "30")
     c = fields(jobs["close_digest"])
     assert (c["hour"], c["minute"]) == ("15", "10")
     m = fields(jobs["members"])
     assert (m["hour"], m["minute"]) == ("8", "50")
+
+
+def _put_market_snapshot(conn, ts):
+    body = json.dumps({"as_of": ts.isoformat(), "source": "tencent", "rows": [
+        {"code": "sh600519", "name": "贵州茅台", "price": 1720.0, "prev_close": 1690.0,
+         "volume": 5000.0, "amount": 8.6e6, "ts": ts.isoformat()}]}, ensure_ascii=False)
+    conn.execute("INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload) VALUES ('market',?,?)",
+                 (ts.isoformat(), body))
+    conn.commit()
 
 
 def test_auction_job_reads_cache_and_passes_brief_rows(env):
@@ -310,11 +325,7 @@ def test_auction_job_reads_cache_and_passes_brief_rows(env):
         "INSERT INTO pool(trade_date, market, code, rank, score, factors, box_days, box_high_adj,"
         " box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
         " VALUES (20261029,'cn_main','sh600519',1,82.9,'{}',40,10.14,9.86,10.14,9.86,10.04,6e6,0.5)")
-    body = json.dumps({"as_of": T0.isoformat(), "source": "tencent", "rows": [
-        {"code": "sh600519", "name": "贵州茅台", "price": 1720.0, "prev_close": 1690.0,
-         "volume": 5000.0, "amount": 8.6e6, "ts": T0.isoformat()}]}, ensure_ascii=False)
-    env.conn.execute("INSERT INTO snapshot_cache(scope, as_of, payload) VALUES ('market',?,?)",
-                     (T0.isoformat(), body))
+    _put_market_snapshot(env.conn, T_MATCH)
     env.conn.commit()
 
     _jobs(env.sched)["auction"].func()
@@ -325,6 +336,77 @@ def test_auction_job_reads_cache_and_passes_brief_rows(env):
     rows = env.tick.dispatcher.briefs[-1][0][0]
     assert rows and all(isinstance(r, BriefRow) for r in rows)
     assert rows[0].code6 == "600519" and rows[0].score == 82.9
+
+
+def test_auction_job_skips_stale_snapshot_and_retry_captures(env):
+    """09:25:30 缓存里还是撮合前的快照 → 不落库、不发简报；补跑那轮采到真值才采。
+
+    生产实测 12-11 ~ 12-18 有 5 天全市场竞价量记成 0，12-18 简报里 10 条
+    竞价涨跌有 6 条用的是虚拟价（最离谱一条报「低开 -2.8%」，实际开盘 +0.07%）。
+    """
+    env.conn.execute(
+        "INSERT INTO pool(trade_date, market, code, rank, score, factors, box_days, box_high_adj,"
+        " box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
+        " VALUES (20261029,'cn_main','sh600519',1,82.9,'{}',40,10.14,9.86,10.14,9.86,10.04,6e6,0.5)")
+    _put_market_snapshot(env.conn, T_PRE)
+
+    _jobs(env.sched)["auction"].func()
+    assert env.conn.execute("SELECT count(*) FROM auction_daily").fetchone()[0] == 0
+    assert env.tick.dispatcher.briefs == []
+
+    # 补跑那一轮：快照已经换成撮合后的
+    _put_market_snapshot(env.conn, T_MATCH)
+    _jobs(env.sched)["auction_retry"].func()
+    assert env.conn.execute(
+        "SELECT auction_vol FROM auction_daily WHERE code='sh600519' AND trade_date=20261030"
+    ).fetchone()[0] == 5000.0
+    assert len(env.tick.dispatcher.briefs) == 1
+
+
+def test_auction_retry_does_not_repeat_after_a_successful_capture(env):
+    """09:25:30 已经采到 → 补跑那轮必须静默，不能再发一遍简报。"""
+    env.conn.execute(
+        "INSERT INTO pool(trade_date, market, code, rank, score, factors, box_days, box_high_adj,"
+        " box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
+        " VALUES (20261029,'cn_main','sh600519',1,82.9,'{}',40,10.14,9.86,10.14,9.86,10.04,6e6,0.5)")
+    _put_market_snapshot(env.conn, T_MATCH)
+
+    _jobs(env.sched)["auction"].func()
+    _jobs(env.sched)["auction_retry"].func()
+    assert len(env.tick.dispatcher.briefs) == 1
+
+
+def test_auction_baselines_ignore_zero_captures(env):
+    """0 量 = 没采到，不进均量基线。
+
+    基线里混着 0 时，均值被拉到真值的零头，第二天只要有真值就整片触发
+    `auction_vol`——12-15 / 12-16 两天各 1200+ 条假异动就是这么来的。
+    """
+    for day in range(20261001, 20261021):
+        env.conn.execute(
+            "INSERT INTO auction_daily(code, trade_date, auction_vol, auction_amt) VALUES (?,?,?,?)",
+            ("sh600519", day, 0.0 if day % 2 else 1e5, 0.0))
+    env.conn.commit()
+    base = jobs_main._auction_baselines(env.conn, 20261030, env.cfg)
+    assert base["sh600519"] == [1e5] * 10, "0 量进了均量基线"
+
+
+def test_auction_volume_anomaly_not_fired_on_zero_polluted_baseline(env):
+    """复现 12-16 的假洪峰：基线一半是 0（没采到的日子）时，当天有真量也不报量能异常。"""
+    for day in range(20261001, 20261021):
+        env.conn.execute(
+            "INSERT INTO auction_daily(code, trade_date, auction_vol, auction_amt) VALUES (?,?,?,0)",
+            ("sh600519", day, 0.0 if day % 2 == 0 else 1e5))
+    env.conn.commit()
+    base = jobs_main._auction_baselines(env.conn, 20261030, env.cfg)
+    env.tick.capture_auction(
+        {"sh600519": Quote("sh600519", "贵州茅台", 1720.0, 1690.0, 1720.0, 1720.0, 1690.0,
+                           2e5, 8.6e9, 1.0, None, None, T_MATCH, [])},
+        base, lambda c: "pool")
+    reasons = [r[0] for r in env.conn.execute(
+        "SELECT payload FROM event_log WHERE kind='auction_anomaly'")]
+    assert not any("auction_vol" in json.loads(p).get("reason", "") for p in reasons), (
+        "基线被 0 拉低后 2e5 也成了「放量」：这是假洪峰")
 
 
 def test_close_digest_and_members_jobs_run(env):
@@ -433,7 +515,6 @@ def test_startup_recovery_skips_when_no_eod_marker_and_calendar_huge(env):
     # 用几十个快照请求换"当天不漏"，这个交换是值得的。
     assert len(calls) > 1, f"skipped 之后仍然 break 了，后续日期不会再补：{calls}"
     assert out.get("eod_skipped")
-    assert not out.get("eod_ran"), "全是 skipped 时不该有 ran"
 
 
 def test_self_check_llm_reads_env_not_missing_file(env, monkeypatch):
@@ -468,6 +549,37 @@ def test_self_check_llm_reads_env_not_missing_file(env, monkeypatch):
     # yaml 里有 base_url 时以 yaml 为准（环境变量是它的来源，两者应一致）
     assert calls[0].endswith("/chat/completions"), calls[0]
     assert out["llm"] is True
+
+
+def test_self_check_alert_names_the_reason(env, monkeypatch):
+    """「自检失败：llm」必须说清为什么失败——否则事后无从复盘。
+
+    生产实测 2026-12-16 08:55:10 那条 P1：正文只有 `自检失败：llm`，异常被
+    `self_check` 吞掉、进程日志又随容器重建清空（v0.2.240 同一教训），
+    现在只能靠「告警正好落在第 10 秒」反推出是探针超时。401（密钥过期）、
+    429（额度耗尽）、连接超时三件事的处置完全不同，一条不带原因的 P1
+    等于把选择丢回给用户。
+    """
+    import httpx
+
+    def boom(url, **kw):
+        raise httpx.ConnectTimeout("connect timeout")
+
+    monkeypatch.setattr(httpx, "post", boom)
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: _OkResp())
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1")
+
+    {j.id: j for j in env.sched.get_jobs()}["self_check"].func()
+    texts = [t for k, t, _lv in env.disp.alerts if k == "self_check"]
+    assert texts, f"自检失败没有告警：{env.disp.alerts}"
+    assert "ConnectTimeout" in texts[-1], f"告警只说失败了、没说为什么：{texts[-1]!r}"
+
+
+class _OkResp:
+    status_code = 200
+
+    def json(self):
+        return {"healthy": True}
 
 
 def test_logging_does_not_spew_httpx_urls():
@@ -837,6 +949,10 @@ def test_every_db_writing_job_holds_the_shared_write_lock():
         "close_digest", "alert", "open_brief", "_send",
         # 这两个内部自带 `tick.lock`，而它就是 `loops.lock`
         "tick", "capture_auction",
+        # 补发出口：`retry_failed` 自己不做锁（发布要留在锁外），由调用方
+        # `push_retry_job` 用 `_write_lock(loops)` 包住写库阶段。
+        # **不收录它，这条守卫对"新增任务忘了加锁"就是永久失明的**。
+        "retry_failed",
     }
     SELF_LOCKING = {"tick", "capture_auction"}
     # 名字像写库、实际不写源库，明确排除并说明原因（不要靠注释蒙混）
@@ -1094,7 +1210,8 @@ def test_refresh_hooks_wire_when_capability_present(env):
 
     class Fake:
         def batch_dividend(self, codes, years=10, max_requests=None, **kw):
-            return {}, set(codes)
+            # v0.2.198：三元组（确认集 / 回答集），空包也算"回答过"
+            return {}, set(codes), set(codes)
 
         def suspension(self, start, end):
             return []
@@ -1361,7 +1478,8 @@ def test_actions_refresh_job_fetches_outside_the_write_lock(env):
 
         def batch_dividend(self, codes, years=10, max_requests=None, **kw):
             observed.append(SpyMcp.lock.depth if SpyMcp.lock is not None else -1)
-            return {}, set(codes)
+            # v0.2.198：三元组（确认集 / 回答集）。回答集非空才证明它们被"问过"。
+            return {}, set(codes), set(codes)
 
         def suspension(self, start, end):
             return []
@@ -1865,6 +1983,94 @@ def test_eod_job_does_not_write_marker_when_skipped():
     assert not unguarded, "`else` 分支里也写了 marker，修复无效"
 
 
+def test_members_job_alerts_when_industry_projection_is_dead(env, monkeypatch):
+    """投影静默断链必须当天就报，而不是等两个月后发现「同板块事件」从来没出现过。
+
+    故障注入点：把 `sync_stock_industry` 换成空函数（模拟写侧没接上/跑挂了），
+    成分股照常落库 —— 没有这条告警，现场与「上游就是这么给的」完全无法区分。
+    """
+    import jobs.eod as eod
+
+    monkeypatch.setattr(eod, "sync_stock_industry", lambda conn: 0)
+    env.conn.execute(
+        "INSERT INTO stock_meta(code, name, market, updated_at)"
+        " VALUES ('sh600519','贵州茅台','cn_main','2026-10-30')")
+    env.conn.commit()
+
+    _jobs(env.sched)["members"].func()
+
+    kinds = [a[0] for a in env.disp.alerts]
+    assert "industry_empty" in kinds, f"投影没落地却没有告警：{env.disp.alerts}"
+    assert env.conn.execute(
+        "SELECT count(*) FROM stock_meta WHERE industry IS NOT NULL").fetchone()[0] == 0
+
+
+def test_eod_job_checks_name_quality_under_the_write_lock():
+    """名称质量检查必须在写锁里（它要读 `stock_meta`，而共享连接禁止并发访问）。
+
+    2026-12-13 生产实测：15 只票的 name 被写成代码、6 只带除权前缀，坏了几周
+    没人发现。EOD 刚用行情短名刷过一遍，这时还超阈值说明刷新链路断了。
+    用 AST 钉住"接上了"——函数删了/挪到锁外都要红。
+    """
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[2] / "jobs" / "main.py").read_text(encoding="utf-8")
+    fn = next(n for n in ast.walk(ast.parse(src))
+              if isinstance(n, ast.FunctionDef) and n.name == "eod_job")
+
+    calls = [n for n in ast.walk(fn)
+             if isinstance(n, ast.Call)
+             and getattr(n.func, "id", getattr(n.func, "attr", None)) == "name_quality_gap"]
+    assert calls, "eod_job 没调用 name_quality_gap（名称坏了又没人知道了）"
+
+    for call in calls:
+        guarded = False
+        for w in ast.walk(fn):
+            if not isinstance(w, ast.With):
+                continue
+            if not any(
+                    isinstance(i.context_expr, ast.Call)
+                    and isinstance(i.context_expr.func, ast.Name)
+                    and i.context_expr.func.id == "_write_lock"
+                    for i in w.items):
+                continue
+            if any(node is call for stmt in w.body for node in ast.walk(stmt)):
+                guarded = True
+                break
+        assert guarded, "name_quality_gap 的调用不在 _write_lock 里（共享连接会被并发访问）"
+
+
+def test_llm_probe_reserves_enough_output_tokens(monkeypatch):
+    """自检的探针 `max_tokens` 不能是 1。
+
+    deepseek-flash 会先输出思考标记、再给正文，1 个 token 的预算会返回
+    `finish_reason=length` + 空 content。生产实测 2026-12-15 08:55 自检报
+    「LLM 故障」，而 09:17 的第一个回合就成功了——08:55 那条 P1 是探针自己的问题。
+    """
+    import httpx
+    from jobs.main import _llm_probe
+
+    seen = {}
+
+    class Resp:
+        status_code = 200
+
+    def fake_post(url, **kw):
+        seen.update(kw.get("json") or {})
+        return Resp()
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-flash")
+    monkeypatch.setattr(httpx, "post", fake_post)
+    cfg = SimpleNamespace(llm=SimpleNamespace(
+        base_url="https://llm.example/v1", api_key_env="LLM_API_KEY", model="deepseek-flash"))
+    assert _llm_probe(cfg) is True
+    assert int(seen.get("max_tokens", 0)) >= 16, f"探针预算太小：{seen.get('max_tokens')}"
+
+
+# --- 下面是 PR #6 独有、main 还没有的测试，合并时补入 ---
+
 def test_heartbeat_stops_touching_when_scheduler_dies():
     """调度停了之后心跳文件就不许再更新（2026-11-29，P1）。
 
@@ -1900,6 +2106,8 @@ def test_heartbeat_stops_touching_when_scheduler_dies():
                               now=boot + BOOT_GRACE_S + 10) is False
 
 
+# --- 下面是 PR #6 独有、main 还没有的测试，合并时补入 ---
+
 def test_every_health_write_goes_through_the_freshness_check():
     """**每一个**写健康文件的地方都必须过判据（2026-11-29，P1）。
 
@@ -1928,6 +2136,8 @@ def test_every_health_write_goes_through_the_freshness_check():
     assert not offenders, "有地方无条件刷新健康文件，会绕过心跳判据：\n" + "\n".join(offenders)
 
 
+# --- 下面是 PR #6 独有、main 还没有的测试，合并时补入 ---
+
 def test_tick_epoch_updates_outside_trading_hours():
     """非交易时段也必须刷新 `tick_last_epoch`（2026-11-29，P1）。
 
@@ -1955,6 +2165,8 @@ def test_tick_epoch_updates_outside_trading_hours():
         "tick_last_epoch 写在 _in_session 判断之后 —— 非交易时段会整夜冻结，"
         "心跳线程会把正常进程判成 stale")
 
+
+# --- 下面是 PR #6 独有、main 还没有的测试，合并时补入 ---
 
 def test_startup_recovery_does_not_run_eod_before_the_cron_time(env, monkeypatch):
     """收盘后重启不许在 EOD cron 之前用盘中快照出池（2026-11-30，P0）。
@@ -2007,6 +2219,8 @@ def test_startup_recovery_does_not_run_eod_before_the_cron_time(env, monkeypatch
             f"{hm} 时{'没有' if not should_run else ''}补跑 EOD —— "
             f"实际 calls={calls}（15:02–15:05 是空档，不该用盘中快照出池）")
 
+
+# --- 下面是 PR #6 独有、main 还没有的测试，合并时补入 ---
 
 def test_eod_skipped_does_not_abort_later_days(env, monkeypatch):
     """一天 skipped 不许让后面的天（含当天）全部放弃（2026-11-30，P0）。

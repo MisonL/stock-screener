@@ -321,9 +321,14 @@ def test_same_origin_requires_exact_https_origin(api, CFG):
     assert statuses == [400, 400, 400, 200]
 
 
-def test_auth_localhost_only(api):
-    """远程来源必须被拒；本机（SSH 端口转发）才给登录页。"""
+def test_auth_localhost_only(api, monkeypatch):
+    """远程来源必须被拒；本机**显式开启后**才给登录页（v0.2.209）。"""
     import asyncio
+
+    # 原来"来源是 127.0.0.1 就直接发 30 天会话"，等于任何 loopback 通道
+    # （端口转发、host 网络、SSRF、同机进程）都是整站免密入口。
+    # 现在默认要求和别人一样带一次性 token，本机免密必须显式打开。
+    monkeypatch.setenv("SS_TRUST_LOOPBACK", "1")
 
     app = api.app
 
@@ -421,8 +426,13 @@ def test_status_shape(api, tmp_db):
     body = asyncio.run(run())
     assert set(body) == {"version", "services", "counts", "pools", "upstream_1h", "notify_ok",
                          "notify_last_error", "disk_used_pct", "maintenance", "budget_exhausted",
+                         # 维护模式现在有 TTL，状态页要能回答"还有几小时恢复"（v0.2.209）
+                         "maintenance_left_h",
                          # 首页「agent 最后活动 N 分钟前」：口径与 watchdog 规则 3 同一份
                          "agent_last_turn_at", "agent_turn_stale_min",
+                         # **主源/备源命中统计**（v0.2.188）：降级时接口照样 200，
+                         # 只有对比源名才看得出精度在悄悄下降
+                         "sources",
                          # 收盘后没有新回合是预期，前端不能只按分钟数标红
                          "in_session"}
     assert set(body["services"]) == {"api", "jobs", "agent"}
@@ -519,7 +529,10 @@ def test_healthz(api):
     assert body["version"] == VERSION
 
 
-def test_spa_fallback_excludes_server_routes(api):
+def test_spa_fallback_excludes_server_routes(api, monkeypatch):
+    # 本机免密默认已关闭（v0.2.209）：这条用例测的是"路由不被 SPA 吃掉"，
+    # 与鉴权无关，所以显式打开，而不是依赖默认行为。
+    monkeypatch.setenv("SS_TRUST_LOOPBACK", "1")
     import asyncio
 
     async def run():
@@ -1241,3 +1254,135 @@ def test_chat_session_id_out_of_int64_is_422_not_500(api, CFG):
                 headers={"Origin": f"https://{CFG.notify.public_host}"})
 
     assert asyncio.run(run()).status_code == 422
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
+
+def test_opt_out_does_not_apply_when_password_is_set(monkeypatch):
+    """设了口令就不存在"豁免"这回事：不配豁免也不该有任何告警。"""
+    import api.main as api_main
+
+    monkeypatch.setenv("SS_WEB_PASS", "x")
+    monkeypatch.delenv("SS_ALLOW_OPEN_WEB", raising=False)
+
+    class _Cfg:
+        class notify:
+            public_host = "stock.mysite.dev"
+
+    api_main._warn_if_placeholder_config(_Cfg())
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
+
+def test_pool_exposes_adj_box_so_the_adj_chart_can_draw_it(api, tmp_db):
+    """**`/api/pool` 必须回 `box_*_adj`**（v0.2.194）。
+
+    详情页可以切到「前复权」，那时 K 线是复权价。原来接口只回 raw 箱体，
+    前端就只能画 raw 线——两者差着几倍因子，实机偏差 6%~19%。
+    库里有这两列，只是接口没回。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        "INSERT OR REPLACE INTO pool(trade_date, market, code, rank, score, factors, box_days,"
+        " box_high_adj, box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
+        " VALUES (20261030,'cn_main','sh600519',1,90,'{}',40,30.0,27.0,10.0,9.0,9.5,1000.0,0.5)")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return (await client.get("/api/pool?date=20261030")).json()
+
+    body = asyncio.run(run())
+    r = body["rows"][0]
+    assert r["box_high_adj"] == 30.0 and r["box_low_adj"] == 27.0
+    assert r["box_high_raw"] == 10.0 and r["box_low_raw"] == 9.0
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
+
+def test_public_deploy_can_opt_out_explicitly(monkeypatch, caplog):
+    """`SS_ALLOW_OPEN_WEB=1` 是"知道自己在做什么"的显式豁免，且必须写明网页不鉴权。
+
+    背景（v0.2.243）：README 的快速开始让人把 `public_host` 改成真域名。有人在本机
+    看效果时改了域名却没配口令，`api` 就会在 `restart: unless-stopped` 下无限重启，
+    原来没有任何出口。
+    """
+    import api.main as api_main
+
+    monkeypatch.delenv("SS_WEB_PASS", raising=False)
+    monkeypatch.setenv("SS_ALLOW_OPEN_WEB", "1")
+
+    class _Cfg:
+        class notify:
+            public_host = "stock.mysite.dev"
+
+    with caplog.at_level("WARNING"):
+        api_main._warn_if_placeholder_config(_Cfg())     # 不抛
+    assert any("完全不鉴权" in r.getMessage() for r in caplog.records), \
+        "豁免生效时没有日志说明网页不鉴权"
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
+
+def test_status_exposes_source_degradation(api, tmp_db):
+    """**降级要能从 /api/status 看出来**（v0.2.188）。
+
+    接口一直 200、但源从主源换成备源时，精度会悄悄下降——只看状态码
+    永远发现不了。这里断言两个方向：jobs 心跳带了统计就透出，
+    没带（旧进程）就是 null，不能 500。
+    """
+    import asyncio
+
+    from core.db import connect as _connect
+
+    conn = _connect(tmp_db) if not hasattr(tmp_db, "execute") else tmp_db
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO service_heartbeat(service, last_beat_at, detail)"
+            " VALUES ('jobs', '2026-12-01T10:00:00+08:00', ?)",
+            ('{"sources": {"primary_hits": 90, "fallback_hits": 10,'
+             ' "fallback_ratio": 0.1, "upstream_dead": false}}',))
+
+    async def run():
+        async with api() as client:
+            return (await client.get("/api/status")).json()
+
+    body = asyncio.run(run())
+    assert body["sources"]["fallback_hits"] == 10
+    assert body["sources"]["fallback_ratio"] == 0.1
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
+
+def test_status_reuses_one_connection_per_request(tmp_db, CFG):
+    """**一个请求只建一次连接**（v0.2.194）。
+
+    `/api/status` 原来逐个 `one()` 调用，每次都走 `conn_factory()`；
+    生产侧是"每次新建 SQLite 连接"，一个请求 **16 次建连**。
+    建连要重新打开文件、设 PRAGMA，比查询本身贵得多。
+    """
+    import asyncio
+
+    from api.routes import create_app
+    from core.clock import FixedClock
+    from tests.conftest import _API_T0, OfflineChatLlm  # noqa: PLC2701 —— 与 api fixture 同源
+
+    made = []
+
+    def factory():
+        made.append(1)
+        return tmp_db
+
+    app = create_app(CFG, factory, FixedClock(_API_T0), chat_llm=OfflineChatLlm())
+    made.clear()                      # 建 app 本身也会取连接，不算进请求
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://test") as c:
+            return await c.get("/api/status")
+
+    resp = asyncio.run(run())
+    assert resp.status_code == 200
+    assert len(made) <= 2, (
+        f"/api/status 建了 {len(made)} 次连接；应该复用一条（日历缓存另算）")

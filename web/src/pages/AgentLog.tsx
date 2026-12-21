@@ -76,6 +76,7 @@ const WAKE: Record<string, string> = {
   open: "开盘",
   close: "收盘",
   chat: "对话",
+  suppressed: "推送被压",
 };
 
 /** 决策徽章：沉默的回合也要一眼看见（§7.6.2「沉默的那几条也要在」）。 */
@@ -88,6 +89,8 @@ const DECISION: Record<string, { label: string; kind: string }> = {
   gave_up: { label: "放弃", kind: "bad" },
   deduped: { label: "已去重", kind: "quiet" },
   shadow: { label: "观测期", kind: "quiet" },
+  // 被通道 B 上限/配速丢掉的便签：不是回合，单独一类
+  suppressed: { label: "推送被压", kind: "quiet" },
 };
 
 function decisionInfo(decision: string | null): { label: string; kind: string } {
@@ -112,6 +115,12 @@ function formatCost(cny: number): string {
   return `¥${cny.toFixed(2)}`;
 }
 
+/** 时间戳一律先防坏值：旧日志/坏数据里 `ts` 可能是 null，直接 `.slice` 会把整页打崩。 */
+function formatTs(ts: unknown): string {
+  if (typeof ts !== "string" || ts.length < 16) return "—";
+  return ts.slice(5, 16).replace("T", " ");
+}
+
 export function TurnRow({ turn }: { turn: Turn }) {
   const info = decisionInfo(turn.decision);
   const spoke = turn.decision === "speak";
@@ -119,12 +128,14 @@ export function TurnRow({ turn }: { turn: Turn }) {
   // `agent_turn.schedule_next` 存的就是**分钟**（agent/decision.py 的
   // "下次回访距今分钟数"）；再除 60 会把真实的 30 分钟显示成 0 分钟。
   const scheduleMin =
-    typeof turn.schedule_next === "number" ? Math.round(turn.schedule_next) : null;
+    typeof turn.schedule_next === "number" && Number.isFinite(turn.schedule_next)
+      ? Math.round(turn.schedule_next)
+      : null;
 
   return (
     <li className="logturn">
       <div className="loghead">
-        <span className="muted">{turn.ts.slice(5, 16).replace("T", " ")}</span>
+        <span className="muted">{formatTs(turn.ts)}</span>
         <span className={`badge logbadge-${info.kind}`}>{info.label}</span>
         {turn.level && <span className="muted">{turn.level}</span>}
         {turn.rounds != null && <span className="muted">{turn.rounds} 轮</span>}
@@ -166,6 +177,8 @@ const PUSH_KIND: Record<string, string> = {
   breakout: "突破",
   breakdown: "跌破",
   agent_note: "agent 便签",
+  // 运维通知（收盘清扫/放弃回访/满额提示）不占行情额度，单独显示便于对账
+  agent_note_ops: "运维通知",
   open_brief: "开盘简报",
   close_digest: "收盘摘要",
   confirm_card: "确认卡",
@@ -179,7 +192,7 @@ function PushRowItem({ row }: { row: PushRow }) {
   return (
     <li className="logturn">
       <div className="loghead">
-        <span className="muted">{row.ts.slice(5, 16).replace("T", " ")}</span>
+        <span className="muted">{formatTs(row.ts)}</span>
         <span className={`badge logbadge-${info.kind}`}>{info.label}</span>
         <span className="muted">{PUSH_KIND[row.kind] ?? row.kind}</span>
         {row.code && <span className="muted">{row.code}</span>}

@@ -162,7 +162,7 @@ export function Home({ market }: { market: Market }) {
     <section>
       <h2>今日活动</h2>
       <div className="statusbar">
-        <StaleBadge name="jobs" staleS={status?.services.jobs?.stale_s ?? null}
+        <StaleBadge name="jobs" staleS={status?.services?.jobs?.stale_s ?? null}
                     /* 判据是「**有没有数据**」，不是「是不是 loading」：
                        失败时 state 是 error，但 status 仍是 null —— 那时
                        同样没有任何心跳信息可依据。按 loading 判会让接口
@@ -207,7 +207,9 @@ export function Home({ market }: { market: Market }) {
                 {r.close?.toFixed(2)}
                 {chg === null ? "" : `（${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%）`}
               </span>
-              <span>{r.score.toFixed(0)} 分</span>
+              {/* 缺字段的响应也不许白屏（robustness.test 喂过只有 code 的行）。 */}
+              <span>{typeof r.score === "number" && Number.isFinite(r.score)
+                ? `${r.score.toFixed(0)} 分` : "—"}</span>
             </li>
           );
         })}

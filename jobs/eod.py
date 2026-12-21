@@ -2,8 +2,9 @@
 
 一天只做四件事，顺序固定：
 
-1. **快照与入库**：按 600 只/请求拉全宇宙（`stock_meta`）快照 → 快照时间戳不是今天就
-   整体跳过（非交易日/上游还停在上一个交易日）→ 每只由快照组装当日 `Bar` → 过
+1. **快照与入库**：按 600 只/请求拉抓取宇宙（`core.universe.active_codes`，退市股
+   不再占位）快照 → 快照时间戳不是今天就整体跳过（非交易日/上游还停在上一个交易日）
+   → 每只由快照组装当日 `Bar` → 过
    `Bar.is_placeholder` 的三重门（含时间门：当日 bar 只在 `close_time + 5min` 之后才定盘）。
 2. **除权**：`f[4]`（快照前收）与库里上一根 raw 收盘差超过 `universe.price_eps` 即当日除权，
    当日没有 `westock_dividend` 记录时补一条 `source='snapshot_implied'`（**`INSERT OR IGNORE`**：
@@ -25,6 +26,7 @@ from datetime import date, datetime, time, timedelta
 from core.adjust import rebuild_adj
 from core.clock import SH, TradingCalendar, snapshot_is_today
 from core.models import Bar
+from core.universe import active_codes
 
 # 快照 600 只/请求（§6.1.2.2 的运营值）
 CHUNK = 600
@@ -83,7 +85,7 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
     today = clock.today()
     report = EodReport()
 
-    codes = [row[0] for row in conn.execute("SELECT code FROM stock_meta ORDER BY code")]
+    codes = active_codes(conn)
     if not codes:
         report.skipped = True                 # 宇宙还没回填，什么也没有可标的
         return report
@@ -155,6 +157,13 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
             last_date = row[0] if row else None
             if last_date is None or last_date >= prev_day:
                 continue                     # 没有缺口
+            # **停牌/未上市的那天不算缺口**（v0.2.177，审查发现）：这里只用
+            # `last_date < prev_day` 判，没有问"这段日子里这只票有没有资格有 bar"。
+            # 长期停牌、次新股（上市前）每天都会被记成缺口，吃掉 `GAP_MAX=200`
+            # 的补拉配额，把真正需要补的票挤出去；`v0.2.173` 的停牌判定只加在
+            # `_defer_gap`/`_clear_gap` 那侧，根因一直留在这里。
+            if _suspended_on(conn, code, prev_day):
+                continue
             usable_snapshot = (
                 quote is not None
                 and not _is_stale(quote, today_date, close_time, now))
@@ -174,12 +183,26 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
             last_date, last_close = (last[0], last[1]) if last else (None, None)
             last_dates[code] = last_date
 
+            # **已有缺口标记的票，缺口补上了就要把标记清掉**（v0.2.182，盘中实测）。
+            # `_clear_gap` 原来只挂在 `if gapped:`（本遍刚补上 T-1）里面，而
+            # `gapped` 只看"最后一根 bar 是否落后"——**中间的空洞永远走不到**。
+            # 生产实测 3 条缺口都是中间缺一天（sz002122 缺 20261120、
+            # sz002872 缺 20261123、sh603595 缺 20261125），
+            # `max(date)` 却都已经是 20261127，所以：
+            #   ① EOD 永远发现不了它们（判据只看最后一根）；
+            #   ② 标记建立后再没有任何清算出口，`attempts` 也恒为 0；
+            #   ③ 今天 16:00 的 cleanup 会以"最老 7 天"推 `gap_backlog`——
+            #      这次**不是假告警**，缺口是真的，但系统既没补也没人知道该怎么补。
+            if last_date is not None and _gap_repaired(conn, code):
+                _clear_gap(conn, code)
+
             quote = quotes.get(code)
             if quote is None:
                 _log(conn, code, 0, "empty", now)
                 continue
 
             _sync_status(conn, code, quote.name, today, prev_day)
+            _sync_name(conn, code, quote.name)
 
             if _is_suspended(quote, today_date):
                 suspended.add(code)
@@ -333,9 +356,11 @@ def run_eod(cfg, reg, conn, clock) -> EodReport:
 
 
 def fetch_actions(westock, codes, years: int = 10, max_requests: int | None = None):
-    """**只取数、不写库**（纯网络）。返回 `({code: [CorpAction]}, 已处理 code 集合)`。
+    """**只取数、不写库**（纯网络）。返回 `({code: [CorpAction]}, 确认集, 回答集)`。
 
-    失败返回 `(None, set())`。第二项是**真正收到响应的代码**，游标只该按它推进：
+    ​`确认集` = 真的返回了这块数据的代码；`回答集` = 上游回过包的**整块**代码
+    （空包也算回答，用于让游标走过"确实没有分红数据"的票）。
+    失败返回 `(None, set(), set())`。游标按**回答集**推进：
     限频伪装成空/残缺数据时，没出现的票必须留到下一轮重试。
 
     单独拆出来是为了让定时任务能「锁外取数、锁内写库」：一次取数要发好几个
@@ -450,7 +475,7 @@ def _clear_stuck(conn, code: str) -> None:
             conn.execute("DELETE FROM job_state WHERE name = ?", (_STUCK_KEY,))
 
 
-def advance_actions_cursor(conn, codes, pulled, start=None) -> None:
+def advance_actions_cursor(conn, codes, pulled, start=None, now=None) -> None:
     """把游标推进到"本轮**连续**确认过的最后一只之后"。
 
     `pulled` 是**确实收到响应的代码**（`batch_dividend` 的第二个返回值）。
@@ -533,6 +558,21 @@ def advance_actions_cursor(conn, codes, pulled, start=None) -> None:
     else:
         _clear_stuck(conn, codes[begin])
         nxt = codes[0]                       # 整段连续确认到底：回到起点
+        # **绕回起点 = 滚完一圈**，记到**独立键** `refresh_actions.cycle_done`：
+        # `refresh_actions.last` 有另一个写者（`startup_recovery`，语义是"最近一次
+        # 成功推进"），一个键两种含义会互相覆盖。这里只表达"整圈完成"。
+        # 不盖的话看不出是否真的恢复；但盖不上也不能算失败。
+        #
+        # **必须用调用方给的 `now`**（v0.2.198，评审指出）：原来这里写
+        # `datetime.now(SH)`，而补跑/回放（`_DayClock` 之类注入假时钟）时
+        # 会把真实墙钟写进去——回放 11 月的历史却把完成戳记成今天。
+        # 没给 `now` 就不盖（宁可不记，也不写错日期）。
+        if now is not None:
+            with conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value)"
+                    " VALUES ('refresh_actions.cycle_done', ?)",
+                    (now.strftime("%Y%m%d"),))
     with conn:
         conn.execute(
             "INSERT OR REPLACE INTO job_state(name, value) VALUES ('refresh_actions.next', ?)",
@@ -687,22 +727,175 @@ def fetch_sector_members(sina) -> list[tuple[str, str, list[str]]]:
     return out
 
 
+def concept_sectors_missing_members(conn, snapshot_sectors, limit: int) -> list[str]:
+    """挑出**概念板块里还没有成分股名单**的若干个，用于轮转补齐。
+
+    为什么只补"一部分"：`fetch_sector_list()` 只返回 49 个行业板块（`new_*`），
+    而 `/api/sector` 的快照有 221 个（其中 172 个是概念 `gn_*`）。这些概念
+    在列表页显示"97 只"，点进去却是**空白**——因为成员名单从没被抓过。
+    实测 2026-12-01：`sector_member` 只有 49 个板块的数据。
+
+    为什么不一次抓完：172 个板块 × 每个要分页请求，约 400~500 次调用，
+    而当日上游预算已经用掉 2400/3000。所以按天轮转，每天 `limit` 个，
+    几天内自然补齐；补齐之后这个函数返回空列表，**不再花任何预算**。
+
+    `snapshot_sectors` 传快照里的板块代码（含 `gn_*`），只补快照里出现的，
+    避免为一堆早已下线的概念白花请求。
+    """
+    have = {r[0] for r in conn.execute("SELECT DISTINCT sector FROM sector_member")}
+    # **放弃名单**（v0.2.194）：连续多天抓不到、或上游明确返回空成员的板块，
+    # 记在这里**不再重试**。否则一个永久 403 的概念板块会每天消耗分页请求、
+    # 每天失败一次，永远是"没补上"的状态，而没人知道为什么。
+    skip = _concept_skip_set(conn)
+    out: list[str] = []
+    for code in snapshot_sectors:
+        if not str(code).startswith("gn_"):
+            continue                               # 行业那 49 个由每日刷新负责
+        if code in have or code in skip:
+            continue
+        out.append(code)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _concept_skip_set(conn) -> set[str]:
+    """读出已被放弃的概念板块（`job_state['concept_members.skip']`）。
+
+    读不到就当作空集：**宁可多试一次，也不要因为一次读失败而永久放弃一个板块**。
+    """
+    try:
+        row = conn.execute(
+            "SELECT value FROM job_state WHERE name = 'concept_members.skip'").fetchone()
+        if not row or not row[0]:
+            return set()
+        import json
+
+        data = json.loads(row[0])
+        return {str(x) for x in data} if isinstance(data, list) else set()
+    except Exception:                              # noqa: BLE001 —— 读不到就全试
+        return set()
+
+
+def sync_stock_industry(conn) -> int:
+    """把行业板块归属投影到 `stock_meta.industry`（**纯本地操作，应持写锁调用**）。
+
+    生产实测（2026-12-11）：`stock_meta.industry` **0/5583 有值**，而
+    `sector_member` 的 49 个行业板块覆盖 2904 只。写入侧从来没接过线，
+    读取侧（`agent/attention.attach_industry`、`agent/context._sector_block`、
+    `notify/dispatcher`）读到空值就静默降级——同板块合并与【同板块事件】
+    在生产上从未生效（v0.2.165/0.2.177 修的都只是读路径那一半）。
+
+    口径：
+    - 只取 `kind='industry'` 的板块，概念板块（`gn_*`）不算行业；
+    - 值取板块**中文名**（`sector_meta.name`），与推送模板/上下文展示一致；
+    - 一只票属于多个行业板块时（生产实测 5 只），按 `sector` 字典序取第一个，
+      保证每次重算结果一致；
+    - **整表重算**：已不在任何行业板块里的票会被置回 NULL，上游调整成分股后
+      不会留下过期行业；
+    - `sector_member` 里没有任何行业板块时**不动任何行**（首次部署/抓取失败），
+      避免把已有数据清空。
+    """
+    has = conn.execute(
+        "SELECT 1 FROM sector_member m JOIN sector_meta s ON s.sector = m.sector"
+        " WHERE s.kind = 'industry' LIMIT 1").fetchone()
+    if has is None:
+        return 0
+    cur = conn.execute(
+        "UPDATE stock_meta SET industry = ("
+        " SELECT s.name FROM sector_member m"
+        " JOIN sector_meta s ON s.sector = m.sector"
+        " WHERE m.code = stock_meta.code AND s.kind = 'industry'"
+        " ORDER BY s.sector LIMIT 1)")
+    return cur.rowcount
+
+
+def industry_projection_gap(conn) -> str | None:
+    """行业投影「该有值却一个都没有」时返回一句告警文案，否则 `None`。
+
+    为什么要有这条：投影断链的症状是**没有任何可见失败**——`attach_industry`
+    读到空值就静默保持原样，同板块合并不触发、【同板块事件】不渲染，
+    生产上这条链路断了两个月（v0.2.165/0.2.177 各修了一次读侧）都没人发现。
+
+    判据只用库里的三个事实：`sector_member` 有行业成分股、`stock_meta` 认识这些票，
+    但 `stock_meta.industry` 全是空 → 投影没跑或跑挂了。
+    成分股还是空的（首装/抓取失败）不算：那种情况无话可说，别在第一天就发 P2。
+    """
+    expected = conn.execute(
+        "SELECT count(DISTINCT m.code) FROM sector_member m"
+        " JOIN sector_meta s ON s.sector = m.sector AND s.kind = 'industry'"
+        " JOIN stock_meta sm ON sm.code = m.code").fetchone()[0]
+    if not expected:
+        return None
+    got = conn.execute(
+        "SELECT count(*) FROM stock_meta"
+        " WHERE industry IS NOT NULL AND industry <> ''").fetchone()[0]
+    if got:
+        return None
+    return (f"行业投影没有落地：`sector_member` 里 {expected} 只在行业板块中、"
+            f"`stock_meta` 也认识它们，但 `stock_meta.industry` 全为空；"
+            "同板块合并与【同板块事件】会静默失效")
+
+
+def name_quality_gap(conn, limit: int = 5) -> str | None:
+    """名称退化成「代码本身 / 带除权前缀」的行数超过阈值时返回告警文案。
+
+    为什么要有这条（v0.2.238）：`stock_meta.name` 坏掉时**没有任何可见失败**。
+    生产实测 2026-12-13：15 只票的名字被 `gap_heal` 写成代码、6 只带 XD/XR
+    前缀且被截断——坏了几周，直到人工扫库才发现。期间推送标题、板块页成员
+    名单、盘后补答的「按名称找代码」全部静默失效。
+
+    EOD 每天都会用行情短名刷新名称，所以收盘后这里应当接近 0；
+    一旦超过 `limit`，说明刷新链路又断了（上游改名异常、新的覆盖路径、
+    或 EOD 自己没跑）。只报数量不报全表：文案里给 5 个例子足够定位。
+    """
+    rows = conn.execute(
+        "SELECT code, name FROM stock_meta"
+        " WHERE name = code OR substr(name, 1, 2) IN ('XD','XR','DR')"
+        " ORDER BY code").fetchall()
+    if len(rows) < limit:
+        return None
+    sample = "、".join(f"{c}（{n}）" for c, n in rows[:5])
+    return (f"{len(rows)} 只票的名称为代码本身或带除权前缀，例如 {sample}；"
+            "推送标题、板块页与按名称找代码会用到这些名字")
+
+
 def write_sector_members(conn, sectors: list[tuple[str, str, list[str]]]) -> int:
     """把 `fetch_sector_members` 的结果写库（**纯本地操作，应持写锁调用**）。"""
     written = 0
     stamp = datetime.now(SH).isoformat()
     with conn:
         for sector, name, members in sectors:
+            # **先去重再写**（v0.2.188）：上游同一个板块里偶尔会把同一只票列两次，
+            # `executemany` + `INSERT OR REPLACE` 对这种重复是幂等的、不会炸，
+            # 但会让 `written`（= "写了多少条成分股"）虚高，而那个数正是
+            # 排查"板块为什么是空的"时第一个看的指标。
+            # 别的项目踩过更狠的版本：用 `ON CONFLICT DO UPDATE` 批量 upsert 时，
+            # 同批内重复主键会直接抛 `cannot affect row a second time`、整批失败。
+            uniq = list(dict.fromkeys(members))
+            if not uniq:
+                # **空成员名单按失败处理，不删旧数据**（v0.2.234）：上游偶发空包
+                # （概念补齐那条路已经这样处理）若照删，行业投影是整表重算——
+                # 一次空包就会把这些票的 industry 一起抹掉，同板块合并再次静默失效。
+                # 板块真的下线时，下一次有数据的刷新会自然覆盖；多留一天旧名单无害。
+                continue
             conn.execute(
-                "INSERT OR REPLACE INTO sector_meta(sector, name, kind) VALUES (?,?,'industry')",
-                (sector, name),
+                # **`kind` 按板块代码前缀判定**（v0.2.194，评审指出）：原来写死
+                # `'industry'`，于是概念板块 `gn_*` 在 `sector_meta` 里被记成行业，
+                # 而调用方传的 `name` 又是板块代码本身（`members_job` 只拿到 code）。
+                # 这张表目前没有读者，但把"概念"记成"行业"是埋雷。
+                "INSERT OR REPLACE INTO sector_meta(sector, name, kind) VALUES (?,?,?)",
+                (sector, name, "concept" if str(sector).startswith("gn_") else "industry"),
             )
             conn.execute("DELETE FROM sector_member WHERE sector = ?", (sector,))
             conn.executemany(
                 "INSERT OR REPLACE INTO sector_member(sector, code, updated_at) VALUES (?,?,?)",
-                [(sector, code, stamp) for code in members],
+                [(sector, code, stamp) for code in uniq],
             )
-            written += len(members)
+            written += len(uniq)
+        # **行业投影跟着成分股一起落**：`stock_meta.industry` 的唯一写入点。
+        # 放在同一个事务里，成分股换了而行业没跟上（或反过来）都不会出现。
+        sync_stock_industry(conn)
     return written
 
 
@@ -799,6 +992,25 @@ def _snapshot(reg, codes: list[str]) -> tuple[dict, dict]:
     return quotes, source_of
 
 
+def _suspended_on(conn, code: str, day) -> bool:
+    """这只票在 `day` 是否处于停牌区间。
+
+    **停牌日不是缺口**（v0.2.173，生产实测发现）：那天它根本没有成交，上游也就
+    不会给 bar。把它记成"缺口"的后果是：`gap_pending` 永远清不掉、
+    `backfill` 每天去补一只补不出来的票、`fetch_log` 里堆满 `gap_backfill error`。
+    生产实测 13 条缺口里 **10 条是停牌日**（如 sh688798 缺 11-23，停牌区间
+    11-10~11-23），真正该补的只有 3 条。
+    """
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM suspension_calendar WHERE code = ?"
+            " AND start_date <= ? AND (end_date IS NULL OR end_date >= ?) LIMIT 1",
+            (code, int(day or 0), int(day or 0))).fetchone()
+    except Exception:                                  # noqa: BLE001 —— 判不了就按"不是停牌"走
+        return False
+    return row is not None
+
+
 def _defer_gap(conn, code: str, missing_through: int, now: datetime) -> bool:
     """把推迟的缺口**落库**，否则下次运行无从得知（内存计数随进程消失）。
 
@@ -814,6 +1026,8 @@ def _defer_gap(conn, code: str, missing_through: int, now: datetime) -> bool:
     # **先查再写**：UPSERT 的 `rowcount`/`lastrowid` 在 DO UPDATE 分支上不可靠
     # （实测恒报「有变更」），而两遍循环会重复命同一只票，必须按「是否新增」计数，
     # 否则 `gaps_deferred` 与 `gap_pending` 条数对不上。
+    if _suspended_on(conn, code, missing_through):
+        return False                    # 停牌日没有 bar 是正常的，不是缺口
     existed = conn.execute("SELECT 1 FROM gap_pending WHERE code = ?", (code,)).fetchone()
     if existed:
         conn.execute(
@@ -841,7 +1055,9 @@ def _clear_gap(conn, code: str) -> None:
         has_bar = conn.execute(
             "SELECT 1 FROM daily_bars WHERE code = ? AND date = ? LIMIT 1",
             (code, through)).fetchone()
-        if has_bar is None:
+        # **停牌日等同于"已满足"**：那天本来就不该有 bar。不这样判的话，
+        # 停牌造的假缺口会永远留着（生产实测 10/13 条都是这种）。
+        if has_bar is None and not _suspended_on(conn, code, through):
             return                      # 旧洞还在，保留 marker 给 backfill
     conn.execute("DELETE FROM gap_pending WHERE code = ?", (code,))
 
@@ -916,6 +1132,36 @@ def _write_implied(conn, code: str, ex_date: int, implied_factor: float) -> bool
     return cur.rowcount > 0
 
 
+def _clean_quote_name(name: str | None) -> str | None:
+    """行情短名里能入库的那个：除权前缀/空名/代码本身都返回 `None`。
+
+    `XD`/`XR`/`DR` 前缀只在前夜除权当天出现，而且带前缀时行情源会把名字
+    截断（`XD皖新传`，真名 `皖新传媒`）——写进库就是永久污染。生产实测
+    （2026-12-13）：11-10 的全量回填就这么存下了 6 只。
+    """
+    clean = (name or "").strip()
+    if len(clean) < 2 or clean.startswith(("XD", "XR", "DR")):
+        return None
+    return clean
+
+
+def _sync_name(conn, code: str, name: str) -> bool:
+    """收盘刷新 `stock_meta.name`，返回是否真的改了。
+
+    **名称只由全量回填刷新**的旧口径（最后一次 2026-11-10）会让改名、摘帽
+    一直停在旧名：生产实测国投中鲁→国投电子、松发股份→恒力重工、
+    大千生态→灵动股份、`*ST春天`→青海春天 都没反映。而 `name` 是推送标题、
+    板块页成员、盘后补答「按名称找代码」的输入，不只是展示。
+    """
+    clean = _clean_quote_name(name)
+    if clean is None or clean == code:
+        return False
+    cur = conn.execute(
+        "UPDATE stock_meta SET name = ? WHERE code = ? AND name IS NOT ?",
+        (clean, code, clean))
+    return bool(cur.rowcount)
+
+
 def _sync_status(conn, code: str, name: str, today: int, prev_day: int | None) -> None:
     """名称前缀变化时关旧区间、开新区间（决定 #8：首次部署写 `19900101`）。"""
     status = st_status_of(name)
@@ -962,6 +1208,22 @@ def _fetch_gap_bars(reg, code: str, now: datetime):
     # 只写今天之前的 bar（kline_daily 会带今天盘中那根，会把刚验收的收盘覆盖成 14:00 的值）；
     # 只写主源的 bar（新浪日线只用于校验，不落 daily_bars）。
     return [b for b in bars if b.date < today and (used == "tencent" or b.source == "tencent")]
+
+
+def _gap_repaired(conn, code: str) -> bool:
+    """该股的缺口标记是否已经失效（`missing_through` 当天有 bar，或那天停牌）。
+
+    **只读**，与 `_clear_gap` 的判据同源，但把"该不该清"的判断单独提出来：
+    原来只能靠"本遍刚好又补了一次 T-1"触发清理，标记一旦建立就没有出口。
+    """
+    row = conn.execute(
+        "SELECT missing_through FROM gap_pending WHERE code = ?", (code,)).fetchone()
+    if row is None:
+        return False                         # 没有标记，不用清
+    through = int(row[0])
+    if _has_bar_on(conn, code, through):
+        return True
+    return bool(_suspended_on(conn, code, through))
 
 
 def _has_bar_on(conn, code: str, day: int) -> bool:

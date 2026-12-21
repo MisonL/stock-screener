@@ -121,6 +121,38 @@ PRIVATE_NETS = [ipaddress.ip_network(n) for n in (
 )]
 
 
+#: **已经公开、再报也收不回来的私网地址**（逐个 IP 精确匹配）。
+#:
+#: 2026-12-11：CI 的「扫描全部历史」报 `172.16.81.4`。那是部署目标 VM 的
+#: 内网地址，2026-11 起就躺在已经推到 GitHub 的提交里（78b0167 / ec380df），
+#: 扫描一上线历史扫描就必红，v0.2.182 起连累整条 main 门禁。
+#:
+#: 处理成"重写历史"是错的：GitHub 上已公开的内容收不回来（别人的克隆、
+#: fork、缓存都还在），重写只会让所有本地克隆失效，代价远大于收益。
+#: 它又是 RFC1918 地址而非凭据，公网连不到；泄漏的真实性止于"内网拓扑露了
+#: 一角"，这一点在它进公开提交那天就已经发生。
+#:
+#: 边界刻意收得很窄：
+#:   · 只按**精确 IP** 放行，不做网段豁免——放行整个 172.16 网段等于把整片
+#:     内网变成盲区，以后真把生产库地址写进代码也不会响；
+#:   · 不按文件/行号放行——位置会漂移；
+#:   · **新出现的私网地址一律照报**。要加条目，必须在这里写清它为什么
+#:     已经公开、以及为什么不能改。
+_ALLOWED_PRIVATE_IPS = frozenset({
+    "172.16.81.4",   # 部署目标 VM；已随 78b0167/ec380df 公开，见上
+    # 2026-12-11：`git log --all` 还会扫到**远端未合并分支**上的历史（cf34aec /
+    # 4be4441 的 trusted-proxy 测试与说明）。这四个是测试/文档里的样本地址
+    # （`SS_TRUSTED_PROXIES` 用 docker 默认网段做例子），随分支公开在 GitHub 上，
+    # 同样收不回来；它们不是我们的基础设施地址。分支后来的提交已经把它们改掉，
+    # 但历史 diff 里还在。**仍然逐个精确匹配**——尤其 10.0.0.7 这种完全可能是
+    # 真实内网地址的值，只放这一个字符串，不放 10/8 网段。
+    "172.20.0.3",
+    "172.20.0.0",
+    "172.18.0.5",
+    "10.0.0.7",
+})
+
+
 #: 整行出现这些就按**代码**处理，不走「密钥名赋值」规则。
 #:
 #: Codex 评审指出：靠"值里有没有数字/括号"区分代码与配置，既漏
@@ -230,7 +262,23 @@ _SAMPLE_LINES = frozenset((
 
 
 def _line_hash(s: str) -> str:
-    return hashlib.sha256(s.strip().encode("utf-8")).hexdigest()
+    # 用 surrogateescape 回编码：调用方偶尔会拿到二进制行（见 `_is_binary`），
+    # 严格 utf-8 会抛 UnicodeEncodeError。文本行的结果与严格模式一致。
+    return hashlib.sha256(s.strip().encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _is_binary(line: str) -> bool:
+    """非文本行直接跳过。
+
+    CI 的写法是 `git ls-files -z | xargs -0 cat | python3 scripts/scan_secrets.py`，
+    **所有文件（含 PNG/JPEG）共用一个 stdin**。Python 用 surrogateescape 解码，
+    非法字节变成孤立代理项（U+D800–U+DFFF）。这些行既不可能藏着可读密钥，
+    又会让严格 utf-8 编码抛 `UnicodeEncodeError`——2026-12-16 第一张 README
+    截图入库时，整个门禁在以 traceback 报红（v0.2.244 实测）。
+    """
+    if "\x00" in line:
+        return True
+    return any("\ud800" <= ch <= "\udfff" for ch in line)
 
 
 def _is_sample(line: str) -> bool:
@@ -260,6 +308,8 @@ def _is_sample(line: str) -> bool:
 
 def find(line: str) -> list[str]:
     """返回这一行里命中的问题描述；空列表表示干净。"""
+    if _is_binary(line):
+        return []
     if _is_sample(line):
         return []
     hits = []
@@ -285,6 +335,8 @@ def find(line: str) -> list[str]:
         except ValueError:
             continue                     # 版本号如 10.4.3 会在这里被拒
         if any(ip in net for net in PRIVATE_NETS):
+            if str(ip) in _ALLOWED_PRIVATE_IPS:
+                continue                 # 已公开的地址，见 _ALLOWED_PRIVATE_IPS
             hits.append(f"私网地址 {ip}")
     return hits
 

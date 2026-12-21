@@ -154,9 +154,57 @@ def build_pool(conn, cfg, market: str, as_of: int) -> PoolReport:
     ranked.sort(key=lambda item: (-item["score"].score, item["code"]))
     top = ranked[: int(u.pool_top_n)]
     _write_pool(conn, market, as_of, top)
+    # 留痕今天的**候选数**（未截断），供后续按同口径比较（见下方 `hist` 的说明）
+    with conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+            (f"pool.candidates.{market}.{as_of}", str(len(ranked))))
 
     alerts: list[str] = []
-    if len(ranked) < int(u.pool_alert_min):
+    # **`pool_low` 要按"相对自己最近的水平"判，不能用一个写死的绝对数**
+    # （v0.2.198）。生产实测：2026-11-10~11-18 的 `cn_main` 常态是 83~100 只，
+    # 11-23 之后稳定在 24~32 只——`pool_alert_min: 30` 于是**天天报警**。
+    # 数据是真的（`daily_bars` 5575 根、`amount` 全非空、`stock_stats` 当日刷新、
+    # 站点配置与仓库逐字节一致），变的是行情：紧箱体的票本来就少了。
+    # 天天喊 P1 的后果是不再有人看它，真正塌到个位数那天也被无视。
+    #
+    # 新判据：**低于自身近 20 个交易日中位数的一半**才算异常，
+    # 或跌破绝对地板（真崩了）。两个条件任意一个成立就报。
+    # **历史必须是同口径的 `candidates`**（v0.2.198，评审指出）：`pool` 表里存的是
+    # `size = min(candidates, pool_top_n)`，一旦历史某天候选超过 100 就被夹到 100。
+    # 拿它跟今天的 `candidates` 比，会把"候选 200 → 今天 60"这种真塌方静默放过
+    # （60 不小于 100 的一半）。所以每天把 `candidates` 单独记进 `job_state`，
+    # 用同口径算中位数；早期没有记录时才退回用入库行数（口径不完美但可接受）。
+    hist: list[int] = []
+    today_key = f"pool.candidates.{market}.{as_of}"
+    for r in conn.execute(
+            "SELECT name, value FROM job_state"
+            " WHERE name LIKE ? AND name <> ? ORDER BY name DESC LIMIT 20",
+            (f"pool.candidates.{market}.%", today_key)):
+        if str(r[1]).isdigit():
+            hist.append(int(r[1]))
+    # **样本不足时回退到 `pool` 表的历史**（v0.2.206，自己埋的坑）：
+    # `pool.candidates.*` 是 v0.2.201 才开始写的，刚上线时只有 1~2 个样本，
+    # 拿两天的中位数去判"腰斩"，只会把噪声当信号。
+    # `pool` 表每天的行数在候选 ≤ `pool_top_n`（100）时与 candidates 同值，
+    # 少数候选超过 100 的日子会被截断——截断方向是**低估中位数**，
+    # 也就是更不容易报，属于安全的一侧。
+    if len(hist) < _MIN_HISTORY_FOR_MEDIAN:
+        hist = [r[0] for r in conn.execute(
+            "SELECT cnt FROM (SELECT trade_date, count(*) cnt FROM pool"
+            " WHERE market = ? AND trade_date < ? GROUP BY trade_date"
+            " ORDER BY trade_date DESC LIMIT 20)", (market, as_of))]
+    median = sorted(hist)[len(hist) // 2] if hist else None
+    # 两个条件任一成立就报：
+    #   ① **不到自身近 20 日中位数的一半**（相对塌方，主判据，与市场大小无关）
+    #   ② **跌破绝对地板**（真·没票了）
+    #
+    # **地板必须小且与规模无关**（v0.2.201）：原来写 10，而 `cn_star` 常态只有
+    # 5~8 只、`cn_gem` 常在 10 以下——地板比常态还高，等于三个市场里两个天天报。
+    # 生产实测 12-02、12-03 各报一次，正是 `cn_star`（7 只）撞地板。
+    # 地板的作用只是兜住"中位数本身不可信"（首跑/历史被清）的极端情形，
+    # 任何市场都至少能出几只，所以 3 是安全的。
+    if len(ranked) < int(u.pool_alert_min) or (median is not None and len(ranked) < median * 0.5):
         alerts.append("pool_low")
     if len(ranked) > int(u.pool_overflow):
         alerts.append("pool_overflow")
@@ -298,6 +346,11 @@ def _reject_stage(key: str) -> str:
     其余沿用因子链自己的阶段名（`box` / `decline` / `B8` / `B4` / `A`）。
     """
     return "filter" if key in ("exright", "box_amount") else key
+
+
+#: 算中位数至少要几个样本。少于这个数就用 `pool` 表的历史兜底——
+#: 两天的中位数不是中位数，是"其中一天"。
+_MIN_HISTORY_FOR_MEDIAN = 5
 
 
 def _write_pool(conn, market, as_of, top) -> None:

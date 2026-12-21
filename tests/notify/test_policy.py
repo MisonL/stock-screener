@@ -150,3 +150,89 @@ def test_all_production_calls_pass_explicit_day():
             if not has_day:
                 offenders.append(f"{path}:{node.lineno} {name}()")
     assert offenders == [], f"这些调用没显式传 day：{offenders}"
+
+
+# ---- 上午封顶只有一份算法（v0.2.230） ---------------------------------------
+# `agent/main.py::_morning_cap` 与 `agent/push.py::agent_note` 原来各写一遍
+# "缺键 → 一半多一点、0 → 不预留、读失败 → 退回总量"。上下文要显示"今天最多还能
+# 兑现几条回访"就必须用同一个数，否则会出现"告诉模型还能排、push 侧把它丢掉"。
+
+def _agent_cfg(**kw):
+    from types import SimpleNamespace
+    return SimpleNamespace(**kw)
+
+
+def test_morning_cap_missing_key_defaults_to_half_plus_one():
+    from notify.policy import channel_b_morning_cap
+
+    assert channel_b_morning_cap(_agent_cfg(), 15) == 8
+
+
+def test_morning_cap_zero_means_no_reserve():
+    from notify.policy import channel_b_morning_cap
+
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=0), 15) == 15
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=-3), 15) == 15
+
+
+def test_morning_cap_never_exceeds_total():
+    from notify.policy import channel_b_morning_cap
+
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=99), 15) == 15
+
+
+def test_morning_cap_unreadable_falls_back_to_total():
+    """`None` / 文本这类坏值是"读失败"，退回总量：宁可多发，不能把盯盘关掉。"""
+    from notify.policy import channel_b_morning_cap
+
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap=None), 15) == 15
+    assert channel_b_morning_cap(_agent_cfg(channel_b_morning_cap="abc"), 15) == 15
+
+
+# ---- 13:00-14:00 午后开盘单独封顶（v0.2.242） --------------------------------
+
+def _agent(**kw):
+    from types import SimpleNamespace
+    return SimpleNamespace(**kw)
+
+
+def test_window_cap_three_buckets():
+    """上午 8 / 13:00-14:00 累计 11 / 14:00 后 15。"""
+    from notify.policy import channel_b_window_cap
+
+    cfg = _agent(channel_b_daily_cap=15, channel_b_morning_cap=8, channel_b_reopen_cap=3)
+    assert channel_b_window_cap(cfg, 15, 9) == 8
+    assert channel_b_window_cap(cfg, 15, 12) == 8
+    assert channel_b_window_cap(cfg, 15, 13) == 11
+    assert channel_b_window_cap(cfg, 15, 14) == 15
+    assert channel_b_window_cap(cfg, 15, 15) == 15
+
+
+def test_window_cap_defaults_when_keys_missing():
+    """站点 agent.yaml 可能还没有这两个键：缺键按默认（8 / +3）算。"""
+    from notify.policy import channel_b_window_cap
+
+    cfg = _agent(channel_b_daily_cap=15)
+    assert channel_b_window_cap(cfg, 15, 10) == 8
+    assert channel_b_window_cap(cfg, 15, 13) == 11
+
+
+def test_reopen_zero_means_no_reopen_reserve():
+    """显式 0 = 不为尾盘预留（运维的选择），13:00 后即可用完 15 条。"""
+    from notify.policy import channel_b_window_cap
+
+    assert channel_b_window_cap(_agent(channel_b_reopen_cap=0), 15, 13) == 15
+
+
+def test_reopen_bad_value_falls_back_to_default():
+    from notify.policy import channel_b_window_cap
+
+    assert channel_b_window_cap(_agent(channel_b_reopen_cap="x"), 15, 13) == 11
+
+
+def test_window_cap_never_exceeds_total():
+    """配得比总量还大也不许突破日上限。"""
+    from notify.policy import channel_b_window_cap
+
+    cfg = _agent(channel_b_morning_cap=8, channel_b_reopen_cap=99)
+    assert channel_b_window_cap(cfg, 10, 13) == 10

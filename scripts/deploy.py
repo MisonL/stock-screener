@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 import re
 import select
@@ -30,7 +31,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,21 +67,72 @@ PRESERVE_ON_TARGET = (
     # 需要按 `_config_drift()` 的提示手工同步——这是有意的：
     # 站点配置属于运维，不该被程序覆盖。
     "config/agent.yaml",
+    # **`strategy.yaml` 与 `markets.yaml` 也必须保留**（v0.2.164，多代理审查发现）：
+    # RUNBOOK §10.1 明确要求运维在站点上调 `strategy.yaml` 的 `salience_min` / 因子
+    # 权重做 shadow 标定，`core/config.py` 也声明阈值住在 YAML 里。但这两个文件
+    # 原来**不在保留名单**，而部署是先 `tar` 全量解压、再恢复保留项——于是每次升级
+    # 都会把站点标定值悄悄换回仓库默认，日志还只说"保留了 4 个配置"，不提这件事。
+    "config/strategy.yaml",
+    "config/markets.yaml",
 )
+
+
+#: 站点**本来就该不同**的键（运维自有值）。除此之外的任何差异都会在部署时报出来。
+#:
+#: 用白名单而不是"逐个登记要检查的键"（v0.2.204）：登记制的漏法很实在——
+#: 仓库改了 `universe.pool_alert_min`，站点仍是旧值，而它不在登记表里，
+#: 于是部署一路绿灯、日志干净，修复在线上**完全没生效**，直到有人问
+#: "怎么修了还在报"才反查出来。白名单制下，新增的键默认就会被比较。
+_SITE_OWNED = {
+    "config/notify.yaml": {"public_host"},
+    # 站点的 LLM 地址/模型名/密钥环境变量名都属于运维，仓库里只是占位。
+    "config/llm.yaml": {"llm.base_url", "llm.model", "llm.api_key"},
+    # ntfy 服务自己的对外地址：仓库写 `example.com` 是有意的占位。
+    # **这一条是 v0.2.204 上线后第一次部署自己报出来的**——机制先把自己
+    # 的噪声抓了出来，否则每次部署都喊一句，人就学会无视它了。
+    "deploy/ntfy/server.yml": {"base-url"},
+}
+
+
+def _leaves(data, prefix: str = "") -> dict:
+    """把嵌套 dict 摊平成 `{点分路径: 值}`（只到标量/列表）。"""
+    out: dict = {}
+    for key, val in (data or {}).items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(val, dict):
+            out.update(_leaves(val, path))
+        else:
+            out[path] = val
+    return out
+
+
+def _is_site_owned(rel: str, path: str) -> bool:
+    owned = _SITE_OWNED.get(rel, set())
+    return any(path == p or path.startswith(p + ".") for p in owned)
 
 
 #: 保留在目标机上的配置里，这几个键**必须让运维看见差异**：
 #: 它们决定"会不会真的调 LLM、一天能烧多少"。仓库改了默认值、
 #: 站点还拿着旧值，就是本文件 `PRESERVE_ON_TARGET` 注释里那个反向故障。
 _DRIFT_KEYS = (
-    ("config/agent.yaml", "shadow_mode"),
-    ("config/llm.yaml", "agent:"),
+    # 点分路径，由 `config_drift_report` 解析后**逐键比值**（v0.2.186）。
+    # 原来只能写"键名字符串"、用 `grep -q` 判断存在与否——`budget: [300000, ...]`
+    # 和 `budget: [1500000, ...]` 都算"存在"，漂移检测因此完全空转。
+    ("config/agent.yaml", "attention.shadow_mode"),
     # v0.2.105：这三处从"死配置"变成了真生效，站点若还是旧值，
     # 行为会和仓库默认值不同 —— 必须让运维看见。
     # `max_tokens`：站点 800、仓库 1000（重写路径会被悄悄截断）。
-    ("config/llm.yaml", "max_tokens"),
+    ("config/llm.yaml", "llm.max_tokens"),
     # `p1_score`：站点 60、仓库 0（60 会把低分突破降级成 P2）。
     ("config/notify.yaml", "p1_score"),
+    # 预算：v0.2.71→v0.2.72 那次事故的原点，原来**根本不在清单里**。
+    ("config/llm.yaml", "llm.budget.agent"),
+    # `pool_alert_min`（v0.2.203）：它决定"每天报不报池子过小"，
+    # 而 `strategy.yaml` 是保留在站点的。实测：仓库从 30 改到 3，
+    # 站点仍是 30，于是"阈值已改成相对判据"这个修复**在线上完全没生效**——
+    # 12-03、12-04 照样每天报一次，日志和代码都看不出问题。
+    # 这类"代码改了、配置没到"的静默失效，必须在部署时就报出来。
+    ("config/strategy.yaml", "universe.pool_alert_min"),
     # `own_history_trim` **不加进来**：它现在是"应该不存在"的键，
     # 而 `_DRIFT_KEYS` 的判据是"键存在与否"，加进去会变成
     # 「删干净了反而报漂移」（实测就是这么报的）。
@@ -88,19 +140,120 @@ _DRIFT_KEYS = (
 
 
 def config_drift_script(target: str) -> str:
-    """生成远端"打印保留配置与仓库默认值差异"的脚本。
+    """生成远端"把保留配置原文吐回来"的脚本。
 
-    **只提示、不覆盖**：站点配置属于运维。但沉默会让人以为新默认值已经生效——
-    v0.2.71→v0.2.72 就是这样：仓库把预算改成 1500000，站点仍是 300000，
-    升级后正式模式打开、预算没跟上，当天 10:42 就打满。
+    **只读不写**：站点配置属于运维，程序绝不覆盖。
+
+    v0.2.186 之前这里只 `grep -q "<key>"`——**只判断键存不存在，从不比较值**。
+    于是它自己注释里承诺的那件事（"仓库改了默认值、站点还拿着旧值"）恰恰
+    检测不到：`budget: [300000, 50000]` 和 `budget: [1500000, 700000]` 都算
+    "键存在"，一声不吭。v0.2.71→v0.2.72 那次事故（仓库把预算改成 1500000、
+    站点仍是 300000、当天 10:42 打满）如果重演，这个检查依然会静默通过。
+    现在把文件原文取回本地，用 YAML 解析后**逐键比值**。
     """
     lines = ["set -e", f"cd {target}"]
-    for rel, key in _DRIFT_KEYS:
-        # 仓库版本先备份成 .new，再与站点版本对比；一致就不吭声
+    seen = []
+    for rel in list(PRESERVE_ON_TARGET) + [r for r, _ in _DRIFT_KEYS]:
+        if rel in seen:
+            continue
+        seen.append(rel)
+        # `cat` 而不是 `grep`：值的比较需要完整结构（列表/嵌套），
+        # 只取一行会把 `budget: [a, b]` 这种写法和多行写法看成不同东西。
         lines.append(f'if test -f "{rel}"; then')
-        lines.append(f'  if ! grep -q "{key}" "{rel}" ; then echo "[配置漂移] {rel} 里没有 {key}"; fi')
+        lines.append(f'  echo "@@FILE {rel}"; cat "{rel}"')
         lines.append("fi")
     return "\n".join(lines)
+
+
+def _dig(data, path: str):
+    """按点分路径取值；取不到返回 `_MISSING`。"""
+    cur = data
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return _MISSING
+        cur = cur[part]
+    return cur
+
+
+_MISSING = object()
+
+
+def config_drift_report(raw: str) -> str:
+    """把远端吐回来的配置原文与仓库默认值逐键比较，返回要打印的提示。
+
+    **失败一律不抛**：这是提示，不是门禁。解析不了的键就跳过并说一句，
+    绝不能让一个提示模块把已经成功的部署翻成失败。
+    """
+    import yaml
+
+    files: dict[str, str] = {}
+    cur_name = None
+    buf: list[str] = []
+    for line in raw.splitlines():
+        if line.startswith("@@FILE "):
+            if cur_name is not None:
+                files[cur_name] = "\n".join(buf)
+            cur_name = line[len("@@FILE "):].strip()
+            buf = []
+        elif cur_name is not None:
+            buf.append(line)
+    if cur_name is not None:
+        files[cur_name] = "\n".join(buf)
+
+    out: list[str] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for rel, path in _DRIFT_KEYS:
+        if rel not in files:
+            out.append(f"[配置漂移] {rel}：站点上不存在，新默认值不会生效")
+            continue
+        try:
+            site = yaml.safe_load(files[rel]) or {}
+        except Exception as exc:                       # noqa: BLE001 —— 提示模块不抛
+            out.append(f"[配置漂移] {rel}：站点文件解析失败（{exc}），无法核对")
+            continue
+        try:
+            repo_raw = (ROOT / rel).read_text(encoding="utf-8")
+            repo = yaml.safe_load(repo_raw) or {}
+        except Exception as exc:                       # noqa: BLE001
+            # **读不到仓库默认值也要说**（v0.2.189，codex 评审）：原来静默 `continue`，
+            # 于是"没法比较"和"没有差异"在输出上完全一样——正是这个模块
+            # 要防的那种"看起来没问题"。
+            out.append(f"[配置漂移] {rel}：读不到仓库默认值（{exc}），无法核对 {path}")
+            continue
+        want, got = _dig(repo, path), _dig(site, path)
+        if want is _MISSING and got is _MISSING:
+            continue
+        if want != got:
+            shown_want = "<仓库无此键>" if want is _MISSING else repr(want)
+            shown_got = "<站点无此键>" if got is _MISSING else repr(got)
+            out.append(f"[配置漂移] {rel} · {path}：仓库默认 {shown_want}"
+                       f"，站点实际 {shown_got}（站点值优先，如需跟进请手工同步）")
+            seen_keys.add((rel, path))
+
+    # **再把五个保留文件整份比一遍**（v0.2.204）：登记表只能覆盖"想到的键"，
+    # 而真正会漏的恰恰是"改的时候没想到要登记"的那个。白名单之外的差异一律报。
+    for rel in PRESERVE_ON_TARGET:
+        if rel not in files:
+            continue
+        try:
+            site = yaml.safe_load(files[rel]) or {}
+            repo = yaml.safe_load((ROOT / rel).read_text(encoding="utf-8")) or {}
+        except Exception as exc:                       # noqa: BLE001 —— 提示模块不抛
+            out.append(f"[配置漂移] {rel}：解析失败（{exc}），本文件未能整份核对")
+            continue
+        repo_l, site_l = _leaves(repo), _leaves(site)
+        for path in sorted(set(repo_l) | set(site_l)):
+            if (rel, path) in seen_keys or _is_site_owned(rel, path):
+                continue
+            want = repo_l.get(path, _MISSING)
+            got = site_l.get(path, _MISSING)
+            if want == got:
+                continue
+            shown_want = "<仓库无此键>" if want is _MISSING else repr(want)
+            shown_got = "<站点无此键>" if got is _MISSING else repr(got)
+            out.append(f"[配置漂移] {rel} · {path}：仓库默认 {shown_want}"
+                       f"，站点实际 {shown_got}（站点值优先，如需跟进请手工同步）")
+    return "\n".join(out)
 
 
 def _git(*args: str, capture: bool = True) -> str:
@@ -302,7 +455,18 @@ for c in $SVC; do
  #而一次都没执行，pending会停在0——等于「没等过就判通过」。
  st=$(docker ps -a --format '{{{{.Names}}}}|{{{{.Status}}}}' | grep -E "^$c\\|" | head -1)
  case "$st" in
- *health:*) echo "SS_VERIFY=FAIL:健康检查未通过 $st"; exit 0 ;;
+ # **`health: starting` 不是失败**（v0.2.186，审查发现）：它只表示"还在
+ # start_period 里、首次 healthcheck 尚未通过"。jobs 的 start_period 是
+ # 300 秒（DB 迁移 + 首次快照），而默认预算 settle20 + wait90 = 110 秒
+ # ——按原来的写法，一个**完全健康、只是还没跑完冷启动**的新版本会被判
+ # FAIL 并自动回滚。那是最坏的一种"部署成功却退回旧版本"。
+ #
+ # 这里区分成两件事：
+ #   · `(unhealthy)` / Restarting / Exited → 真失败，照旧 FAIL（走回滚）
+ #   · `(health: starting)` → 还没结论，报 UNKNOWN（**不自动回滚**，
+ #     由人看一眼；回滚一个正在启动的版本风险更高）
+ *unhealthy*) echo "SS_VERIFY=FAIL:健康检查未通过 $st"; exit 0 ;;
+ *health:*) echo "SS_VERIFY=UNKNOWN:仍在启动（${{st}}），未取得结论前的等待已用尽"; exit 0 ;;
  esac
 done
 
@@ -348,7 +512,22 @@ def compose_cmd() -> str:
 
 
 def rollback(host: str, target: str, services: str) -> tuple[bool, str]:
-    """回退到 `stock-screener:rollback`；返回 (是否成功,原因码)。"""
+    """回退到 `stock-screener:rollback`；返回 (是否成功,原因码)。
+
+    **回滚也会 `--force-recreate`，所以同样会打断 EOD/备份**（v0.2.193，评审指出：
+    闸只装在正向路径上，验收等 320 秒后失败则正好可能落进窗口）。
+    但这里**刻意不去拦**：新版本已经判定不可用，让一个有问题的版本继续跑，
+    比打断一次 EOD 更糟。代价是可控的——`startup_recovery` 会在下次启动时补跑
+    缺失的 EOD，`backup_catch_up` 也会补备份。所以只**大声提醒**，不阻塞。
+    """
+    try:
+        reason = in_blocked_window(_sh_now())
+    except Exception:                                # noqa: BLE001 —— 只是提醒，读不出来就算了
+        reason = None
+    if reason:
+        print(f"**注意**：正在「{reason}」窗口内回滚，重启会打断它。"
+              "已判定新版本不可用，仍继续回滚；被中断的任务由 "
+              "startup_recovery / backup_catch_up 补跑。")
     compose = compose_cmd()
     body = (
      "set -u; cd " + target + " || { echo SS_ROLLBACK=BAD_TARGET; exit 0; }; "
@@ -398,6 +577,33 @@ def verify_deployment(host: str, services: str, wait_s: int,
 #: **"根本没验成"**——两者必须分开，前者是 UNKNOWN（退出 3、不回滚），
 #: 后者若落到 FAIL 就会去回滚一个健康的新版本。
 CAPTURE_FAILED = "\x00SS_CAPTURE_FAILED\x00"
+
+
+def _retreat_latest_to_rollback(host: str) -> str:
+    """把**未验收**的 `latest` 挪走，`latest` 复位到构建前的回滚点。
+
+    v0.2.208（审查发现）：`compose build api` 一成功，`stock-screener:latest`
+    就指向了新镜像，而容器还跑着旧镜像。此刻若因窗口中止（或任何原因）
+    不再执行 `up`，`latest` 上挂着的就是**从未验收过**的版本——
+    任何人一次 `compose up -d`（手工、RUNBOOK 里、别的脚本）都会把它
+    直接带上线，且不经过健康检查与版本验收。
+
+    新镜像转存 `:pending`（保留层缓存，重试仍然快），`latest` 复位到
+    `:rollback`（构建前打的回滚点）。没有回滚点时如实报告，不假装复位成功。
+    """
+    cmd = (
+        "if docker image inspect stock-screener:latest >/dev/null 2>&1; then "
+        "docker tag stock-screener:latest stock-screener:pending 2>/dev/null; fi; "
+        "if docker image inspect stock-screener:rollback >/dev/null 2>&1; then "
+        "docker tag stock-screener:rollback stock-screener:latest && "
+        "echo SS_RETREATED=OK; else echo SS_RETREATED=NO_ROLLBACK; fi"
+    )
+    out = _capture(["ssh", "-o", "BatchMode=yes", host, cmd])
+    if "SS_RETREATED=OK" in out:
+        return "OK"
+    if "SS_RETREATED=NO_ROLLBACK" in out:
+        return "NO_ROLLBACK"
+    return "FAIL"
 
 
 def _capture(cmd: list[str]) -> str:
@@ -657,19 +863,18 @@ def prune_old_images(host: str) -> str | None:
     return str(n)
 
 
-#: 磁盘越过这个百分比才回收构建缓存。**平时不主动清**：
-#: 清掉缓存只是让下次构建变慢，没坏处但也没好处——只在真有压力时动手。
+#: **构建缓存回收线**：磁盘越过它，验收通过后跑一次 `docker builder prune -f`。
 #:
-#: **不能定得比稳态水位低**：本机常年 85~90%，定 80 等于每次部署都去清
-#: 同机 WeKnora/selfhost/langbot 的缓存（构建缓存无法按项目筛）。
+#: 75% 与 `jobs/cleanup.py` 的 P2 磁盘水位一致：告警说"磁盘高了"的时候，
+#: 下一次部署就顺手把可回收的那部分收掉，而不是只告警不动手。
+#: 构建缓存无法按项目筛，动它会牵连同机 WeKnora/selfhost/langbot——
+#: 所以 75% 以下一律不碰。
 #:
-#: **更不能随便清**：清缓存会连带删掉本项目的 pip/npm/vite 层，下次
-#: 部署就得完整重跑（`pip install pandas/numpy/TA-Lib` + 两次 `npm ci` +
-#: `vite build`）——这是**满核几分钟**的 CPU 尖峰。这台机器的痛点是
-#: 负载（曾实测 ssh 卡住、healthz 530），不是磁盘写满（常年还有 10G）。
-#: **用 CPU 换磁盘是换错方向**。所以阈值定在 95——真正逼近写满、
-#: 不回收就要出事时才动，而不是每次发版都付重建代价。
-DISK_RECLAIM_PCT = 95.0
+#: 这里原本还有第二档（95% 紧急档）和 `CACHE_KEEP_GB(20)` /
+#: `CACHE_KEEP_GB_EMERGENCY(5)` 两个"封顶值"，靠 `--keep-storage` 实现。
+#: **2026-12-18 实测该参数在本机 docker 上已失效**（见 `prune_build_cache`），
+#: 两档差别随之失去意义，一并去掉。
+DISK_CACHE_CAP_PCT = 75.0
 
 
 #: **不能部署的时间窗口（本地时间）**。`up -d --force-recreate` 会同时重启
@@ -682,11 +887,24 @@ DISK_RECLAIM_PCT = 95.0
 #: 现在 jobs 有了 `stop_grace_period: 180s`（能等 EOD/备份做完），
 #: 但备份本身要 8 分钟，超过 180s 仍会被杀。所以在源头挡住：
 #: 真要在这个窗口部署，显式加 `--force-window`。
+#: **必须与 `jobs/main.py` 的 CronTrigger 一致**，包括 `day_of_week`。
+#:
+#: 原来这三条只有时间、不看星期：`eod`(15:05) / `archive`(15:30) / `cleanup`(16:00)
+#: 全是 `day_of_week="mon-fri"`，周末根本不会跑，闸却照样拦——周日想发个版得
+#: 人工看一圈 cron 再 `--force-window`。那种"明明没任务却被挡住"的闸，用久了
+#: 就会被人无条件加 `--force-window`，等于把闸废掉。
+#:
+#: 只有 `backup`（23:30）是 CronTrigger 没带 day_of_week，**每天跑**，
+#: 所以那个窗口周末也照样生效。
 DEPLOY_BLOCK_WINDOWS = (
-    # (起, 止, 原因)
-    ((15, 0), (15, 40), "EOD 写库（约 3 分钟）+ archive 归档（15:30）"),
-    ((23, 25), (23, 50), "每日备份（23:30 起，约 8 分钟，含 integrity_check）"),
-    ((8, 35), (9, 10), "开盘前补跑 EOD / 除权刷新 / 自检（08:40~09:00）"),
+    # (起, 止, 原因, 只在工作日)
+    ((15, 0), (15, 40), "EOD 写库（约 3 分钟）+ archive 归档（15:30）", True),
+    ((15, 58), (16, 8), "每日清理（16:00，写 6 张表 + PRAGMA optimize）", True),
+    ((23, 25), (23, 50), "每日备份（23:30 起，约 8 分钟，含 integrity_check）", False),
+    # **这一段有每天跑的任务**：`westock_renew`(08:40/08:46) 与 `backup_health`(08:55)
+    # 的 CronTrigger 都**没有** `day_of_week`（续期必须每天跑，否则 token 会过期）。
+    # v0.2.168 把它整段标成"只在工作日"，周末放行 → 部署会打断每日续期/备份健康检查。
+    ((8, 35), (9, 10), "开盘前补跑 EOD / 自检 / 每日续期（08:40~09:00）", False),
 )
 
 
@@ -928,19 +1146,95 @@ SH_TZ = "Asia/Shanghai"
 
 
 def _sh_now() -> datetime:
-    """上海时区的当前时间（naive，便于和窗口元组比较）。"""
+    """**本机**的上海时间（naive，便于和窗口元组比较）。"""
     from zoneinfo import ZoneInfo
 
     return datetime.now(ZoneInfo(SH_TZ)).replace(tzinfo=None)
 
 
+#: 窗口判定用的时钟来源。`True` 时才去问远端——单测里不该起 ssh。
+_USE_REMOTE_CLOCK = True
+
+
+def _remote_sh_now(host: str) -> datetime | None:
+    """读**目标机**的上海时间；读不到返回 `None`（调用方退回本机时钟）。
+
+    为什么不能用本机钟判窗口（v0.2.194，评审指出）：真正按时触发 EOD/备份的是
+    **远端容器**里的 `CronTrigger`。时区一致不等于钟一致——本机若快 3 分钟，
+    闸就晚 3 分钟关，正好是事故窗口的量级。判定时钟必须与任务执行时钟同源。
+
+    只读 `date`，不依赖远端是否有 python；用 `TZ=` 显式指定时区，
+    避免远端 `TZ` 环境变量与本机不同时算错。
+    """
+    if not _USE_REMOTE_CLOCK:
+        return None
+    try:
+        out = _capture(["ssh", "-o", "BatchMode=yes", host,
+                        "TZ=" + SH_TZ + " date +%Y-%m-%dT%H:%M:%S"]).strip()
+    except Exception:                              # noqa: BLE001 —— 读不到就退回本机
+        return None
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            return datetime.strptime(line, "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            continue
+    return None
+
+
+def _now_for_window(host: str | None) -> datetime:
+    """窗口判定用的"现在"：优先远端时钟；读不到退回本机并**说一声**。
+
+    静默退回是不行的：钟差正是这条防线要防的东西，退回本机却不提示，
+    就等于"看起来在防、其实没防"。
+    """
+    if host:
+        remote = _remote_sh_now(host)
+        if remote is not None:
+            skew = (remote - _sh_now()).total_seconds()
+            if abs(skew) >= 60:
+                print(f"**注意**：本机与目标机时钟相差 {skew:+.0f} 秒，"
+                      "窗口判定一律以目标机为准。")
+            return remote
+        print("**注意**：读不到目标机时钟，本次窗口判定退回本机时钟"
+              "（本机快/慢会直接影响判定）。")
+    return _sh_now()
+
+
+#: 退出码语义（值班照这张表判断要不要人工介入）：
+#:   0 = 验收通过
+#:   1 = **确认坏、已回滚**（去看回滚日志）
+#:   2 = **主动中止、容器一个都没动**（构建失败 / 构建后撞窗口）——不需要回滚
+EXIT_OK = 0
+EXIT_ROLLED_BACK = 1
+EXIT_ABORTED_UNTOUCHED = 2
+
+#: 构建通常要几分钟。入口检查时把"现在"**往后拨**这么多分钟再判——
+#: 即"如果 build 花 5 分钟，那时会不会已经进窗口了"。
+#: 平移"时刻"而不是拉长"窗口"：窗口长度是任务决定的，不该被部署脚本改动。
+DEPLOY_BUILD_LEAD_MIN = 5
+#: `_assert_not_in_window` 实际使用的提前量；入口用 5，build 后（只剩 up）改 0。
+_WINDOW_LEAD_MIN = DEPLOY_BUILD_LEAD_MIN
+
+
 def in_blocked_window(now: datetime) -> str | None:
     """`now`（**上海时间**）是否落在"不该部署"的窗口里；返回原因，否则 `None`。
 
-    调用方请用 `_sh_now()`，不要用 `datetime.now()`。
+    只认一个时刻。想预判"过 N 分钟后会不会进窗口"，传
+    `now + timedelta(minutes=N)` —— **不要**在这里加"窗口前移"的参数：
+    两种写法并存会让"窗口到底有多长"变得没人说得清。
+
+    **调用方请用 `_now_for_window(host)`**（远端钟优先），不要用 `datetime.now()`；
+    只有拿不到 host 的场景才退回 `_sh_now()`。
     """
     hm = (now.hour, now.minute)
-    for start, end, reason in DEPLOY_BLOCK_WINDOWS:
+    # 周六周日：`jobs` 里除每日备份外全部是 `day_of_week="mon-fri"`，盘也休市。
+    weekend = now.weekday() >= 5
+    for start, end, reason, weekdays_only in DEPLOY_BLOCK_WINDOWS:
+        if weekend and weekdays_only:
+            continue                       # 这个任务今天根本不跑，别拦
         # 支持跨零点（这里暂时没有，但写对边界更安全）
         if start <= end:
             if start <= hm < end:
@@ -982,23 +1276,27 @@ def host_disk_pct(host: str) -> float | None:
     return min(100.0, max(0.0, 100.0 * used / (used + avail)))
 
 
-def prune_build_cache(host: str, keep_gb: int = 5) -> str:
-    """把构建缓存**压到 `keep_gb` 以内**，返回 `docker` 报的回收量。
+def prune_build_cache(host: str) -> str:
+    """回收**未在用**的构建缓存，返回 `docker` 报的回收量。
+
+    **为什么是 `docker builder prune -f`（不带空间限制），不是 `--keep-storage N GB`**
+    （2026-12-18 生产实测）：本机 buildx 0.31.2 已把 `--keep-storage` 标为废弃
+    （提示改用 `--reserved-space`）；而且在缓存 28.28GB 时，
+    `--keep-storage 20GB`、`--reserved-space 20GB`、`--reserved-space 1GB`、
+    `--max-used-space 1GB`（连原始字节数也试了）**全部返回 `Total: 0B`**——
+    一个字节都收不回来；同一时刻不带限制的 `-f` 收回了 21.39GB
+    （28.28GB → 6.89GB，剩下的是共享/在用那些）。"压到 N GB 以内"这个语义
+    在本机没法实现，只能整体回收未在用部分。代价是下次构建会慢一点
+    （被删的层要重建）——所以只在磁盘越线时才调（见 `DISK_CACHE_CAP_PCT`）。
+
+    **为什么不用 `--filter until=72h`**：`until` 判的是**创建时间**，不是最后使用
+    时间。这台机器一天发十几次版，缓存几乎都是新的——实测返回 `Total: 0B`。
 
     **构建缓存无法按项目筛**（buildx 的缓存记录不带 compose 项目标签），
     所以这条会连带影响同机的 WeKnora / selfhost / langbot——代价只是它们
-    下次构建慢一点，不会中断任何正在跑的东西。正因如此，
-    **只在磁盘越线时才调**（见 `DISK_RECLAIM_PCT`）。
-
-    **为什么不用 `--filter until=72h`**：`until` 判的是**创建时间**，
-    不是最后使用时间。这台机器一天发十几次版，缓存几乎都是新的——
-    实测跑下来返回 `Total: 0B`，也就是**磁盘越线时它一个字节都收不回来**，
-    白跑一趟。`--keep-storage` 判的是总量，行为可预测：
-    跑完之后缓存上限就是 `keep_gb`，且由 docker 自己按最旧的先删。
+    下次构建慢一点，不会中断任何正在跑的东西。
     """
-    code = (
-     f"docker builder prune -f --keep-storage {keep_gb}GB 2>&1 | tail -1"
-     )
+    code = "docker builder prune -f 2>&1 | tail -1"
     out = _capture(["ssh", "-o", "BatchMode=yes", host, "bash -c " + _sh_quote(code)])
     return out.strip().splitlines()[-1] if out.strip() else ""
 
@@ -1017,14 +1315,17 @@ def _post_deploy_cleanup(host: str) -> None:
     elif pruned != "0":
         print(f"已清理 {pruned} 个本项目的旧镜像（悬空，不影响回滚）")
 
-    # **构建缓存无法按项目筛**，只在磁盘越线时才回收：平时清纯属自找麻烦。
+    # **构建缓存无法按项目筛**，只在磁盘有压力时才动：越过 75%（与 P2 磁盘告警
+    # 同一水位）就把未在用的缓存全部收掉。不再分"常规/紧急"两档——那两档靠
+    # `--keep-storage` 区分封顶值，而该参数在本机 buildx 上已失效（见
+    # `prune_build_cache` 的实测记录）。
     pct = host_disk_pct(host)
     if pct is None:
         print("警告：读不到目标机磁盘水位，跳过构建缓存回收")
         return
-    if pct < DISK_RECLAIM_PCT:
+    if pct < DISK_CACHE_CAP_PCT:
         return
-    print(f"目标机磁盘 {pct:.1f}%（>= {DISK_RECLAIM_PCT:.0f}%），回收构建缓存")
+    print(f"目标机磁盘 {pct:.1f}%（>= {DISK_CACHE_CAP_PCT:.0f}%），回收构建缓存")
     freed = prune_build_cache(host)
     # **只把 `Total:` 那行当回收量**：docker 挂了时最后一行是
     # `Cannot connect to the Docker daemon...`，直接打出来像"回收了这么多"。
@@ -1043,8 +1344,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="允许脏工作区（内容仍只取 HEAD）")
     ap.add_argument("--services", default="api jobs agent",
                     help="要 --force-recreate 的服务")
-    ap.add_argument("--verify-wait", type=int, default=90,
- help="部署后最多等多少秒让容器稳定")
+    # **默认必须覆盖 jobs 的 `start_period`**（v0.2.186，审查发现）：
+    # jobs 冷启动（DB 迁移 + 首次快照）最长 5 分钟，而原来默认 90 秒 +
+    # settle 20 秒 = 110 秒——一个健康的版本会在"首次 healthcheck 还没跑"时
+    # 就被判失败。现在 320 秒 > 300 秒，留 20 秒余量。
+    ap.add_argument("--verify-wait", type=int, default=320,
+ help="部署后最多等多少秒让容器稳定（要覆盖 jobs 的 start_period=300s）")
     ap.add_argument("--settle", type=int, default=20,
         help="验收前先无条件观察多少秒（让启动期异常暴露）")
     ap.add_argument("--skip-backup", action="store_true",
@@ -1065,7 +1370,15 @@ def main(argv: list[str] | None = None) -> int:
     # 会重启 jobs，而 EOD（约 3 分钟）、每日备份（约 8 分钟）正在写库/拷文件时
     # 被杀，代价是数据缺失。2026-11-24 就是这么丢了当晚备份。
     if not args.dry_run:
-        reason = in_blocked_window(_sh_now())
+        # **每次部署开头重置提前量**：上一轮若在 build 后把 `_WINDOW_LEAD_MIN`
+        # 改成 0 就中止了，下次部署会带着 0 进来——等于悄悄取消构建预留，
+        # 直到重演一次"跨窗口部署"才会被发现。
+        global _WINDOW_LEAD_MIN
+        _WINDOW_LEAD_MIN = DEPLOY_BUILD_LEAD_MIN
+        # **用目标机的钟判**：真正按时触发 EOD/备份的是远端容器里的 CronTrigger，
+        # 本机快 3 分钟，闸就晚 3 分钟关（v0.2.194）。
+        reason = in_blocked_window(
+            _now_for_window(args.host) + timedelta(minutes=_WINDOW_LEAD_MIN))
         if reason is not None:
             if not args.force_window:
                 print(f"**拒绝部署**：现在是「{reason}」窗口，重启 jobs 会打断它。")
@@ -1120,7 +1433,12 @@ def _assert_not_in_window(args, when: str) -> bool:
     """
     if args.dry_run or getattr(args, "force_window", False):
         return False
-    reason = in_blocked_window(_sh_now())
+    # **必须用目标机的钟**（v0.2.194，评审指出：入口改了、这道闸却没改）：
+    # 这才是 `up -d --force-recreate` 之前的**最后一道闸**，而真正按时触发
+    # EOD/备份的是远端容器里的 `CronTrigger`。本机快 3 分钟，闸就晚 3 分钟关。
+    # 平移"现在"而不是改函数签名：`in_blocked_window` 只认一个时刻。
+    reason = in_blocked_window(
+        _now_for_window(getattr(args, "host", None)) + timedelta(minutes=_WINDOW_LEAD_MIN))
     if reason is None:
         return False
     print(f"**中止部署（{when}）**：现在进入「{reason}」窗口，"
@@ -1232,7 +1550,20 @@ def _deploy_body(args, expected_version: str = "", sha: str = "",
                 print("**已中止部署**：不可逆迁移前没有备份，先修好备份再上线")
                 return 1
             print("--skip-backup已指定，继续（风险自担）")
-    snapshot_image(args.host, args.dir)
+    # **回滚点的状态必须处理**（v0.2.186，审查发现）：原来 `snapshot_image()`
+    # 的返回值被直接丢掉。建不起回滚点（`NONE`，比如首次部署、或上次的
+    # `.last_good_image` 指向已被 prune 的镜像而同名 latest 也不在）时，
+    # 程序一声不吭地继续，直到验收失败要回滚，才抛出"**回退失败**"——
+    # 那时既没有回滚点、也已经没有时间补救。
+    snapshot = snapshot_image(args.host, args.dir)
+    if snapshot == "MARKER":
+        print("回滚点：已用上次验收通过的镜像（.last_good_image）")
+    elif snapshot == "LATEST":
+        print("回滚点：已用当前 latest（注意：最近一次部署若未验收通过，它可能是坏版本）")
+    else:
+        print(f"**没有回滚点**（snapshot={snapshot}）：本次验收失败将无法自动回退。"
+              "数据侧仍有升级前备份可用；如需可回滚，请先确认远端存在 "
+              "stock-screener:latest 或可用的 .last_good_image。")
     # **构建前再查一次窗口**（Codex 两轮都点这条）：入口那次检查可能是在
     # 23:24 通过的，而构建要几分钟——真正 `up -d --force-recreate` 时已在
     # 备份窗口内，jobs 被重启，正在拷的 1.3GB 备份被杀（2026-11-24 事故重演）。
@@ -1240,12 +1571,47 @@ def _deploy_body(args, expected_version: str = "", sha: str = "",
         print("**中止部署（构建前）**：部署锁已丢失（持锁的 ssh 连接断了）。"
               "可能有另一个部署介入，继续下去会污染回滚点。容器未动。")
         return 1
-    if _assert_not_in_window(args, "重建前"):
-        return 1
+    # 入口那一次检查已经覆盖"现在能不能开始"；这里**不再重复**——
+    # 两次紧挨着的同类检查只会让"到底第几次查拦下的"变得说不清（v0.2.193）。
+    # 真正的第二道闸在 build **之后**，见下面。
+
+    # **build 与 up 必须分成两条 ssh 命令**（v0.2.193，代码评审发现的 P0）：
+    # 原来它们写在同一个 `body` 里、只发一次 ssh，于是"build 后检查"实际上
+    # 仍然发生在 build **之前**（两条闸只隔几微秒），事故路径原样保留。
+    # 拆开后，第三查才真的夹在 build 与 up 之间。
+    try:
+        _run(["ssh", "-o", "BatchMode=yes", args.host,
+         "bash -c " + _sh_quote(
+             f"set -o pipefail; cd {args.dir} && {compose}build api 2>&1 | tail -1")])
+    except SystemExit as exc:
+        # 构建失败：容器一个都没动，**不需要回滚**（回滚只会白重启一次旧版本，
+        # 还可能正好撞进危险窗口）。直接如实退出。
+        print(f"**构建失败**：{exc}（容器未动，无需回滚）")
+        return EXIT_ABORTED_UNTOUCHED
+
+    # **真正的 build 后检查**：此刻镜像已就绪，只差重启容器。
+    global _WINDOW_LEAD_MIN
+    _WINDOW_LEAD_MIN = 0                       # 只剩一条 `up`，不需要构建预留
+    if _assert_not_in_window(args, "重建前（build 后）"):
+        # **别把未验收的镜像留在 `latest` 上**：build 已覆盖 latest，容器却没动，
+        # 此时一次 `compose up -d` 就会把从未验收的版本带上线。
+        retreated = _retreat_latest_to_rollback(args.host)
+        if retreated == "OK":
+            print("**已中止**：镜像已构建（转存 `stock-screener:pending`），"
+                  "容器未重启，`latest` 已复位到上个验收版本；"
+                  "等窗口过去后重跑同一命令（层缓存还在，届时很快）。")
+        elif retreated == "NO_ROLLBACK":
+            print("**已中止**：镜像已构建（转存 `stock-screener:pending`），"
+                  "容器未重启。**没有可用于复位的回滚点**：`latest` 仍指向"
+                  "本次未验收的镜像，窗口过去前不要执行 `compose up -d`。")
+        else:
+            print("**警告**：中止后复位 `latest` 失败，它可能仍指向未验收镜像；"
+                  "窗口过去前不要执行 `compose up -d`。")
+        return 2                               # 见 EXIT_* 语义：不是"已回滚"
+
     body = (f"set -o pipefail; cd {args.dir} && "
-            f"{compose}build api 2>&1 | tail -1 && "
             f"{compose}up -d --force-recreate {args.services} 2>&1 | tail -3")
-    # **build/up失败也要回滚**（Codex两次评审都点）：原来 `_run`抛 SystemExit
+    # **up 失败要回滚**（Codex两次评审都点）：原来 `_run`抛 SystemExit
     #直接退出，比验收早一步，回滚只在验收分支里——`up`半途失败会留下
     #「一半旧一半新」且无人回退。
     try:
@@ -1276,7 +1642,9 @@ def _deploy_body(args, expected_version: str = "", sha: str = "",
     drift = _capture(["ssh", "-o", "BatchMode=yes", args.host,
                       "bash -c " + _sh_quote(config_drift_script(args.dir))])
     if drift and CAPTURE_FAILED not in drift:
-        print(drift.rstrip())
+        report = config_drift_report(drift)
+        if report:
+            print(report.rstrip())
     elif CAPTURE_FAILED in drift:
         print(f"（配置漂移提示取不到：{drift.split(CAPTURE_FAILED, 1)[1].strip()[:120]}，"
               "不影响本次部署）")

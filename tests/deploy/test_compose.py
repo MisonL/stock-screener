@@ -1,7 +1,9 @@
 import yaml
 
 REQUIRED = {"api", "jobs", "agent", "ntfy", "cloudflared"}
-MEM = {"api": "512m", "jobs": "1g", "agent": "512m", "ntfy": "64m", "cloudflared": "64m"}
+# ntfy 从 64m 提到 256m：生产实测常驻 44MiB/64MiB=69%，而它是唯一推送出口，
+# 再涨一点就 OOM、所有告警（含 P0）都发不出去（v0.2.177）。
+MEM = {"api": "512m", "jobs": "1g", "agent": "512m", "ntfy": "256m", "cloudflared": "64m"}
 
 
 def test_compose_rules():
@@ -273,3 +275,38 @@ def test_tunnel_example_config_forces_http2_not_quic():
     cfg = pathlib.Path("deploy/cf/config.yml.example").read_text(encoding="utf-8")
     assert "protocol: http2" in cfg, (
         "cf 示例配置没有指定 protocol: http2，新环境会踩 QUIC 卡死")
+
+
+def test_api_explicitly_trusts_loopback_for_login_bootstrap():
+    """api 必须显式打开 `SS_TRUST_LOOPBACK=1`，否则**没人能登录**（v0.2.209）。
+
+    这个项目没有口令表单：登录的唯一入口是 `/auth` 命中 loopback 时下发会话
+    Cookie，而生成一次性链接的 `/api/auth/start` 又要求已登录。代码里的默认值
+    是"不信任 loopback"（安全默认），所以 compose **必须**显式打开它。
+
+    少了这一条不会报错、不会崩，只会让所有人打不开站——这正是需要门禁的原因。
+    """
+    c = yaml.safe_load(open("deploy/docker-compose.yml"))
+    env = c["services"]["api"]["environment"]
+    assert env.get("SS_TRUST_LOOPBACK") == "1", (
+        "api 没有显式设置 SS_TRUST_LOOPBACK=1：/auth 会一律 403，"
+        "而 /api/auth/start 又需要已登录 —— 等于把所有人锁在门外"
+    )
+
+
+def test_backup_switch_is_explicit_in_compose():
+    """备份停用要写在 compose 里，不能只藏在代码默认值。
+
+    默认值关掉以后，运维看配置只会看到"没有 SS_BACKUP_ENABLED"，
+    无从判断是"忘了配"还是"故意停用"。显式写 `"0"` 加注释，
+    恢复也只是一行的事。
+    """
+    import yaml
+
+    c = yaml.safe_load(open("deploy/docker-compose.yml"))
+    env = c["services"]["jobs"]["environment"]
+    assert "SS_BACKUP_ENABLED" in env, "compose 里没显式写备份开关，看不出是停用还是漏配"
+    # v0.2.226 起必须是**插值**：硬编码 "0" 会覆盖宿主环境变量，文档承诺的
+    # `SS_BACKUP_ENABLED=1` 恢复路径实际无效。同时不设时必须仍是关闭。
+    value = str(env["SS_BACKUP_ENABLED"])
+    assert value == "${SS_BACKUP_ENABLED:-0}", f"恢复路径失效：{value}"

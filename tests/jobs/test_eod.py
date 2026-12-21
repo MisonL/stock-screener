@@ -7,6 +7,7 @@ from core.clock import FixedClock, TradingCalendar
 from core.datasource.westock import CorpAction
 from core.models import Quote
 from jobs.eod import (
+    name_quality_gap,
     refresh_actions,
     refresh_sector_members,
     refresh_suspensions,
@@ -373,7 +374,6 @@ def test_eod_reuses_fresh_market_snapshot(env):
     """
     import json
 
-    from jobs import eod as eod_mod
 
     # 造一份「今天、收盘后」的 market 缓存
     rows = []
@@ -1194,3 +1194,109 @@ def test_cursor_still_retries_a_missing_code_later(tmp_env):
         advance_actions_cursor(conn, codes, list(tail), start=tail[0])
 
     assert "sh600000" in starts, f"被跳过的票再也没被请求过：{starts}"
+
+
+def test_delisted_code_leaves_the_daily_universe(env):
+    """历史早于窗口 + 上游一直答 empty = 退市股，不再进每天的快照宇宙。
+
+    生产实测 `sz002731 萃华退`：最后一根 bar 停在 2026-11-12，仍每天占一个
+    请求、每天记一条 `snapshot_eod empty`。`stock_meta` 只增不减，所以这种
+    死票会一直累积。判据与兜底见 `core/universe.py`。
+    """
+    env.conn.execute(
+        "INSERT INTO fetch_log(code,purpose,n,status,ts)"
+        " VALUES ('sh600080','snapshot_eod',0,'empty','2026-10-01T15:05:00+08:00')")
+    env.conn.commit()
+
+    rep = _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+
+    assert rep.appended == 2, "退市股仍被当成正常代码抓取"
+    row = env.one("fetch_log", code="sh600080", purpose="snapshot_eod")
+    assert row["ts"] == "2026-10-01T15:05:00+08:00", "被排除的代码不该再被写 fetch_log"
+    assert env.count("daily_bars", code="sh600080", date=20261030) == 0
+
+
+# ---- 名称每天跟着行情刷新（v0.2.235） -------------------------------------
+
+def test_eod_refreshes_a_changed_name(env):
+    """改名/摘帽要在次日就反映到 `stock_meta.name`（上次全量回填是 11-10）。
+
+    生产实测：国投中鲁→国投电子、松发股份→恒力重工、大千生态→灵动股份、
+    `*ST春天`→青海春天，库里全是旧名；推送标题和盘后补答的按名找码都读这里。
+    """
+    env.reg_today.primary.set("sh600519", name="贵州茅台新")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台新"
+
+
+def test_eod_does_not_write_ex_dividend_prefixes(env):
+    """除权日行情名是 `XD贵州茅`（带前缀且被截断），写进库就是永久污染。
+
+    生产实测：11-10 的全量回填把 6 只票存成了 `XD皖新传`/`XR伯特利` 这样。
+    """
+    env.reg_today.primary.set("sh600519", name="XD贵州茅")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+@pytest.mark.parametrize("bad", ["DR贵州茅", "XR贵州茅", ""])
+def test_eod_does_not_write_prefixes_or_empty(env, bad):
+    env.reg_today.primary.set("sh600519", name=bad)
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def test_eod_does_not_write_the_code_as_a_name(env):
+    env.reg_today.primary.set("sh600519", name="sh600519")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def test_eod_repairs_a_code_placeholder_name(env):
+    """库里现在是代码（缺口自愈抹掉的真名）→ 下一天的收盘刷新就该补回来。"""
+    env.conn.execute("UPDATE stock_meta SET name = 'sh600519' WHERE code = 'sh600519'")
+    env.conn.commit()
+    env.reg_today.primary.set("sh600519", name="贵州茅台")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def test_eod_does_not_write_placeholder_names(env):
+    """上游偶发给 `-`/单字符占位名，不能覆盖真名。"""
+    env.reg_today.primary.set("sh600519", name="-")
+    _run(env, env.reg_today, dt(2026, 10, 30, 15, 5))
+    assert env.one("stock_meta", code="sh600519")["name"] == "贵州茅台"
+
+
+def _bad_name(env, code, name):
+    env.conn.execute(
+        "INSERT OR REPLACE INTO stock_meta(code, name, market, industry, updated_at)"
+        " VALUES (?,?,'cn_main',NULL,'2026-12-14')", (code, name))
+
+
+def test_name_quality_gap_is_silent_below_threshold(env):
+    """少量坏名不报：上游偶发一条不该变成告警（阈值 5 是 2026-12-13 那次 15 只
+    与日常 0 之间的安全距离）。"""
+    for i in range(2):
+        _bad_name(env, f"sh60000{i}", f"sh60000{i}")
+    for i in range(2):
+        _bad_name(env, f"sz00000{i}", ("XD", "XR")[i] + "测试")
+    assert name_quality_gap(env.conn) is None
+
+
+def test_name_quality_gap_reports_degraded_names(env):
+    """生产实测 2026-12-13：15 只 name==code、6 只带 XD/XR 前缀，坏了几周
+    没人发现——推送标题、板块页、按名称找代码全部失效。"""
+    for i in range(3):
+        _bad_name(env, f"sh60000{i}", f"sh60000{i}")
+    for i in range(2):
+        _bad_name(env, f"sz00000{i}", "XD测试")
+    msg = name_quality_gap(env.conn)
+    assert msg is not None
+    assert "5 只" in msg and "sh600000" in msg, msg
+
+
+def test_name_quality_gap_ignores_healthy_names(env):
+    _bad_name(env, "sh600000", "浦发银行")
+    _bad_name(env, "sz000001", "平安银行")
+    assert name_quality_gap(env.conn) is None

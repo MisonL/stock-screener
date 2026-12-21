@@ -143,12 +143,47 @@ def _rebuild_one(conn, code: str) -> int:
     # 「中间补回一根」：raw 从 [28,30] 变成 [28,29,30] 时最大日仍是 30，缓存却认为无事发生，
     # 结果 raw 三行、adj 两行，整只票以 no_adj 被淘汰。
     raw_count = len(raw)
-    raw_sum = sum(d for d, *_ in raw)
+    # **指纹必须含价格**（v0.2.177，生产审查发现）：原来只用 `sum(日期)`，
+    # 于是"日期集合没变、但价格被修正"不会触发重建——缺口补拉/backfill 改写
+    # 某天的收盘价后，`daily_bars_adj` 永远停留在旧值。生产实测这种不一致有
+    # 300 行（`abs(adj.close - raw.close*factor) > 0.005`），最差一条差 17.49，
+    # 且 `factor=1.0` 却 `adj != raw`，自相矛盾。而 2288 只票共享同一份
+    # `raw_sum`（因为它们的交易日集合相同），足以说明这条指纹退化了。
+    #
+    # 用「日期和 + 收盘价整数分 + 成交量」做指纹：三者任一变化都重建。
+    # 取整到分是为了避开浮点累加的顺序误差（同集合不同顺序本该视为同一份数据）。
+    raw_sum = sum(d for d, *_ in raw) + sum(int(round(r[4] * 100)) for r in raw) \
+        + sum(int(r[5] or 0) for r in raw)
+    # **指纹不能是唯一权威**（v0.2.186）：指纹说"没变"只代表 raw 没变，
+    # 不代表 adj 表是完好的。`daily_bars_adj` 被删行、或上一次重建中途失败时，
+    # 指纹已经 upsert 成新值 → 这里直接早退 → **永远补不回来**。
+    # 加一道日期集合校验：一次索引查询换掉"永久缺行/多行"的风险。
+    # **只比行数不够**（v0.2.189，codex 评审发现）："缺一行 + 多一行"时行数相等，
+    # 但缺的那天永远补不回来、多出来的那天也永远删不掉（adj 里会留下一条幽灵 bar，
+    # 一直参与复权与箱体计算）。改成比**日期集合**，一次索引查询。
+    adj_dates = {r[0] for r in conn.execute(
+        "SELECT date FROM daily_bars_adj WHERE code = ?", (code,))}
+    raw_dates = {r[0] for r in raw}
+    # 多出来的行 = 上游已不存在的日期（幽灵 bar）。**必须删掉**，
+    # 否则它会一直参与复权与箱体计算。缺的行由下面的逐值比对补写。
+    extra_dates = adj_dates - raw_dates
     if (state is not None and state[0] == actions_hash and state[1] == raw_max
-            and state[2] == raw_count and state[3] == raw_sum):
-        return 0                                   # 什么都没变
+            and state[2] == raw_count and state[3] == raw_sum
+            and not extra_dates and adj_dates == raw_dates):
+        return 0                                   # 什么都没变，且日期集合完全一致
 
-    existing = {r[0] for r in conn.execute("SELECT date FROM daily_bars_adj WHERE code = ?", (code,))}
+    # **要比值，不能只比"日期是否存在"**（v0.2.186，审查发现）：原来
+    # `targets = [d for d in dates if d not in existing]`，只要 adj 里有这一行
+    # 就跳过——于是"日期集合没变、但上游把某天的价格修正了"永远不重写。
+    # 更糟的是紧接着指纹被 upsert 成新值，下一次连重建都不会触发，**永久锁死**。
+    # 生产实测这种不一致有 300 行（`abs(adj.close - raw.close*factor) > 0.005`）。
+    # 现在把已有的 OHLCV+factor 读出来逐行比对，只重写真正不一致的。
+    existing = {
+        r[0]: (r[1], r[2], r[3], r[4], r[5], r[6], r[7])
+        for r in conn.execute(
+            "SELECT date, open, high, low, close, volume, factor, vol_factor"
+            " FROM daily_bars_adj WHERE code = ?", (code,))
+    }
     same_actions = state is not None and state[0] == actions_hash
 
     dates = [r[0] for r in raw]
@@ -167,7 +202,16 @@ def _rebuild_one(conn, code: str) -> int:
             conn.execute("DELETE FROM daily_bars_adj WHERE code = ?", (code,))
             targets = dates
         else:
-            targets = [d for d in dates if d not in existing]
+            # **删幽灵行，但不要全量重建**（v0.2.189，codex 评审）：
+            # 增量分支原来只 INSERT 缺失日期，从不删除"上游已不存在"的那一行，
+            # adj 会留下幽灵 bar 参与复权/箱体计算。
+            # 但也不能一有差异就整只重写——`run_eod` 每天给 5500 只票各追加一根 bar，
+            # 日期集合必然变化，全量重建等于每天重写 800 万行。
+            if extra_dates:
+                conn.executemany(
+                    "DELETE FROM daily_bars_adj WHERE code = ? AND date = ?",
+                    [(code, d) for d in extra_dates])
+            targets = [d for d in dates if _adj_row_stale(existing.get(d), by_date[d], factors[d])]
         for d in targets:
             _, open_, high, low, close, volume = by_date[d]
             factor, vol_factor = factors[d]
@@ -185,6 +229,30 @@ def _rebuild_one(conn, code: str) -> int:
             (code, actions_hash, raw_max, raw_count, raw_sum, now),
         )
     return len(targets)
+
+
+#: 复权价比较容差。取 1e-6 相对量级：`INSERT OR REPLACE` 写进去的就是
+#: `raw * factor` 的结果，同一份输入重算必然逐位相同，只有跨进程/换算法才会
+#: 差到 1e-9 以上。用 1e-6 是为了不因浮点重排就整只重写。
+_ADJ_EPS = 1e-6
+
+
+def _adj_row_stale(row, raw_row, factor_pair) -> bool:
+    """`daily_bars_adj` 里这一行是否与「按当前 raw 重算」的结果不一致。
+
+    `row is None`（缺这一行）→ 必须补写。
+    任何一列对不上 → 必须重写。原来只判断"缺不缺"，于是**价格修正永远不落库**。
+    """
+    if row is None:
+        return True
+    _, open_, high, low, close, volume = raw_row
+    factor, vol_factor = factor_pair
+    want = (open_ * factor, high * factor, low * factor, close * factor,
+            volume * vol_factor, factor, vol_factor)
+    for got, exp in zip(row, want):
+        if abs(float(got) - float(exp)) > _ADJ_EPS * max(1.0, abs(float(exp))):
+            return True
+    return False
 
 
 def factors_at(conn, code: str, date: int) -> tuple[float, float]:

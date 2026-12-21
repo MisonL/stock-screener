@@ -42,7 +42,7 @@ def _patch_common(monkeypatch, verify="OK", rollback_ok=True, calls=None):
     #磁盘百分比也会 ssh；默认替身成「很空闲」，避免误触缓存回收。
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 10.0)
     #构建缓存回收同理：默认不触发（host_disk_pct替身返回10%）。
-    monkeypatch.setattr(deploy, "prune_build_cache", lambda h, keep_gb=5: "")
+    monkeypatch.setattr(deploy, "prune_build_cache", lambda h: "")
     monkeypatch.setattr(deploy, "prune_old_images", lambda h: "0")
     monkeypatch.setattr(deploy, "pending_risky_migrations",
         lambda applied, d: [])
@@ -54,6 +54,17 @@ def _patch_common(monkeypatch, verify="OK", rollback_ok=True, calls=None):
     monkeypatch.setattr(deploy, "_release_deploy_lock", lambda holder: None)
     # 危险窗口检查依赖当前时间：默认放行，由窗口用例单独覆盖。
     monkeypatch.setattr(deploy, "in_blocked_window", lambda now: None)
+    # **远端时钟必须桩掉**（v0.2.194，评审指出）：`_now_for_window` 会走
+    # `_capture(["ssh", ...])`，而 `_capture` 的超时是 900 秒——不桩的话
+    # 30 多个用例每个都真起一次 ssh，慢且依赖网络，测试就成了"碰巧绿"。
+    monkeypatch.setattr(deploy, "_remote_sh_now", lambda host: None)
+    # **`_capture` 也必须桩掉**（v0.2.208）：窗口中止分支现在会调
+    # `_retreat_latest_to_rollback()`，它内部走 `_capture`——而 `_capture`
+    # 的超时是 900 秒，不桩就是一条真 ssh。默认返回"复位成功"，
+    # 让中止用例走正常路径；单独要覆盖失败分支的用例自己再 patch。
+    monkeypatch.setattr(deploy, "_capture",
+        lambda cmd: calls.append("capture:" + " ".join(cmd)) or "SS_RETREATED=OK")
+    monkeypatch.setattr(deploy, "_USE_REMOTE_CLOCK", False)
     monkeypatch.setattr(deploy, "verify_deployment",
         lambda h, s, w, **kw: verify)
     def _rb(h, d, s):
@@ -241,11 +252,15 @@ def test_no_verify_flag_skips_verification(monkeypatch, capsys):
     assert "rollback" not in calls
 
 
-def test_build_failure_also_rolls_back(monkeypatch, capsys):
-    """**build/up失败也要回滚**（Codex两次评审都点了这条）。
+def test_build_failure_does_not_roll_back(monkeypatch, capsys):
+    """**构建失败不回滚**（v0.2.193，与 up 失败区分开）。
 
-    原来 `_run`抛 SystemExit直接退出，比验收早一步，回滚只在验收分支里。
-    `up -d`半途失败会留下「一半旧一半新」的栈，且无人回退。
+    原来 build 和 up 在同一条 ssh 命令里，一起包在"失败就回滚"里。
+    但两者后果不同：
+      · `build` 失败 → 容器**一个都没动**，回滚只是白重启一次旧版本，
+        还可能正好把 EOD/备份打断——纯粹的副作用。
+      · `up` 失败 → 可能留下「一半旧一半新」的栈，**必须**回滚。
+    拆成两条命令后，build 失败以 `EXIT_ABORTED_UNTOUCHED` 退出。
     """
     calls = []
 
@@ -290,10 +305,12 @@ def test_build_failure_also_rolls_back(monkeypatch, capsys):
 
     code = deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"])
     out = capsys.readouterr().out
-    assert code !=0, "构建失败却返回成功"
-    assert "rollback" in calls, "构建失败但没有回滚——会留下半新半旧的栈"
-    assert "构建或重启失败" in out
-    assert verifies, "回滚后没有复验——把那行删掉测试必须红"
+    assert code == deploy.EXIT_ABORTED_UNTOUCHED, "构建失败应以「中止、容器未动」退出"
+    assert "rollback" not in calls, (
+        "构建失败却回滚了：容器一个都没动，回滚只会白重启旧版本、"
+        "还可能打断 EOD/备份")
+    assert "构建失败" in out
+    assert not verifies, "构建失败不该进入验收"
 
 FAKE_DOCKER = """#!/bin/bash
 #假 docker：只实现验收脚本用到的几个子命令。
@@ -398,16 +415,26 @@ def test_real_script_fails_when_unhealthy(tmp_path):
  assert "不健康" in got, got
     
 
-def test_real_script_fails_while_health_is_still_starting(tmp_path):
-    """**`health: starting`不能判通过**。
+def test_real_script_does_not_fail_while_health_is_still_starting(tmp_path):
+    """**`health: starting` 不能判 FAIL**（v0.2.186，审查发现）。
 
-    第三轮评审复现：如果等健康的循环因为 deadline已过而一次都没执行，
-    `pending`会停在0，等于「没等过就判通过」。现在结尾会**直接再查一次**状态。
+    这条用例原来是反的——它断言"仍在启动就判失败"，于是把一个**只是还没跑完
+    冷启动**的健康版本判成失败并自动回滚。jobs 的 `start_period` 是 300 秒
+    （DB 迁移 + 首次快照），而默认预算 settle20 + wait90 = 110 秒，
+    新版本永远来不及通过首次 healthcheck。
+
+    正确语义分两种：
+      · `(unhealthy)` / Restarting / Exited → 真失败，FAIL（走回滚）
+      · `(health: starting)` → 还没结论，UNKNOWN（**不回滚**，
+        回滚一个正在启动的版本风险更高）
+
+    但仍**不能判通过**：结尾依然直接再查一次状态，只是结论改成 UNKNOWN。
     """
     got = _run_verify(tmp_path, "sha256:new", "sha256:new",
-    status="Up3 seconds (health: starting)")
-    assert "SS_VERIFY=FAIL" in got, got
-    assert "健康检查未通过" in got, got
+                      status="Up 3 seconds (health: starting)")
+    assert "SS_VERIFY=FAIL" not in got, f"仍在启动被判成了失败：{got}"
+    assert "SS_VERIFY=UNKNOWN" in got, got
+    assert "仍在启动" in got, got
     
 
 def test_check_public_health_skips_when_url_is_empty():
@@ -870,12 +897,16 @@ def test_host_disk_pct_uses_df_semantics(monkeypatch):
     assert abs(got - 80.0) > 5, f"还在用 used/total：{got}"
 
 
-def test_build_cache_prune_caps_total_size(monkeypatch):
-    """**按总量封顶（`--keep-storage`），不按创建时间（`until`）。**
+def test_build_cache_prune_is_plain_prune(monkeypatch):
+    """构建缓存回收用**不带空间限制的 `docker builder prune -f`**。
 
-    `until` 判的是**创建时间**：这台机器一天发十几次版，缓存几乎都是新的，
-    实测跑下来返回 `Total: 0B`——**磁盘越线时一个字节都收不回来**，白跑一趟。
-    `--keep-storage` 判总量，跑完缓存上限就是给定值，行为可预测。
+    2026-12-18 实测（本站 buildx 0.31.2，缓存总量 28.28GB）：
+    `--keep-storage` 已被标为废弃（提示改 `--reserved-space`），而且
+    `--keep-storage 20GB` / `--reserved-space 20GB` / `--reserved-space 1GB` /
+    `--max-used-space 1GB`（连原始字节数也试了）全部返回 `Total: 0B`——
+    **一个字节都收不回来**；同一时刻不带限制的 `-f` 回收了 21.39GB
+    （28.28GB → 6.89GB，剩下的是共享/在用那些）。`--filter until=` 也不行：
+    判的是创建时间，这台机器一天十几次发布，实测 `until=72h` 返回 `Total: 0B`。
 
     另：**必须有 `-f`**。少了它 ssh 无 TTY，`builder prune` 会等确认
     然后 900s 超时抛异常，把一次成功的部署变成 traceback。
@@ -883,26 +914,44 @@ def test_build_cache_prune_caps_total_size(monkeypatch):
     seen = []
     monkeypatch.setattr(deploy, "_capture",
      lambda cmd: (seen.append(" ".join(cmd)), "Total: 0B")[1])
-    deploy.prune_build_cache("h", keep_gb=5)
+    deploy.prune_build_cache("h")
     cmd = seen[0]
     assert "builder prune" in cmd
     assert "-f" in cmd.split() or "--force" in cmd, f"没有 -f，会卡在确认：{cmd}"
-    assert "--keep-storage 5GB" in cmd, f"没按总量封顶：{cmd}"
+    assert "--keep-storage" not in cmd, f"--keep-storage 在 buildx 0.31.2 上是 no-op：{cmd}"
+    assert "--reserved-space" not in cmd and "--max-used-space" not in cmd, cmd
     assert "until=" not in cmd, f"别再按创建时间判（实测收不回东西）：{cmd}"
 
 
 def test_deploy_reclaims_build_cache_only_when_disk_is_high(monkeypatch, capsys):
-    """**越线才动**：80% 以上才回收构建缓存。
+    """**逼近写满才做回收**（>=95%）。
 
     构建缓存无法按项目筛，会牵连同机其它项目；平时清纯属自找麻烦。
     """
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 96.0)
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), "9.9GB")[1])
+     lambda h: (calls.append("cache"), "9.9GB")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
     assert "cache" in calls, "磁盘96%却没回收构建缓存"
     assert "9.9GB" in capsys.readouterr().out
+
+
+def test_deploy_caps_build_cache_at_moderate_pressure(monkeypatch):
+    """**磁盘越过 75% 就回收构建缓存**。
+
+    2026-12-11：原来只有一个 95% 的紧急档，实测构建缓存长到 32.87GB
+    （22.84GB 可回收）而从不回收——docker 的 builder 缓存默认**没有上限**，
+    部署越多涨得越大，等 95% 才动手时其它项目已经在写满的边缘。
+    75% 与 `jobs/cleanup.py` 的 P2 磁盘告警同一水位：告警说"磁盘高了"时，
+    下一次部署顺手把可回收的那部分收掉。
+    """
+    calls = _patch_common(monkeypatch, verify="OK")
+    monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 80.0)
+    monkeypatch.setattr(deploy, "prune_build_cache",
+     lambda h: (calls.append("cache"), "3.2GB")[1])
+    assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
+    assert "cache" in calls, "磁盘80%却没回收构建缓存 —— 缓存会继续无上限增长"
 
 
 def test_deploy_does_not_reclaim_cache_when_disk_is_fine(monkeypatch):
@@ -910,20 +959,23 @@ def test_deploy_does_not_reclaim_cache_when_disk_is_fine(monkeypatch):
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 40.0)
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), "0B")[1])
+     lambda h: (calls.append("cache"), "0B")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
     assert "cache" not in calls, "磁盘40%却清理了构建缓存"
 
 
 def test_deploy_does_not_reclaim_cache_at_steady_state(monkeypatch):
-    """**稳态 90% 绝不能清缓存**：本机常年 85~90%，这是"每次发版都满核重建"
-    那条坑的回归锁。清缓存换磁盘 = 用 CPU 尖峰换几个 GB，方向就错了。"""
+    """90% 也走同一个回收：磁盘有压力就收，不设第二档。
+
+    原来 90% 走"常规封顶 20GB"、96% 走"紧急压到 5GB"的两档设计随
+    `--keep-storage` 失效一并去掉（它在这个 buildx 上返回 `Total: 0B`）。
+    """
     calls = _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 90.0)
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), "9.9GB")[1])
+     lambda h: (calls.append("cache"), "9.9GB")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
-    assert "cache" not in calls, "稳态90%就清缓存，会让每次发版都满核重建"
+    assert calls.count("cache") == 1, f"90% 应回收构建缓存一次：{calls}"
 
 
 def test_failed_deploy_does_not_reclaim_cache(monkeypatch):
@@ -931,7 +983,7 @@ def test_failed_deploy_does_not_reclaim_cache(monkeypatch):
     calls = _patch_common(monkeypatch, verify="FAIL:jobs起不来")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 95.0)
     monkeypatch.setattr(deploy, "prune_build_cache",
-     lambda h, keep_gb=5: (calls.append("cache"), "1GB")[1])
+     lambda h: (calls.append("cache"), "1GB")[1])
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) != 0
     assert "cache" not in calls
 
@@ -986,7 +1038,7 @@ def test_cleanup_warns_when_cache_prune_reports_an_error(monkeypatch, capsys):
     _patch_common(monkeypatch, verify="OK")
     monkeypatch.setattr(deploy, "host_disk_pct", lambda h: 95.0)
     monkeypatch.setattr(deploy, "prune_build_cache",
-                        lambda h, keep_gb=5: "Cannot connect to the Docker daemon")
+                        lambda h: "Cannot connect to the Docker daemon")
     assert deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"]) == 0
     out = capsys.readouterr().out
     assert "回收失败" in out, out
@@ -1021,6 +1073,52 @@ def test_blocked_window_covers_backup_and_eod(monkeypatch):
         assert reason, f"{hhmm} 应该被挡住（它会打断 EOD/备份），实际放行"
 
 
+def test_lead_time_blocks_deploy_that_would_cross_into_eod():
+    """**14:57 通过检查、build 跨进 15:00 → 必须提前拦**（v0.2.193）。
+
+    2026-12-01 的真实事故：14:57 入口检查通过（不在 15:00 窗口里），
+    build 花了几分钟，`up` 在 15:05 重启 jobs → EOD 撞锁失败，
+    当天 0 根 bar、没有选股池。
+    """
+    from datetime import datetime as _dt
+
+    from datetime import timedelta
+
+    def lookahead(t):
+        """入口检查的语义：把"现在"往后拨 DEPLOY_BUILD_LEAD_MIN 再判。"""
+        return deploy.in_blocked_window(t + timedelta(minutes=deploy.DEPLOY_BUILD_LEAD_MIN))
+
+    # 14:57 本身不在窗口里，但 5 分钟后（14:57+5=15:02）已在窗口内
+    assert deploy.in_blocked_window(_dt(2026, 12, 1, 14, 57)) is None
+    assert lookahead(_dt(2026, 12, 1, 14, 57)) is not None, (
+        "入口检查没有预留构建时间，会重演 12-01 的 EOD 事故")
+
+    # 14:50 往后拨 5 分钟仍不在窗口内，不该拦
+    assert lookahead(_dt(2026, 12, 1, 14, 50)) is None
+
+
+def test_build_and_up_are_separate_ssh_calls():
+    """**build 与 up 必须分成两条 ssh 命令**（v0.2.193，评审发现的 P0）。
+
+    原来它们写在同一个 `body` 里、只发一次 ssh。于是任何"build 之后检查窗口"
+    的代码实际上都发生在 build **之前**——两条闸只隔几微秒，事故路径原样保留。
+
+    这条测试断言的是**结构**：`compose build` 与 `compose up` 不能出现在
+    同一个下发脚本里。只看"检查写在 body 前面"是抓不到这个 bug 的。
+    """
+    import pathlib
+
+    src = pathlib.Path("scripts/deploy.py").read_text(encoding="utf-8")
+    build_call = src.index('build api 2>&1 | tail -1')
+    up_call = src.index('up -d --force-recreate {args.services} 2>&1 | tail -3')
+    between = src[build_call:up_call]
+    assert "重建前（build 后）" in between, (
+        "build 与 up 之间没有窗口检查——检查被放在了 build 之前")
+    # 原始 bug 的特征就是这句：build 与 up 被 `&&` 串在同一条 ssh 命令里
+    assert "build api 2>&1 | tail -1 && " not in src, (
+        'build 与 up 又被串进同一条命令了，窗口检查会退化成「build 前」检查')
+
+
 def test_outside_windows_deploys_are_allowed():
     """窗口之外不该拦——否则白天根本没法发版。"""
     from datetime import datetime as _dt
@@ -1033,7 +1131,6 @@ def test_outside_windows_deploys_are_allowed():
 
 def test_dry_run_is_never_blocked(monkeypatch, capsys):
     """`--dry-run` 不重启任何东西，不该受窗口限制。"""
-    from datetime import datetime as _dt
 
     monkeypatch.setattr(deploy, "in_blocked_window",
                         lambda now: "每日备份")
@@ -1446,7 +1543,8 @@ def test_window_is_rechecked_right_before_recreate(monkeypatch, capsys):
 
     monkeypatch.setattr(deploy, "in_blocked_window", window)
     rc = deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"])
-    assert rc == 1, "重建前进窗口时应该中止"
+    # **2 = 主动中止、容器没动**（不是 1「已回滚」）：镜像已构建但未重启。
+    assert rc == deploy.EXIT_ABORTED_UNTOUCHED, "重建前进窗口时应该中止且不回滚"
     out = capsys.readouterr().out
     assert "中止部署" in out and "重建前" in out, out
     assert calls["n"] >= 2, "只查了一次窗口，重建前没复查"
@@ -1846,6 +1944,128 @@ def test_acquiring_the_lock_actually_starts_the_heartbeat(monkeypatch):
     deploy._shutdown_lock_proc(h)
 
 
+def test_weekend_is_not_blocked_by_weekday_only_jobs():
+    """**周末不该被"工作日任务"的窗口拦住**（v0.2.168）。
+
+    `eod`(15:05) / `archive`(15:30) / `cleanup`(16:00) 都是
+    `day_of_week="mon-fri"`，周末放行。
+    **但 08:40/09:00 不是**：`westock_renew`(08:40/08:46) 与 `backup_health`(08:55)
+    的 CronTrigger **没有** day_of_week——续期必须每天跑，否则 token 会过期。
+    v0.2.168 把整段标成"只在工作日"是错的，测试把错误期望固化了（v0.2.177 修正）。
+    """
+    from datetime import datetime as _dt
+
+    # 2026-11-28 周六、2026-11-29 周日
+    for day in (28, 29):
+        # 只有工作日任务的时间段放行
+        for hhmm in ["15:05", "15:30", "16:00"]:
+            h, m = map(int, hhmm.split(":"))
+            assert deploy.in_blocked_window(_dt(2026, 11, day, h, m)) is None, (
+                f"周末 {hhmm} 不该被拦：那天没有 eod/archive/cleanup")
+        # 每日任务的时间段必须照拦（否则部署会打断续期/备份健康检查）
+        for hhmm in ["08:40", "08:55", "09:00"]:
+            h, m = map(int, hhmm.split(":"))
+            reason = deploy.in_blocked_window(_dt(2026, 11, day, h, m))
+            assert reason is not None, f"周末 {hhmm} 必须拦住（每天跑的续期/备份健康检查）"
+
+
+def test_backup_window_still_blocks_on_weekend():
+    """**备份是每天跑的**（CronTrigger 没带 day_of_week），周末照样要挡。
+
+    2026-11-24 的事故就是 23:30 备份被部署吃掉，那一晚的备份永久丢失。
+    周末同样会丢。
+    """
+    from datetime import datetime as _dt
+
+    for day in (28, 29):
+        reason = deploy.in_blocked_window(_dt(2026, 11, day, 23, 30))
+        assert reason and "备份" in reason, f"周末 23:30 也必须挡住，实际：{reason}"
+
+
+def test_weekday_windows_still_block():
+    """工作日的一切照旧——别把闸改松了。"""
+    from datetime import datetime as _dt
+
+    # 2026-11-30 周一
+    for hhmm in ["15:05", "15:30", "16:00", "08:40", "23:30"]:
+        h, m = map(int, hhmm.split(":"))
+        assert deploy.in_blocked_window(_dt(2026, 11, 30, h, m)), \
+            f"工作日 {hhmm} 必须挡住"
+
+
+def test_window_judgement_uses_the_target_machine_clock(monkeypatch):
+    """**窗口判定必须用目标机的钟**（v0.2.194，评审指出）。
+
+    真正按时触发 EOD/备份的是远端容器里的 `CronTrigger`。时区一致不等于钟一致：
+    本机若慢 3 分钟，14:57 会被当成 14:54 而放行，build 后就跨进了 15:00 窗口。
+    """
+    from datetime import datetime as _dt, timedelta
+
+    real_now = _dt(2026, 12, 1, 14, 57)
+    # 本机"看起来"是 14:52（慢 5 分钟），远端才是真正的 14:57
+    monkeypatch.setattr(deploy, "_sh_now", lambda: real_now - timedelta(minutes=5))
+    monkeypatch.setattr(deploy, "_remote_sh_now", lambda host: real_now)
+
+    # 用远端钟：14:57 + 5 分钟预留 = 15:02，落在窗口里 → 必须拦
+    assert deploy._now_for_window("h") == real_now
+    decision = deploy.in_blocked_window(
+        deploy._now_for_window("h") + timedelta(minutes=deploy.DEPLOY_BUILD_LEAD_MIN))
+    assert decision is not None, "用了本机钟：会把 14:57 当成 14:52 放行，重演事故"
+
+    # 对照：只看本机钟会放行（说明这条测试确实在测钟源）
+    local_decision = deploy.in_blocked_window(
+        deploy._sh_now() + timedelta(minutes=deploy.DEPLOY_BUILD_LEAD_MIN))
+    assert local_decision is None
+
+
+def test_falls_back_to_local_clock_with_a_visible_warning(monkeypatch, capsys):
+    """读不到远端时钟要**说出来**：静默退回等于"看起来在防、其实没防"。"""
+    monkeypatch.setattr(deploy, "_remote_sh_now", lambda host: None)
+    got = deploy._now_for_window("h")
+    assert got is not None, "读不到远端时钟也没退回本机"
+    out = capsys.readouterr().out
+    assert "读不到目标机时钟" in out
+
+
+def test_window_abort_after_build_retreats_latest(monkeypatch, capsys):
+    """build 成功后因窗口中止，**必须把未验收的 latest 复位**（v0.2.208）。
+
+    `compose build api` 一成功，`stock-screener:latest` 就指向新镜像，
+    而容器还跑着旧镜像。此刻若只退出不复位，任何人一次 `compose up -d`
+    都会把**从未验收**的版本带上线。
+    """
+    calls = _patch_common(monkeypatch, verify="OK")
+    n = {"i": 0}
+
+    def window(now):
+        n["i"] += 1
+        return None if n["i"] == 1 else "每日备份（23:30 起，约 8 分钟）"
+
+    monkeypatch.setattr(deploy, "in_blocked_window", window)
+    rc = deploy.main(["--host", "h", "--dir", "/srv/app", "--settle", "0"])
+
+    assert rc == deploy.EXIT_ABORTED_UNTOUCHED
+    # 必须真的下发了复位命令（把新镜像转存 pending、latest 回指 rollback）
+    tagged = [c for c in calls if "capture:" in c and "stock-screener:pending" in c]
+    assert tagged, f"中止后没有复位 latest：{calls}"
+    assert "stock-screener:rollback" in tagged[0]
+    out = capsys.readouterr().out
+    assert "已复位" in out, out
+
+
+def test_retreat_reports_when_no_rollback_point(monkeypatch):
+    """没有回滚点时**不能假装复位成功**，要如实警告。"""
+    monkeypatch.setattr(deploy, "_capture", lambda cmd: "SS_RETREATED=NO_ROLLBACK")
+    assert deploy._retreat_latest_to_rollback("h") == "NO_ROLLBACK"
+
+
+def test_retreat_reports_failure(monkeypatch):
+    monkeypatch.setattr(deploy, "_capture", lambda cmd: "")
+    assert deploy._retreat_latest_to_rollback("h") == "FAIL"
+
+
+# --- 下面是 PR #6 独有、main 还没有的测试，合并时补入 ---
+
 def test_verify_script_never_glues_a_variable_name_to_chinese():
     """`$c跑` 会被 bash 当成变量名 `c跑`（2026-11-28 修）。
 
@@ -1867,6 +2087,8 @@ def test_verify_script_never_glues_a_variable_name_to_chinese():
             bad.append(f"第 {i} 行：{m.group(0)!r} in {line.strip()[:60]}")
     assert not bad, "生成脚本里有变量名粘连中文，bash 会当成未定义变量：\n" + "\n".join(bad)
 
+
+# --- 下面是 PR #6 独有、main 还没有的测试，合并时补入 ---
 
 def test_jobs_grace_period_covers_the_backup():
     """jobs 的优雅停机必须长于备份耗时（2026-11-29，P1）。

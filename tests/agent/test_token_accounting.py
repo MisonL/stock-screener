@@ -79,7 +79,7 @@ def _deps(conn, llm, budget):
     return Deps(conn=conn, cfg=CFG, clock=FixedClock(T0), llm=llm, budget=budget,
                 tools=SimpleNamespace(schema=lambda k: [], invoke=None,
                                       returns_this_turn={}),
-                render=lambda t: "ctx", pusher=None, memory=None, westock=None)
+                render=lambda t: "ctx", pusher=None, westock=None)
 
 
 def _trigger():
@@ -214,6 +214,33 @@ def test_rewrite_charges_and_counts_separately(tmp_path):
     assert state.get("rewrites") == 1
 
 
+def test_rewrite_prompt_for_absence_claim_uses_actual_value(tmp_path):
+    """「无数据」声明回灌重写时不能把占位的 0.0 当成模型说过的数（v0.2.262）。"""
+    from agent.loop import make_rewriter
+    from llm.grounding import Claim, Mismatch
+
+    state: dict = {"rounds": 1, "usage": None}
+    seen: dict = {}
+
+    class _Llm2:
+        async def chat(self, msgs, *a, **k):
+            seen["prompt"] = msgs[-1]["content"]
+            return SimpleNamespace(content="改写后", usage=None)
+
+    conn = connect(tmp_path / "r.db")
+    migrate(conn)
+    deps = SimpleNamespace(budget=_Budget(), llm=_Llm2(), conn=conn)
+    bad = [Mismatch(sentence="统一股份现价缺失。",
+                    claim=Claim(value=0.0, shown_decimals=0, tool="get_quote",
+                                path="data.price"),
+                    actual=15.24, reason="absence_contradicted")]
+    out = asyncio.run(make_rewriter(deps, state)("原正文", bad))
+    assert out == "改写后"
+    assert "get_quote.data.price" in seen["prompt"]
+    assert "15.24" in seen["prompt"]
+    assert "- 0.0" not in seen["prompt"]
+
+
 def test_nonretryable_carries_usage(tmp_path):
     """不可重试出口也要带累计用量（前面翻倍重试过的尝试真计费了）。"""
     import asyncio
@@ -237,7 +264,10 @@ def test_nonretryable_carries_usage(tmp_path):
     out = asyncio.run(run_turn(_trigger(), deps, _rendered()))
     assert out.decision.kind == "error"
     # 额度在发请求前已经扣了（不可退），所以即使失败也不会白花
-    assert budget.charged or True   # 假 LLM 不回调 on_attempt，额度由 deduct 保证
+    # 假 LLM 不回调 `on_attempt`，所以 `charged` 必然为空——这条断言原本写成
+    # `assert budget.charged or True`，**永远通过**，等于没有。真正的不变量是
+    # "额度在发请求前就扣过了"，下面这条才是可证伪的。
+    assert budget.deducted, "发请求前没扣额度"
 
 
 def test_budget_deduct_failure_blocks_the_turn(tmp_path):
@@ -263,8 +293,17 @@ def test_budget_deduct_failure_blocks_the_turn(tmp_path):
     assert budget.charged == [], "扣不动却收到了用量"
 
 
-def test_chat_cancel_charges_and_reraises(tmp_path):
-    """chat 侧的取消也要记账并原样重抛（第六轮 P1：只修了 agent 侧）。"""
+def test_chat_cancel_does_not_double_account(tmp_path):
+    """chat 取消：原样重抛，且**不重复记账**。
+
+    额度是**发请求前就扣**的（`deduct()` 不可退），用量由 `LlmClient` 在每个
+    attempt 上通过 `on_attempt` 回调记过一次。所以取消路径上再补记一次，会让
+    `token_audit` 多出重复行、成本报表失真。
+
+    （这条用例原来叫 `test_chat_cancel_charges_and_reraises`，断言「取消时要记账
+    ——那是前置扣费之前的设计。它与另一条同名用例并存，被后者覆盖后**从未执行**，
+    直到 2026-11-28 去重时才暴露。现已按当前设计改写。）
+    """
     import asyncio
 
     from chat.session import ChatSession
@@ -275,18 +314,19 @@ def test_chat_cancel_charges_and_reraises(tmp_path):
 
     class _CancelLlm:
         async def chat(self, *a, deduct=None, est_in=0, on_attempt=None, **k):
+            if on_attempt is not None:                 # 模拟 LlmClient：每个 attempt 回调
+                on_attempt(1, SimpleNamespace(prompt_tokens=3000, completion_tokens=2000,
+                                              total_tokens=5000), False, est_in, 800)
             if deduct is not None:
                 deduct(est_in, k.get("max_tokens") or 800)
-            exc = asyncio.CancelledError()
-            exc.usage = SimpleNamespace(prompt_tokens=3000, completion_tokens=2000,
-                                        total_tokens=5000)
-            raise exc
+            raise asyncio.CancelledError()
 
     s = ChatSession(conn, CFG, FixedClock(T0), llm=_CancelLlm(), budget=budget,
                     tools=SimpleNamespace(schema=lambda k: [], invoke=None), ntfy=None)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(s.ask(None, "查一下 600519"))
-    assert len(budget.charged) == 1, "chat 取消时已知用量没记账"
+    assert len(budget.charged) == 1, f"用量应只记一次，实际 {len(budget.charged)} 次"
+    assert len(budget.deducted) == 1, "额度应只扣一次"
 
 
 def test_rounds_not_counted_when_budget_rejects(tmp_path):
@@ -313,7 +353,13 @@ def test_rounds_not_counted_when_budget_rejects(tmp_path):
 # ---- 第七轮起的回归钉（已按普通扣减模型重写）------------------------------
 
 
-def test_chat_cancel_charges_and_reraises(tmp_path):
+def test_chat_cancel_before_request_still_reraises(tmp_path):
+    """取消发生在**请求之前**（没拿到 usage）：照样原样重抛，不吞成 500。
+
+    与 `test_chat_cancel_charges_and_reraises` 的区别：那条测的是「已经拿到
+    已知用量后取消要记账」；这条测的是「还没用量就取消」，两者路径不同。
+    原先两条同名，后者把前者覆盖掉了——强的记账断言一直没跑。
+    """
     """chat 取消要原样重抛；额度已在发请求前扣过，所以不会白花。"""
     import asyncio
 
@@ -390,9 +436,7 @@ def test_client_stops_when_deduct_refuses(tmp_path):
 def test_deduct_refusal_blocks_push(tmp_path):
     """扣不动 → 零调用 → 不推送（不会出现"没花到额度却发了消息"）。"""
     import asyncio
-    from unittest.mock import AsyncMock
 
-    from core.config import load_config
     from llm.budget import Budget
 
     conn = connect(tmp_path / "p.db")

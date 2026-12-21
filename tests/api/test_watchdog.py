@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from api import watchdog
 from api.watchdog import check, in_watch_window
 from core.clock import FixedClock, SH
 from core.db import connect, migrate
-from tests.helpers import SH as _SH
 
 
 def iso(dt):
@@ -80,17 +80,34 @@ def test_both_stale_returns_two(conn):
     assert set(fired) == {"agent_down", "jobs_down"}
 
 
-def test_no_alert_at_night(conn):
+def test_night_alerts_only_when_jobs_really_dead(conn):
+    """**夜里不再一律闭眼**（v0.2.209）。
+
+    2026-11-24 的备份丢失和夜里的重启事故全发生在 `in_watch_window()` 之外，
+    原来的行为是"非盘中直接 return []"——每天十几个小时里唯一会喊的人主动闭眼。
+    现在非盘中只做一条最粗的判断：jobs 心跳超过 30 分钟没更新就报。
+    这里心跳 9999 秒 = 真的死了，必须报。
+    """
     set_beat(conn, "jobs", 9999)
     set_beat(conn, "agent", 9999)
     fired, _ = run(conn, FixedClock(datetime(2026, 10, 30, 23, 0, tzinfo=SH)))
+    assert fired == ["jobs_down"], "jobs 心跳两小时没更新，夜里也不报"
+
+
+def test_night_is_quiet_when_jobs_alive(conn):
+    """夜里心跳正常就**不许吵**——放宽阈值就是为了不制造夜间误报。"""
+    night = FixedClock(datetime(2026, 10, 30, 23, 0, tzinfo=SH))
+    # 心跳要按**同一个时钟**写，否则算出来的年龄是 13 小时而不是 1 分钟
+    set_beat(conn, "jobs", 60, clock=night)
+    set_beat(conn, "agent", 60, clock=night)
+    fired, _ = run(conn, night)
     assert fired == []
 
 
-def test_no_alert_outside_watch_window(conn):
+def test_lunch_break_alerts_only_when_jobs_really_dead(conn):
     set_beat(conn, "jobs", 9999)
-    fired, _ = run(conn, FixedClock(datetime(2026, 10, 30, 12, 0, tzinfo=SH)))   # 午休
-    assert fired == []
+    fired, _ = run(conn, FixedClock(datetime(2026, 10, 30, 12, 0, tzinfo=SH)))
+    assert fired == ["jobs_down"]
 
 
 def test_no_alert_on_non_trading_day(conn):
@@ -220,15 +237,21 @@ def test_heartbeat_start_actually_writes_in_background(tmp_path):
         hb.stop()
 
 
-def test_missing_heartbeat_rows_are_judged_dead(conn):
+def test_missing_heartbeat_rows_are_judged_dead(conn, monkeypatch):
     """新库/首次部署时 agent 与 jobs 都没有心跳行：必须告警，不能静默。"""
     from datetime import datetime
 
+    import api.watchdog as watchdog_mod
     from api.watchdog import check
     from tests.helpers import SH
     from core.clock import FixedClock
 
     clock = FixedClock(datetime(2026, 10, 30, 10, 30, tzinfo=SH))
+    # **宽限期以"本进程起了多久"为准**（v0.2.198）：`_PROCESS_START` 默认是
+    # 真·现在，而这里注入的是 2026-10-30 的假钟，所以必须把它也钉到过去，
+    # 否则永远判"进程刚起、还在宽限"。
+    monkeypatch.setattr(watchdog_mod, "_PROCESS_START",
+                        datetime(2026, 10, 30, 10, 0, tzinfo=SH))
     # 第一次检查只记宽限起点（否则每次重启都会误报两条 P0）
     assert check(conn, clock, Disp()) == []
     clock._now = datetime(2026, 10, 30, 10, 35, tzinfo=SH)      # 5 分钟后仍无心跳
@@ -419,7 +442,6 @@ def test_churn_fires_within_minutes_of_a_real_incident(conn):
     又不会在只有 3 分钟的量（900 个）时就误报。
     """
     from api.watchdog import AGENT_TURN_CHURN_PER_HOUR
-    from tests.helpers import SH as _SH
 
     def _burst(c, end, minutes):
         for m in range(minutes):
@@ -613,3 +635,77 @@ def test_margin_probe_ignores_the_chat_pool(conn):
     fired = w.check(conn, clock, Disp())
     assert "budget_under_reserved" in fired, (
         f"agent 池 26 条都是 0.95 却被 chat 池的 0.1 稀释掉了：探针会永久沉默（{fired}）")
+
+
+# ---- 「未来时间戳」不能把判定静音（v0.2.212）--------------------------------
+#
+# 这些查询原来没有 `ts <= now` 上界。只要表里有一条未来时间戳的行
+# （容器间时钟偏移、回放/回填导入、手工插数据），`max(ts)` 就指向未来，
+# `now - ts` 变负数 —— "很久没有回合"永远不成立，agent 真卡死也不报。
+# 这类错误**不会抛异常**，只会让告警静默，属于最贵的一种。
+
+
+def _turn(conn, ts, decision):
+    conn.execute(
+        "INSERT INTO agent_turn(ts, wake_kind, context_digest, rounds, decision, why, fallback,"
+        " market) VALUES (?,?,?,?,?,?,?,?)",
+        (ts.isoformat(), "alarm", "", 1, decision, "", "", "cn_main"))
+    conn.commit()
+
+
+def test_future_turn_row_does_not_silence_stalled(conn):
+    """一条未来时间的回合行，不能让「20 分钟没有回合」判定失效。"""
+    now = FixedClock(datetime(2026, 10, 30, 10, 30, tzinfo=SH))
+    _turn(conn, now.now() - timedelta(minutes=20), "silent")
+    _turn(conn, now.now() + timedelta(hours=3), "silent")      # 未来行
+
+    age = watchdog._last_turn_age(conn, now.now(), first_check=now.now() - timedelta(days=1))
+    assert age is not None and age > 15 * 60, f"未来行把龄算成了 {age} 秒"
+
+
+def _cfg(consecutive=3, minutes=10):
+    """最小假配置：真配置是只读的 FrozenDict，改不动，也不该为一条用例去改它。"""
+    return SimpleNamespace(agent=SimpleNamespace(
+        llm_down=SimpleNamespace(consecutive=consecutive, minutes=minutes)))
+
+
+def test_future_turn_row_does_not_break_llm_down(conn):
+    """未来行不能把 llm_down 的失败计数带偏（既不能误报，也不能漏报）。"""
+    now = FixedClock(datetime(2026, 10, 30, 10, 30, tzinfo=SH))
+    # 三条失败都在窗口内（8/7/6 分钟前），避免撞上"陈年旧账"那道保护
+    for i in range(3):
+        _turn(conn, now.now() - timedelta(minutes=8 - i), "timeout")
+    _turn(conn, now.now() + timedelta(hours=2), "speak")       # 未来"成功"
+
+    assert watchdog._llm_down(conn, _cfg(), now.now()) is True, "未来行把连续失败洗白了"
+
+
+def test_llm_down_config_typo_does_not_pin_p0(conn):
+    """`consecutive=0` 这种笔误不能变成持续 P0 误报。"""
+    now = FixedClock(datetime(2026, 10, 30, 10, 30, tzinfo=SH))
+    for i in range(3):
+        _turn(conn, now.now() - timedelta(minutes=5 - i), "timeout")
+    assert watchdog._llm_down(conn, _cfg(consecutive=0), now.now()) is False
+
+
+def test_loop_marker_from_the_morning_does_not_p0_at_afternoon_reopen(conn):
+    """午休期间循环不推进是正常的：13:00 开盘后不能让上午的标记报 P0。
+
+    2026-12-15 13:00:02 生产实测一条 `jobs_down（循环未推进）`：快照循环最后一次
+    推进是 11:30，午休 90 分钟全算成"停摆"。13:00:35 就恢复了，用户白挨一次 P0。
+    与 `_last_turn_age` 同一条规矩：年龄要从本时段起点算。
+    """
+    now = FixedClock(datetime(2026, 10, 30, 13, 0, 2, tzinfo=SH))
+    set_beat(conn, "jobs", 10, clock=now,
+             detail={"loop_last_tick_at": datetime(2026, 10, 30, 11, 30, tzinfo=SH).timestamp()})
+    fired, _ = run(conn, now)
+    assert "jobs_down" not in fired
+
+
+def test_loop_marker_still_stalled_after_reopen_alerts(conn):
+    """收紧不能收成哑巴：开盘 3 分钟了循环还没推进，照样报。"""
+    now = FixedClock(datetime(2026, 10, 30, 13, 3, 0, tzinfo=SH))
+    set_beat(conn, "jobs", 10, clock=now,
+             detail={"loop_last_tick_at": datetime(2026, 10, 30, 11, 30, tzinfo=SH).timestamp()})
+    fired, disp = run(conn, now)
+    assert fired == ["jobs_down"] and "循环未推进" in disp.alerts[0][1]

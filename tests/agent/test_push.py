@@ -171,7 +171,37 @@ def test_agent_note_seq_id_normalises_code(env):
     assert code6_of("sh600519") == "600519" and code6_of("600519") == "600519"
 
 
+def _cfg_without_gap(cfg):
+    """把 `agent_note_min_gap_s` 覆盖成 0 的只读代理。
+
+    `CFG` 是**只读视图**（`monkeypatch.setattr` 会抛「配置是只读的」），
+    所以用代理包一层，而不是就地改属性。
+    """
+
+    class _Agent:
+        def __init__(self, base):
+            object.__setattr__(self, "_b", base)
+
+        def __getattr__(self, name):
+            if name == "agent_note_min_gap_s":
+                return 0                      # 本条测的是编号规则，不是节流
+            return getattr(self._b, name)
+
+    class _Root:
+        def __init__(self, base):
+            object.__setattr__(self, "_b", base)
+            object.__setattr__(self, "agent", _Agent(base.agent))
+
+        def __getattr__(self, name):
+            return getattr(self._b, name)
+
+    return _Root(cfg)
+
+
 def test_agent_note_seq_id_variants(env):
+    # **本条只测 seq 编号规则，与突发节流无关**：不关掉 `agent_note_min_gap_s`
+    # 时，同一 FixedClock 下第 2 条起全被节流拦下（实测只剩 1 条）。
+    env.pusher.cfg = _cfg_without_gap(env.cfg)
     env.pusher.agent_note(_decision(), Recorder("a"), code="sh600519")
     env.pusher.agent_note(_decision(), Recorder("b"), target="pt半导体")
     env.pusher.agent_note(_decision(), Recorder("c"), target="sh000300")
@@ -183,7 +213,12 @@ def test_agent_note_seq_id_variants(env):
 
 
 def test_agent_note_cap_does_not_write_push_log(env):
-    """超日上限：只写 agent_turn，不写 push_log（否则污染 seq 计数）。"""
+    """超日上限：只写审计行，不写 push_log（否则污染 seq 计数）。
+
+    审计行是 `suppressed`，**不是一次 `speak` 回合**（2026-12-11）：它没有调模型，
+    记成 speak 会污染回合统计、刷新 `llm_down` 的 `last_ok`、还会混进
+    模型的【我说过】。
+    """
     cap = int(CFG.agent.channel_b_daily_cap)
     for i in range(cap):
         env.conn.execute(
@@ -195,8 +230,10 @@ def test_agent_note_cap_does_not_write_push_log(env):
     assert env.conn.execute(
         "SELECT count(*) FROM push_log WHERE kind='agent_note'").fetchone()[0] == cap
     row = env.conn.execute(
-        "SELECT decision, why FROM agent_turn ORDER BY id DESC LIMIT 1").fetchone()
-    assert row[0] == "speak" and "通道 B 日上限" in row[1]
+        "SELECT wake_kind, decision, why FROM agent_turn ORDER BY id DESC LIMIT 1").fetchone()
+    assert (row[0], row[1]) == ("suppressed", "suppressed"), \
+        f"丢弃审计行被记成了回合：{tuple(row)}"
+    assert "通道 B 日上限" in row[2]
 
 
 def test_agent_note_total_cap_counts_only_new_notifications(env):
@@ -243,6 +280,7 @@ def test_agent_note_dedupes_to_second_segment(env):
 def test_agent_note_falls_back_when_prev_has_no_event_id(env):
     """event_id 为 NULL 的原条必须回落为新 note：`second_segment(None)` 永不命中，
     会把这条提醒无声吞掉且不计入 channel_b_today（§7.2 去重表）。"""
+    env.pusher.cfg = _cfg_without_gap(env.cfg)      # 本条测去重回落，与突发节流无关
     env.conn.execute(
         "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, body, event_id,"
         " trade_date, status) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -324,3 +362,39 @@ def test_confirm_card_expires_with_clock(env):
     exp = int(url.split("exp=")[1].split("&")[0])
     ttl = int(CFG.agent.pending_action_ttl_h)
     assert exp == int(T0.timestamp()) + ttl * 3600
+
+
+def test_audit_does_not_commit_an_open_outer_transaction(env):
+    """**审计写入不能替外层提交**（v0.2.202，codex 评审指出）。
+
+    无条件 `with conn:` 会把调用方已经开着的事务**提前提交**；这个项目为
+    同一类事故（`cannot start a transaction within a transaction`）修过两次。
+    这里真的开一个外层事务，再调审计，检查事务还开着、回滚后计数消失。
+    """
+    from llm.grounding import UNVERIFIED_SENTENCE as PH
+
+    conn = env.conn
+    conn.execute("BEGIN IMMEDIATE")
+    env.pusher._audit_unverified(20261204)
+    assert conn.in_transaction, "审计把外层事务提交掉了"
+    conn.rollback()
+    row = conn.execute(
+        "SELECT value FROM job_state WHERE name='agent.note.unverified.20261204'").fetchone()
+    assert row is None, "外层回滚后审计计数还在，说明它自己提交了"
+
+
+def test_placeholder_only_note_is_not_pushed_and_is_counted(env):
+    """整条都是占位句时：不发、不占名额、但要留下计数。"""
+    from llm.grounding import UNVERIFIED_SENTENCE as PH
+
+    before = env.conn.execute(
+        "SELECT count(*) FROM push_log WHERE kind='agent_note'").fetchone()[0]
+    seq = env.pusher.agent_note(_decision(body=PH * 2), Recorder(PH * 2), code="sh600519")
+    assert seq is None, "整条都是占位句还发出去了"
+    after = env.conn.execute(
+        "SELECT count(*) FROM push_log WHERE kind='agent_note'").fetchone()[0]
+    assert after == before, "被拦下的便签不该进 push_log（会占掉日上限）"
+    row = env.conn.execute(
+        f"SELECT value FROM job_state WHERE name='agent.note.unverified.{env.clock.today()}'"
+    ).fetchone()
+    assert row is not None and int(row[0]) >= 1, "拦下了却没有计数：等于静默丢弃"

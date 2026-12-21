@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import inspect
+import os
 import logging
 import signal
 import sqlite3
@@ -29,7 +30,7 @@ from types import SimpleNamespace
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from jobs.backup import (BACKUP_HOUR, BACKUP_MINUTE, BackupBusy, backup_db,
+from jobs.backup import (BACKUP_HOUR, BACKUP_MINUTE, BackupBusy, backup_db, effective_keep,
                         catch_up_missed_backup, prune_orphan_tmp)
 from jobs.cleanup import check_backup_freshness, check_disk, cleanup
 from jobs.intraday import IntradayTick
@@ -38,6 +39,20 @@ from core.clock import SH, SystemClock, TradingCalendar
 from core.http import direct_http as _direct_http
 
 HEARTBEAT_S = 30
+#: 概念板块在**这么多个不同交易日**都抓取失败后放弃重试（进放弃名单）。
+#: 3 是"偶发网络抖动不算、持续性故障才算"的分界。
+#: 除权刷新**整批无响应**连续多少轮后强制把游标绕回开头。
+#: 这个 job 每 2 分钟一轮，10 轮 = 20 分钟；再久就说明不是偶发抖动了。
+ACTIONS_STUCK_WRAP_ROUNDS = 10
+CONCEPT_MEMBERS_GIVE_UP_DAYS = 3
+#: 每天补多少个**概念板块**的成分股名单。172 个缺口 ÷ 20 ≈ 9 个交易日补齐。
+#: 取 20 是为了让额外上游调用（每个板块还要分页）控制在当日预算的 1% 以内。
+CONCEPT_MEMBERS_PER_DAY = 20
+#: EOD 撞写锁时的重试次数与退避基数（第 n 次等 n × 基数秒）。
+#: 备份要拷 1.3G、可能占锁几分钟，所以总退避约 15 分钟；
+#: 再长就没意义了——留给 `startup_recovery` 补跑，那是设计好的兜底。
+EOD_LOCK_RETRIES = 3
+EOD_LOCK_RETRY_DELAY_S = 60
 def _null_lock():                                  # pragma: no cover - 无锁测试兜底
     import contextlib
 
@@ -48,6 +63,9 @@ JOB_DEFAULTS = dict(misfire_grace_time=300, coalesce=True, max_instances=1)
 # 启动后多久补跑一次 westock 续期。给 60 秒是让启动恢复先跑完
 # （盘中重启时要先起循环），同时不至于拖太久。
 STARTUP_RENEW_DELAY_S = 60
+# 缺口自愈每只票取多少根 K 线：要覆盖"中间缺一天"的洞，60 根 ≈ 三个月，
+# 足够而且不会像 1700 根那样把单次补拉拖到分钟级。
+GAP_HEAL_COUNT = 60
 
 log = logging.getLogger("jobs.main")
 
@@ -55,6 +73,24 @@ log = logging.getLogger("jobs.main")
 def _is_locked(exc: BaseException) -> bool:
     """是否 SQLite 的锁冲突（`database is locked` / `database table is locked`）。"""
     return "locked" in str(exc).lower()
+
+
+def _backup_enabled() -> bool:
+    """备份总开关（2026-12-07 用户决定停用）。
+
+    **不是删代码**：历史备份文件原样留在 `data/backups/`，恢复只需设
+    `SS_BACKUP_ENABLED=1` 再重启。默认关闭，而 job 仍注册在调度器里——
+    调度表能看出"这台机器本来有备份任务"，不会被误认成从来没配过。
+
+    备份健康检查与启动补备也跟着停：备份不跑，它们每天都会报"备份陈旧"，
+    那就是一条必然误报的 P0。
+    """
+    # **只认明确写成真值的**（v0.2.226，评审 P2）：原来是"不在假值清单里就算启用"，
+    # 于是拼错一个字母（`ture`、`enabled`、`on`）就会**悄悄把自动备份打开**。
+    # 对一个"什么时候跑要可解释"的开关，fail-open 是错的方向：宁可少跑一次，
+    # 也不要因为笔误在没人预期的时候拷 1.3 GB。
+    raw = (os.environ.get("SS_BACKUP_ENABLED") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
@@ -121,6 +157,16 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             detail = {"loop_last_tick_at": state["loop_last_tick_at"],
                         "tick_last_at": state.get("tick_last_at"),
                         "calls_by_scope": calls_by_scope(conn, clock.now())}
+            # **降级要能被看见**（v0.2.188）：主源退到备源时接口照样 200，
+            # 只看状态码永远发现不了精度下降。快照缓存里只有"最后一帧用的谁"，
+            # 而"主源今天退了多少次"要靠这些计数。
+            if reg is not None and hasattr(reg, "source_stats"):
+                try:
+                    detail["sources"] = reg.source_stats()
+                except Exception:                      # noqa: BLE001 —— 统计失败不能拖垮心跳
+                    # **但不能完全不出声**：静默吞掉会让 `/api/status` 的 `sources`
+                    # 永远是 null，而"降级统计坏了"和"没有降级"看起来一模一样。
+                    log.warning("降级统计写入心跳失败", exc_info=True)
             if state.get("self_check") is not None:
                 detail["self_check"] = state["self_check"]
             try:
@@ -157,16 +203,35 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
 
     def eod_job():
         from jobs.after_close import run as after_close
-        from jobs.eod import run_eod
+        from jobs.eod import name_quality_gap, run_eod
 
         # **整条写路径都必须在同一把写锁里**：`after_close` 也写 `pool` 表。
         # 它原先跑在锁外（只锁了 run_eod），结果心跳写库撞上它、
         # busy_timeout（5 秒）耗尽后抛 `database is locked`。EOD 事务本身持锁约 3 分钟、
         # after_close 选三个市场约 46 秒，而判活阈值只有 STALE_S=120 秒——
         # 连续几个心跳周期失败就会让 watchdog 误判 jobs 已死（P0 误报）。
-        # `loops.lock` 是 RLock，after_close 内部不会再取它，可安全包进来。
-        with _write_lock(loops):               # 与 tick 共用连接，写库必须串行
-            report = run_eod(cfg, reg, conn, clock)
+        # **`loops.lock` 就是 `tick.lock`，生产里是不可重入的 `threading.Lock()`**
+        # （`jobs/intraday.py:53`；只有 SnapshotLoops 不传锁时才自建 RLock）。
+        # after_close 内部不会再取它，才敢这么包——**任何人往里加一次嵌套取锁
+        # 都会同线程自锁**，别被"看起来是 RLock"误导（v0.2.208 改正注释）。
+        # **EOD 必须用独立连接**（v0.2.192，生产事故）：调度器原来直接把
+        # 共享连接（busy_timeout=5s）传给 `run_eod`，而快照线程在同一条连接上
+        # 有未提交事务——EOD 一开大事务就 `database is locked`，整轮回滚，
+        # 当天没有 bar、没有 pool，告警发了但没人立刻处理。
+        # `startup_recovery` 早就用 `_own_connection`（60s 超时）补跑 EOD，
+        # 调度器这条路径却漏了。两条路径口径必须一致。
+        # 独立连接与共享连接的事务天然隔离；WAL 下照样并发，
+        # 写冲突由 60 秒的 busy_timeout 排队等，而不是让 EOD 输掉竞争。
+        report, failed = _run_eod_with_retry(run_eod, cfg, reg, conn, clock, log)
+        # **`alert` 也写共享连接**（push_log），必须在同一把锁里**——
+        # 原来它写在锁外，而 EOD 失败往往正是锁竞争，告警本身又去撞锁，
+        # 于是"最该发出去的那条 P0"反而最容易失败。
+        with _write_lock(loops):
+            if failed is not None:
+                if dispatcher is not None:
+                    dispatcher.alert("eod_job",
+                                     f"EOD 失败：{type(failed).__name__}: {failed}", "P0")
+                return "failed"               # 不写 marker，留给 startup_recovery
             if not report.skipped:
                 after_close(cfg, conn, clock, eod_report=report, dispatcher=dispatcher)
                 # **marker 只能在真跑完时写**：`skipped` 表示「这次没算」（上游快照
@@ -179,13 +244,25 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                 with conn:
                     conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
                                     (f"eod.{clock.today()}",))
-            else:
-                # 不写 marker，但要留痕——否则排障只能看到"今天没跑"
-                log.warning("EOD 跳过（不写 marker，留待 startup_recovery 补跑）：%s",
-                            report)
+                # **名称质量**（v0.2.238）：坏掉时没有任何可见失败——生产实测
+                # 15 只票的名字被写成代码、6 只带除权前缀，坏了几周才被人工发现。
+                # EOD 刚用行情短名刷过一遍，这里还超阈值说明刷新链路断了。
+                gap = name_quality_gap(conn)
+                if gap is not None and dispatcher is not None:
+                    dispatcher.alert("name_bad", gap, "P2")
+                return "done"
+            # 不写 marker，但要留痕——否则排障只能看到"今天没跑"
+            log.warning("EOD 跳过（不写 marker，留待 startup_recovery 补跑）：%s", report)
+            return "skipped"
 
     def auction_job():
-        """09:25:30：用 pool/market 快照缓存里的报价与 `auction_daily` 基线出简报。"""
+        """09:25:30 与 09:27:30 各跑一次：用 pool/market 快照缓存里的报价与 `auction_daily` 基线出简报。
+
+        两轮是同一个函数：`capture_auction` 只认撮合后（09:25:00–09:30:00）的快照，
+        第一轮的缓存可能还是撮合前的（market 循环约 60 秒一轮，撞不上就得等下一轮），
+        那时它不落库也不发简报；第二轮拿到撮合后的快照才采。采成功后留下
+        `auction.<day>` 标记，第二轮直接跳过，不会重复发简报。
+        """
         if tick is None or not is_trading_day(clock.now()):
             return
         quotes = _cached_quotes(conn, "market") or _cached_quotes(conn, "pool")
@@ -210,24 +287,132 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         """08:50：刷行业成分股（非交易日不跑）。"""
         if reg is None or not is_trading_day(clock.now()):
             return
-        from jobs.eod import fetch_sector_members, write_sector_members
+        from jobs.eod import (concept_sectors_missing_members, fetch_sector_members,
+                              industry_projection_gap, write_sector_members)
 
         try:
             # **先抓完、再加锁写**：抓几十个板块要好几分钟，若连网络请求一起放在
             # `loops.lock` 里，每秒的 tick 和 30 秒的心跳会全程堵着——
             # 曾经因为等锁超过 30 秒，心跳被 APScheduler 直接跳过。
             sectors = fetch_sector_members(reg.sina)
+            # **概念板块轮转补齐**（v0.2.194）：`fetch_sector_list()` 只给 49 个
+            # 行业板块，而快照有 221 个（172 个是概念）。概念在列表页显示"97 只"，
+            # 点进去却是空白——成员名单从没被抓过。一次抓完约 400~500 次调用，
+            # 而当日预算已用掉大半；按天补 CONCEPT_MEMBERS_PER_DAY 个，
+            # 几天补齐后这里返回空列表，不再花预算。
+            # **这两次读共享连接必须在写锁里**（v0.2.194，codex 评审指出）：
+            # 仓库硬约定是"共享连接的所有访问都串行"。抓取（网络）在锁外没问题，
+            # 但读快照/读已有板块会碰共享连接——放在锁外就可能与每秒的 tick 交错。
+            # 只读两条小查询，持锁时间是毫秒级，不影响心跳。
+            with _write_lock(loops):
+                snapshot_codes = _sector_snapshot_codes(conn)
+                extra = concept_sectors_missing_members(
+                    conn, snapshot_codes, CONCEPT_MEMBERS_PER_DAY)
+            failed: list[str] = []
+            for code in extra:
+                try:
+                    members = list(reg.sina.fetch_sector_members(code))
+                except Exception:                  # noqa: BLE001 —— 单个板块失败不影响其它
+                    log.warning("概念板块成分股抓取失败：%s", code, exc_info=True)
+                    failed.append(code)
+                    continue
+                if not members:
+                    # 上游返回空成员：**不是失败，但也别每天再问一遍**。
+                    # 这类板块（已下线/空壳）会永远不在 `sector_member` 里，
+                    # 没有退避的话每个交易日都要白花一次分页请求。
+                    failed.append(code)
+                    continue
+                sectors.append((code, code, members))
             with _write_lock(loops):
                 write_sector_members(conn, sectors)
+                # **失败要留痕并退避**（v0.2.194，评审指出）：原来只 log.warning，
+                # 永久 403 的板块会每天重试、每天白花钱，而且没有任何人会知道。
+                # 记 `concept_members.failed.<day>` 与累计失败次数，
+                # 抓取稳定出错（连续 3 天有失败）时发 P1。
+                if failed:
+                    _note_concept_failed(conn, clock.today(), failed)
                 with conn:
                     conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
                                     (f"sector_members.{clock.today()}",))
+                # **判据在锁内读**：与 tick 共用同一个 conn
+                gap_msg = industry_projection_gap(conn)
+            if gap_msg is not None and dispatcher is not None:
+                # `alert` 经 `_push_log` 写 `push_log`，必须在写锁内
+                with _write_lock(loops):
+                    dispatcher.alert("industry_empty", gap_msg, "P2")
         except Exception:                          # noqa: BLE001 —— 一次刷新失败不能拖死调度器
             if dispatcher is not None:
                 # `alert` 经 `_push_log` 写 `push_log`，必须在写锁内
                 with _write_lock(loops):
                     dispatcher.alert("members", "成分股刷新失败", "P1")
             return
+
+    def _note_concept_failed(conn, day: int, failed: list[str]) -> None:
+        """记下概念板块抓取失败；累计到 3 个不同日期就进放弃名单并告警一次。
+
+        **调用方必须已持写锁**（本函数只做读写，不再自己取锁）。
+
+        v0.2.195 重写（codex 评审）：上一版用一个 `promoted` 标志防止重复 promote，
+        但那个标志会被紧随其后的 `INSERT OR REPLACE` 覆盖掉——于是"是否已经
+        promote 过"时有时无，失败持续时大约隔天就重复 promote + 重复发 P1。
+        现在**不需要任何标志**：往放弃名单里加板块是集合求并，天然幂等，
+        同一天跑一百遍结果一样；告警则按"首次达到阈值的那一天"判定。
+        """
+        import json as _json
+
+        key = "concept_members.failed"
+        row = conn.execute("SELECT value FROM job_state WHERE name = ?", (key,)).fetchone()
+        prev: dict = {}
+        if row and row[0]:
+            try:
+                prev = _json.loads(row[0]) or {}
+            except (ValueError, TypeError):
+                prev = {}
+        # 记录"哪些日期出现过失败"，而不是一个会漂移的计数器：
+        # 中间隔了几天没跑也不会被算成"连续"。
+        days = [int(d) for d in (prev.get("days") or []) if str(d).isdigit()]
+        if day not in days:
+            days.append(day)
+        days = sorted(days)[-10:]                      # 只留最近 10 个，键不会无限长
+
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                (key, _json.dumps({"days": days,
+                                   "codes": sorted(failed)[:50],
+                                   "count": len(failed)}, ensure_ascii=False)))
+            conn.execute(
+                "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                (f"concept_members.failed.{day}", str(len(failed))))
+
+        if len(days) < CONCEPT_MEMBERS_GIVE_UP_DAYS:
+            return
+
+        # 达到阈值：把失败的板块并进放弃名单（**幂等**，不需要标志位）。
+        promoted: list[str] = []
+        try:
+            from jobs.eod import _concept_skip_set
+
+            before = _concept_skip_set(conn)
+            promoted = sorted(set(failed) - before)
+            if promoted:
+                with conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                        ("concept_members.skip",
+                         _json.dumps(sorted(before | set(failed)), ensure_ascii=False)))
+        except Exception:                          # noqa: BLE001 —— 写不进放弃名单不该拖垮刷新
+            log.warning("写概念板块放弃名单失败", exc_info=True)
+            promoted = []                          # 没写成功就不报警，下一轮还会走到这里
+
+        # **只在真正新增了放弃项的那天告警**：`promoted` 为空说明早就放弃了，
+        # 不必每天再吵一遍。
+        if promoted and dispatcher is not None:
+            dispatcher.alert(
+                "members",
+                f"概念板块成分股已在 {len(days)} 个交易日抓取失败，"
+                f"放弃重试 {len(promoted)} 个（如 {', '.join(promoted[:3])}）；"
+                "这些板块点开会是空白，请查上游或下线该板块", "P1")
 
     def archive_job():
         from jobs.archive import run as archive_run
@@ -260,8 +445,70 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # 线程交错时对方的 `with conn` 会把 cleanup 的中间状态提前提交，
         # 多条 DELETE 就失去原子性。本文件里其它写库任务（eod / members / archive /
         # self_check）都已经在锁里了，只有这里漏了。
-        with _write_lock(loops):
-            cleanup(conn, clock, dispatcher=dispatcher)
+        # **必须包 try 并告警**（v0.2.164，多代理审查发现）：本文件里 eod / members /
+        # archive / backup / self_check 全都有 P0/P1 告警，**只有 cleanup 是裸奔的**。
+        # 它一炸，push_log / event_log / pool / agent_schedule / upstream_calls 全部
+        # 停止回收，10 分钟僵尸 pending 回收与过期闹钟作废也一起停摆；而健康检查只看
+        # `/tmp/jobs_healthy`（不依赖 DB 与写锁），Docker 照样显示 healthy。
+        try:
+            with _write_lock(loops):
+                report = cleanup(conn, clock, dispatcher=dispatcher)
+            # **成功也要留痕**（v0.2.199）：原来成功时一行日志都不打，
+            # 于是"昨晚到底清了多少行"完全不可查——`cleanup` 明明返回了
+            # `{表: 行数}`，却被直接丢掉。这个仓库反复修的就是
+            # "机制存在但看不见"，别让它再发生一次。
+            # 全部为 0 时也打（说明它跑了，只是没什么可清），
+            # 否则"没跑"和"没东西可清"在日志里长得一模一样。
+            # **`report` 里不全是"行数"**（v0.2.201）：`disk_used_pct` 是百分比、
+            # `gap_pending` 是待办条数、`optimize` 是状态码（失败记 -1）。
+            # 原来一律相加，于是"共 9848 行"里混进了 `disk_used_pct=40`——
+            # 一个百分比被当成 40 行，数字看着像真的，其实错得没边。
+            NON_COUNT = {"disk_used_pct", "gap_pending", "optimize"}
+            total = sum(v for k, v in report.items()
+                        if isinstance(v, int) and v > 0 and k not in NON_COUNT)
+            detail = "，".join(f"{k}={v}" for k, v in report.items() if v) or "无淘汰"
+            logging.getLogger("jobs").info("每日清理：共 %s 行；%s", total, detail)
+            with _write_lock(loops), conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO job_state(name, value) VALUES (?, ?)",
+                    (f"cleanup.last.{clock.today()}", f"{total}"))
+        except Exception as exc:                       # noqa: BLE001 —— 调度任务不能死
+            logging.getLogger("jobs").exception("每日清理失败")
+            # **告警本身也要在锁里**：`dispatcher.alert()` 会往 push_log 写行
+            # （BEGIN IMMEDIATE），和 tick/心跳共用同一个 conn。
+            # `test_every_db_writing_job_holds_the_shared_write_lock` 专门守这条。
+            if dispatcher is not None:
+                try:
+                    with _write_lock(loops):
+                        dispatcher.alert("cleanup_job", f"每日清理失败：{exc}", "P1")
+                except Exception:                      # noqa: BLE001 —— 告警失败不能再抛
+                    logging.getLogger("jobs").exception("清理失败的告警也没发出去")
+
+    def push_retry_job():
+        """**补发送失败的通知**（v0.2.174）。
+
+        生产实测 `push_log` 里 28 条 `failed` 永远不会被重试，其中 17 条是磁盘
+        P1/P2、6 条是 `push_channel_down`——最需要送达的告警恰好一条没到手机上。
+        `suppressed`（日上限/去抖主动压制）不在此列：那些重发就是刷屏。
+
+        补发不重跑 LLM，正文就在 `push_log.body` 里，按 `kind` 还原标题即可。
+        与磁盘巡检同频（10 分钟）：ntfy 短暂抽风通常几分钟内就恢复。
+        """
+        if dispatcher is None:
+            return 0
+        from notify.retry import retry_failed
+
+        try:
+            # **写库必须持共享写锁**（v0.2.177，审查发现）：补发在同一个 `conn` 上
+            # `with conn:` 逐行提交，若与 tick 的半条事务交错，会把别人的事务提前
+            # 提交——正是 `core/db.py` 里记过的"event 有、signal 没有"。
+            # 锁只包写库阶段（发布在锁外），见 `retry_failed` 的说明。
+            out = retry_failed(conn, dispatcher.ntfy, cfg, clock, secret=dispatcher.secret,
+                               write_lock=_write_lock(loops))
+        except Exception:                              # noqa: BLE001 —— 调度任务不能死
+            log.warning("告警补发失败", exc_info=True)
+            return 0
+        return out.get("recovered", 0)
 
     def disk_job():
         """每 10 分钟查一次宿主机磁盘水位。
@@ -284,8 +531,26 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             log.warning("磁盘巡检失败", exc_info=True)
 
     def backup_job():
+        if not _backup_enabled():
+            logging.getLogger("jobs").info(
+                "备份已停用（SS_BACKUP_ENABLED 未开启），本次跳过；历史备份保留")
+            return
         try:
-            path = backup_db(conn, Path(data_dir), clock=clock)
+            # **磁盘紧张就少留几份**（v0.2.194）：12-01 水位到 87% 触发 P1，
+            # 而库里 86% 是必需行情数据、压不动。只让"本来也会被删的旧备份"
+            # 早几天删，不改任何恢复语义；水位回落后自动恢复 5 份。
+            from jobs.backup import effective_keep
+            from jobs.cleanup import disk_used_pct
+
+            try:
+                pct = disk_used_pct(data_dir)
+            except Exception:                      # noqa: BLE001 —— 读不到就按默认值
+                pct = None
+            keep = effective_keep(disk_pct=pct)
+            if keep != 5:
+                log.warning("磁盘 %.0f%% 偏紧，本次备份只保留 %d 份（默认 5 份）",
+                            pct or 0, keep)
+            path = backup_db(conn, Path(data_dir), keep=keep, clock=clock)
         except BackupBusy:
             # **并发跳过不是失败**：两实例叠在一起时，第二份安静退出即可。
             #这里绝不能落到下面的 P0 ——部署重叠会平白制造一条「备份失败」。
@@ -299,6 +564,98 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             # 不写源库，本来就不需要写锁。
             with _write_lock(loops):
                 dispatcher.alert("backup", "备份失败或完整性校验未通过", "P0")
+            return
+        # 同盘检查已移除（v0.2.218，用户决定）：这台机器只有一块盘，独立卷做不到，
+        # 与其每天报一次改不了的事，不如不报。备份任务本身照常运行。
+        # 若将来加了独立卷，需要重新评估的是 `jobs/backup.py` 的落盘位置，不是告警。
+
+    def gap_heal_job():
+        """**自动补 `gap_pending` 里的缺口**（v0.2.183）。
+
+        为什么必须有这个 job：`backfill` 原先**只存在于命令行**，全仓没有任何
+        调度点；而 EOD 的缺口判据是 `last_date < prev_day`——**只看最后一根**。
+        于是"中间缺一天、后面又有 bar"的洞（生产实测 sz002122 缺 20261120、
+        sz002872 缺 20261123、sh603595 缺 20261125）两边都看不见：
+        EOD 判不出来，backfill 又没人跑。缺口就这么躺了 10 天。
+
+        这里只补 `gap_pending` 里点名的票（不扫全宇宙），所以代价可控：
+        正常 0 条时是一次 `SELECT`，有缺口时最多几条 × 300ms。
+        补完由 `backfill` 自己的逻辑清标记 / 自增 `attempts`。
+        """
+        from jobs.backfill import backfill
+
+        try:
+            pending = [row[0] for row in conn.execute("SELECT code FROM gap_pending")]
+        except Exception:                          # noqa: BLE001 —— 查不了就跳过
+            log.warning("读取缺口列表失败", exc_info=True)
+            return
+        if not pending:
+            return
+        log.info("自动补缺口 %d 只：%s", len(pending), ", ".join(pending[:10]))
+        # `http` 在 `make_scheduler` 里没有局部变量——唯一出口挂在主源上，
+        # 从 `reg.primary.http` 取，保证与其它作业走**同一个限速器与记账钩子**
+        # （自己 new 一个 Http 就等于绕过限额，还会让 `upstream_calls` 少记）。
+        http = getattr(getattr(reg, "primary", None), "http", None)
+        if http is None:
+            log.warning("缺口自愈缺少 http 出口，跳过")
+            return
+        try:
+            report = backfill(cfg, http, conn, codes=pending, count=GAP_HEAL_COUNT,
+                              sleep_s=0.3, resume=False)
+        except Exception:                          # noqa: BLE001 —— 不能拖死调度器
+            log.warning("缺口自愈失败", exc_info=True)
+            if dispatcher is not None:
+                with _write_lock(loops):
+                    dispatcher.alert("gap_heal", "缺口自愈任务异常（上游可能不可用）", "P2")
+            return
+        log.info("缺口自愈完成：补成 %d、未补上 %d、失败 %d",
+                 report.done, report.gap_unfilled, report.failed)
+        if report.failed and dispatcher is not None:
+            with _write_lock(loops):
+                dispatcher.alert(
+                    "gap_heal",
+                    f"缺口自愈有 {report.failed} 只取数失败（共 {len(pending)} 只）", "P2")
+
+    def eod_watchdog_job():
+        """**收盘后确认当天 EOD 真的落了盘**（v0.2.193）。
+
+        为什么需要它：EOD 的补跑判据是「`eod.<date>` marker 不存在」，
+        而那个判据**只在 `startup_recovery`（容器启动）时被检查**。
+        2026-12-01 的现场就是这样：15:05 的 EOD 撞锁失败、按设计不写 marker，
+        但容器此后没有重启，于是**整天没有任何人来看这个缺口**——
+        没有 bar、没有选股池，`/tmp/jobs_healthy` 照常刷新，Docker 显示 healthy，
+        `self_check`（08:55，看的是**上一个**交易日）也不会报。
+        唯一能发现它的是用户翻页面时觉得"今天怎么没数据"。
+
+        **补跑直接复用 `eod_job`**，不另写一份：它已经包含
+        `run_eod` → `after_close`（出池）→ 写 marker → 撞锁重试。
+        只补 `run_eod` 会留下"有 bar 但没有选股池"的半残状态——
+        2026-12-01 的人工恢复就得手工补两次。
+        """
+        if not is_trading_day(clock.now()):
+            return
+        day = clock.today()
+
+        def _done():
+            return conn.execute(
+                "SELECT 1 FROM job_state WHERE name = ?", (f"eod.{day}",)).fetchone() is not None
+
+        if _done():
+            return                                  # 正常路径：一声不响
+        log.warning("EOD 终检：%s 没有完成标记，就地补跑（含出池）", day)
+        status = eod_job()                          # 自带锁、重试、marker 与 P0 告警
+        if status == "done":
+            log.warning("EOD 终检：%s 补跑成功", day)
+            return
+        if status == "skipped":
+            # 上游快照还停在上一交易日（半天休市/数据源延迟）。不是我们的错，
+            # 但用户看到的就是"今天没数据"，必须给个理由。
+            if dispatcher is not None:
+                with _write_lock(loops):
+                    dispatcher.alert(
+                        "eod_job", f"收盘终检：{day} 的 EOD 被跳过（上游无当日快照）", "P1")
+            return
+        # `failed`：`eod_job` 自己已经发过 P0（含重试耗尽的原因），这里不再重复。
 
     def backup_health_job():
         """**每天**查备份是否断档 +清半截备份（不看交易日、不看周末）。
@@ -306,7 +663,13 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         为什么独立成 job而不是塞进 `self_check_job`：`self_check()`会拉行情
         快照、发 ntfy、跑一次 LLM；周末这些都没意义。备份在23:30跑、库7×24
         在写，检查它没有理由跟着交易日走——但也不该顺带把别的探测带进周末。
+
+        ⚠️ docstring 必须在**第一句**（v0.2.227 评审 P2）：原来开关的提前
+        return 写在它前面，这个字符串就不再是 docstring，`__doc__` 变 None。
         """
+        if not _backup_enabled():
+            logging.getLogger("jobs").info("备份已停用，跳过备份健康检查")
+            return
         try:
             gone = prune_orphan_tmp(Path(data_dir) / "backups")
             if gone:
@@ -322,7 +685,19 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
             log.warning("备份陈旧检查失败", exc_info=True)
 
     def self_check_job():
-        result = self_check(cfg, conn, clock, reg=reg)
+        # **自检自己也得被看见**（v0.2.207，审查发现）：原来这里裸调，
+        # `self_check` 一抛异常，`state["self_check"]` 就停在上一天的值，
+        # `/api/status` 照旧显示绿——「自检挂了」恰恰是最没人知道的那种坏。
+        # 同文件的 disk/cleanup/archive/backup 都有 try + 告警，只有这里漏了。
+        try:
+            reasons: dict[str, str] = {}
+            result = self_check(cfg, conn, clock, reg=reg, reasons=reasons)
+        except Exception:                   # noqa: BLE001 —— 自检失败不能把调度搞挂
+            log.warning("自检执行失败", exc_info=True)
+            if dispatcher is not None:
+                with _write_lock(loops):
+                    dispatcher.alert("self_check", "自检执行失败（异常，详见日志）", "P1")
+            return
         state["self_check"] = result        # 心跳下一次会把 self_check 一起写进去，不会互相覆盖
         with _write_lock(loops), _heartbeat_lock:
             row = conn.execute(
@@ -335,7 +710,11 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
                     (clock.now().isoformat(), _json(detail)),
                 )
         if not all(result.values()) and dispatcher is not None:
-            failed = ",".join(k for k, v in result.items() if not v)
+            # **告警要说清为什么**（v0.2.252）：`自检失败：llm` 背后是三件处置完全不同的事
+            # （`HTTP 401` 换密钥、`HTTP 429` 是额度、`ConnectTimeout` 才是链路），
+            # 而 `push_log` 是唯一活得比容器久的地方——进程日志随重建清空（v0.2.240 教训）。
+            failed = ",".join(f"{k}({reasons[k]})" if reasons.get(k) else k
+                              for k, v in result.items() if not v)
             with _write_lock(loops):
                 dispatcher.alert("self_check", f"自检失败：{failed}", "P1")
 
@@ -370,13 +749,51 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         # （实测连 `logger.info` 都进不去），只靠日志排障会瞎。
         # 文件小、每轮一行、自动截断，排查"这次到底跑没跑"时直接 cat。
         _trace(f"actions_refresh 开始 (mcp={type(mcp).__name__ if mcp is not None else 'None'})")
-        refine_actions, refine_susp = make_refresh_hooks(mcp, cfg, conn)
+        refine_actions, refine_susp = make_refresh_hooks(mcp, cfg, conn, clock)
         if refine_actions is None:
             _trace("actions_refresh 跳过：westock 客户端不具备取数能力")
             return
         try:
             # 取数在锁外、写库在锁内，见 `_actions` 的说明
-            n = refine_actions(_write_lock(loops))
+            n = refine_actions(_write_lock(loops), now=clock.now())
+            # **`None` = 取数失败，必须有人知道**（v0.2.196）：这个 job 每 2 分钟
+            # 跑一次，生产实测 `refresh_actions.last` 停在 20261117——除权数据
+            # **15 天没刷新过一次**，而它只写 `log.warning` + 一行 `_trace` 文件。
+            # 除权数据是 `daily_bars_adj.factor` 的输入，陈旧会让新除权股的
+            # 前复权价格错（实测这类偏差 6%~19%），界面上完全看不出来。
+            # 每 2 分钟告警会刷屏，所以一天只喊一次。
+            if n is None:
+                _trace("actions_refresh 取数失败（游标不动）")
+                if dispatcher is not None:
+                    with _write_lock(loops):
+                        key = f"alerted.actions_failed.{clock.today()}"
+                        # **顺序不能反**（v0.2.197，实机验证抓到的）：
+                        # 先 INSERT 去重键再调 `alert()` 会炸
+                        # `OperationalError: cannot start a transaction within a
+                        # transaction`——INSERT 已经隐式开了事务，而 `alert()`
+                        # 内部是 `with self.conn:`，二次 BEGIN 直接抛错。
+                        # 抛错后异常冒到外层 except，**告警一条都没发出去**，
+                        # 而去重键已经落下 → 当天余下时间彻底静默。
+                        #
+                        # 正确顺序：先告警（它自己管事务），拿到返回值确认真的发出去了，
+                        # 再记去重键。`alert()` 的返回值语义见它的 docstring：
+                        # 维护模式/30 分钟冷却都会返回 False。
+                        seen = conn.execute(
+                            "SELECT 1 FROM job_state WHERE name = ?", (key,)).fetchone()
+                        if seen is None:
+                            sent = dispatcher.alert(
+                                "actions", "除权数据刷新失败（上游无响应）："
+                                "前复权因子会停在旧值，新除权股的价格会算错", "P1")
+                            if sent:
+                                with conn:
+                                    conn.execute(
+                                        "INSERT OR REPLACE INTO job_state(name, value)"
+                                        " VALUES (?, '1')", (key,))
+                            else:
+                                # 没发出去就不记账：2 分钟后的下一轮再试
+                                # （`alert` 自己有 30 分钟冷却，不会刷屏）
+                                _trace("除权告警未发出（冷却或维护模式），本轮不记账")
+                    return
             # 停牌很便宜（1 个请求），每轮顺手带上；**写库同样要持锁**
             # （它写 suspension_calendar，与 tick 共享同一个 conn）
             if refine_susp is not None:
@@ -408,10 +825,15 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
     # 解释 hour/minute，15:05 的 eod 会跑到北京时间 23:05。
     sched.add_job(eod_job, CronTrigger(hour=15, minute=5, day_of_week="mon-fri", timezone=SH),
                     id="eod", **JOB_DEFAULTS)
+    sched.add_job(eod_watchdog_job,
+                    CronTrigger(hour=15, minute=45, day_of_week="mon-fri", timezone=SH),
+                    id="eod_watchdog", **JOB_DEFAULTS)
     sched.add_job(cleanup_job, CronTrigger(hour=16, minute=0, day_of_week="mon-fri", timezone=SH),
                     id="cleanup", **JOB_DEFAULTS)
     # 磁盘巡检**每 10 分钟**，与交易日/盘中窗口无关（磁盘不看开市）
     sched.add_job(disk_job, "interval", minutes=10, id="disk", **JOB_DEFAULTS)
+    # 告警补发与磁盘巡检同频：ntfy 短暂抽风通常几分钟内恢复，拖久了通知就过期了
+    sched.add_job(push_retry_job, "interval", minutes=10, id="push_retry", **JOB_DEFAULTS)
     # 15:30 归档 `agent_turn`（90 天前移到 archive 表，不删）。**不注册就永远不跑**：
     # 批1 的 cleanup 不管这张表，回合表会无限增长
     sched.add_job(archive_job, CronTrigger(hour=15, minute=30, day_of_week="mon-fri",
@@ -427,12 +849,28 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
     sched.add_job(backup_health_job,
         CronTrigger(hour=8, minute=55, timezone=SH),
         id="backup_health", **JOB_DEFAULTS)
+    # **缺口自愈**：09:35 跑（开盘后 5 分钟，避开 09:30 的竞价/开盘作业尖峰），
+    # 每天一次、不看交易日——周末补上周五漏下的洞同样有意义，而且周末上游
+    # 空闲、限速器不会跟盘中三循环抢。
+    # 这个 job 存在的理由见 `gap_heal_job` 的 docstring：`backfill` 原先
+    # 只有命令行入口，EOD 又只看最后一根 bar，中间的空洞没有任何人负责。
+    sched.add_job(gap_heal_job,
+        CronTrigger(hour=9, minute=35, timezone=SH),
+        id="gap_heal", **JOB_DEFAULTS)
     sched.add_job(members_job,
                     CronTrigger(hour=8, minute=50, day_of_week="mon-fri", timezone=SH),
                     id="members", **JOB_DEFAULTS)
     sched.add_job(auction_job,
                     CronTrigger(hour=9, minute=25, second=30, day_of_week="mon-fri", timezone=SH),
                     id="auction", **JOB_DEFAULTS)
+    # 竞价补跑：09:25:00 撮合、09:30:00 开盘，这中间的量就是竞价量。
+    # market 快照循环约 60 秒一轮，09:25:30 那一刻缓存里可能还是 09:24:xx 的
+    # （集合竞价没撮合，累计量恒为 0）——`capture_auction` 会拒收并拒绝落库。
+    # 09:27:30 再来一轮：距撮合 150 秒，必然至少有一轮撮合后的快照。
+    # 同一分钟里两轮不会都落库：第一轮采到就写了 `auction.<day>` 标记。
+    sched.add_job(auction_job,
+                    CronTrigger(hour=9, minute=27, second=30, day_of_week="mon-fri", timezone=SH),
+                    id="auction_retry", **JOB_DEFAULTS)
     sched.add_job(close_digest_job,
                     CronTrigger(hour=15, minute=10, day_of_week="mon-fri", timezone=SH),
                     id="close_digest", **JOB_DEFAULTS)
@@ -516,49 +954,79 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
     return sched, state
 
 
-def self_check(cfg, conn, clock, reg=None, http=None) -> dict[str, bool]:
-    """08:55 自检四项：上游快照 / ntfy / 池子 / LLM。键固定，心跳与告警共用这一份。"""
+def self_check(cfg, conn, clock, reg=None, http=None, reasons=None) -> dict[str, bool]:
+    """08:55 自检四项：上游快照 / ntfy / 池子 / LLM。键固定，心跳与告警共用这一份。
+
+    `reasons`（可选）：失败项的原因写进来（`{"llm": "HTTP 401"}`），供告警文案用。
+    2026-12-16 08:55:10 那条 P1「自检失败：llm」就是这个信息缺口：异常被下面的
+    `except` 吞成 False、进程日志又随容器重建清空，事后只能靠「告警正好落在
+    第 10 秒」反推是探针超时——401（密钥）、429（额度）、超时三件事处置完全不同。
+    """
     out = {"upstream": False, "ntfy": False, "pool": False, "llm": False}
+    why = reasons if reasons is not None else {}
+
+    def _fail(key: str, reason: str) -> None:
+        out[key] = False
+        why[key] = reason
+
     try:
         if reg is not None:
             quotes, _ = reg.snapshot(["sh000001"])
             out["upstream"] = bool(quotes)
-    except Exception:                              # noqa: BLE001
-        out["upstream"] = False
+    except Exception as exc:                       # noqa: BLE001
+        _fail("upstream", type(exc).__name__)
     try:
         import httpx
 
         resp = httpx.get(f"{cfg.notify.ntfy_url}/v1/health", timeout=10,
                     trust_env=not _direct_http())
         out["ntfy"] = resp.status_code == 200 and (resp.json() or {}).get("healthy") is True
-    except Exception:                              # noqa: BLE001
-        out["ntfy"] = False
+        if not out["ntfy"] and resp.status_code != 200:
+            _fail("ntfy", f"HTTP {resp.status_code}")
+    except Exception as exc:                       # noqa: BLE001
+        _fail("ntfy", type(exc).__name__)
     try:
         cal = TradingCalendar(conn)
         prev = cal.prev(clock.today())
         out["pool"] = conn.execute(
             "SELECT 1 FROM pool WHERE trade_date = ? LIMIT 1", (prev,)).fetchone() is not None
-    except Exception:                              # noqa: BLE001
-        out["pool"] = False
+        if not out["pool"]:
+            _fail("pool", f"{prev} 无池子")
+    except Exception as exc:                       # noqa: BLE001
+        _fail("pool", type(exc).__name__)
     try:
-        out["llm"] = _llm_probe(cfg)
-    except Exception:                              # noqa: BLE001
-        out["llm"] = False
+        out["llm"] = _llm_probe(cfg, reasons=why)
+    except Exception as exc:                       # noqa: BLE001
+        _fail("llm", type(exc).__name__)
     return out
 
 
-def _llm_probe(cfg) -> bool:                       # pragma: no cover - 网络，单独单测
+#: LLM 自检探针的默认超时（秒）。
+#:
+#: **不能给 10 秒**：`config/llm.yaml` 记着同一站点的实测——中转站繁忙时段单次
+#: 调用 23–31 秒（连只回 1 个 token 的也是，网关排队），真回合因此配的是
+#: `agent_call_s: 0`（不设上限）+ 3 次重试。探针用 10 秒硬超时等于拿比业务
+#: 更严的尺子去量业务：2026-12-16 08:55:00 起第 10 秒推的那条 P1
+#: 「自检失败：llm」就是探针自己的 `timeout=10`，而 09:17:12 起当天 589 次
+#: 调用全部正常。站点显式配了正数的 `agent_call_s` 时按配置走（同一个口径）。
+LLM_PROBE_TIMEOUT_S = 45
+
+
+def _llm_probe(cfg, timeout_s: float | None = None,
+               reasons: dict | None = None) -> bool:   # pragma: no cover - 网络，单独单测
     """发一次最小补全，判断 LLM 链路是否可用。
 
-    三条口径（每条都对应一次真实误判）：
+    四条口径（每条都对应一次真实误判）：
 
     1. **url 从 yaml 或环境变量取**：`config/llm.env` 这个文件从来就不存在
-        （密钥在 `~/.config/stock-screener/llm.env`，由 compose `env_file` 注入成
-        环境变量）。旧实现读那个路径永远读不到 → `llm` 恒 False → 每天 08:55
-        误报 P1，把真故障淹掉。
+       （密钥在 `~/.config/stock-screener/llm.env`，由 compose `env_file` 注入成
+       环境变量）。旧实现读那个路径永远读不到 → `llm` 恒 False → 每天 08:55
+       误报 P1，把真故障淹掉。
     2. **必须带密钥**：不带 Authorization 时服务端返 401。
     3. **401/403 是故障，不是健康**：旧判据 `status_code < 500` 把鉴权失败当正常，
-        密钥过期时自检照样报绿——最该告警的情况恰好不告警。
+       密钥过期时自检照样报绿——最该告警的情况恰好不告警。
+    4. **超时按业务口径**（v0.2.252）：见 `LLM_PROBE_TIMEOUT_S`。失败时往
+       `reasons["llm"]` 写一行原因（异常类名或 `HTTP <status>`），写进告警正文。
     """
     import os
 
@@ -570,6 +1038,8 @@ def _llm_probe(cfg) -> bool:                       # pragma: no cover - 网络�
     url = (os.environ.get("LLM_BASE_URL")
             or getattr(getattr(cfg, "llm", None), "base_url", None) or "").strip()
     if not url:
+        if reasons is not None:
+            reasons["llm"] = "未配置 LLM_BASE_URL"
         return False
     key_env = str(getattr(getattr(cfg, "llm", None), "api_key_env", "") or "LLM_API_KEY")
     api_key = os.environ.get("LLM_API_KEY") or os.environ.get(key_env, "")
@@ -580,15 +1050,37 @@ def _llm_probe(cfg) -> bool:                       # pragma: no cover - 网络�
     model = (os.environ.get("LLM_MODEL")
                 or getattr(getattr(cfg, "llm", None), "model", None) or "").strip()
     if not model:
+        if reasons is not None:
+            reasons["llm"] = "未配置模型名"
         return False
-    resp = httpx.post(f"{url.rstrip('/')}/chat/completions", timeout=10,
+    if timeout_s is None:
+        configured = float(getattr(getattr(getattr(cfg, "llm", None), "timeouts", None),
+                                   "agent_call_s", 0) or 0)
+        timeout_s = configured if configured > 0 else LLM_PROBE_TIMEOUT_S
+    try:
+        resp = httpx.post(f"{url.rstrip('/')}/chat/completions", timeout=timeout_s,
                 trust_env=not _direct_http(),
                         headers=headers,
                         json={"model": model, "messages": [{"role": "user", "content": "ping"}],
-                            "max_tokens": 1})
+                            # **预算不能给 1**（v0.2.239）：deepseek-flash 先输出
+                            # 思考标记再给正文，1 个 token 会返回 finish_reason=length、
+                            # content 为空。生产实测 2026-12-15 08:55 自检报「LLM 故障」，
+                            # 而 09:17 的第一个回合就成功了——是探针自己在误报。
+                            # 探针只关心"链路通不通"，多出这几十个 token 的预扣可以忽略。
+                            "max_tokens": 64})
+    except Exception as exc:                       # noqa: BLE001
+        if reasons is not None:
+            reasons["llm"] = type(exc).__name__
+        return False
     # 4xx 一律不算健康：401/403 是密钥问题，404/400 是路径或参数问题，
     # 这些正是自检该报出来的；只有 2xx/3xx 才说明链路通。
-    return resp.status_code < 400
+    if resp.status_code >= 400:
+        if reasons is not None:
+            reasons["llm"] = f"HTTP {resp.status_code}"
+        return False
+    return True
+
+
 
 
 def _install_stack_dump() -> None:                  # pragma: no cover - 排障用
@@ -634,6 +1126,56 @@ def _trace(msg: str) -> None:                       # pragma: no cover - 排障�
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except OSError:
         pass
+
+
+def _run_eod_with_retry(run_eod, cfg, reg, conn, clock, log):
+    """跑 EOD；撞写锁就退避重试。返回 `(report, failed_exc)`，二者恰有一个非 None。
+
+    **为什么要重试**（v0.2.192，生产事故 2026-12-01）：15:05 的 EOD 抛
+    `sqlite3.OperationalError: database is locked`——不是"任务坏了"，而是
+    "这一刻没抢到写锁"（某个备份/回填/自愈正在跑）。整轮回滚后当天没有 bar、
+    没有选股池，只能等人工重启容器走 `startup_recovery` 补跑。
+
+    两道防线缺一不可：
+      · **独立连接**（`_own_connection`，busy_timeout=60s）：共享连接只有 5 秒，
+        且上面可能压着别的线程未提交的事务——EOD 一开大事务必输。
+      · **退避重试**：60 秒还不够的极端情形（备份拷 1.3G）留给这一层。
+
+    重试只在**锁冲突**时进行；逻辑错误立刻返回，不浪费时间也不掩盖问题。
+    """
+    last = None
+    for attempt in range(EOD_LOCK_RETRIES + 1):
+        if attempt:
+            delay = EOD_LOCK_RETRY_DELAY_S * attempt
+            log.warning("EOD 撞锁，%d 秒后重试（第 %d/%d 次）",
+                        delay, attempt, EOD_LOCK_RETRIES)
+            time.sleep(delay)
+        try:
+            return run_eod(cfg, reg, _own_connection(conn), clock), None
+        except Exception as exc:                   # noqa: BLE001
+            last = exc
+            if "locked" not in str(exc).lower():
+                log.exception("EOD 失败（非锁冲突，不重试）")
+                return None, exc
+            log.warning("EOD 第 %d 次尝试撞锁：%s", attempt + 1, exc)
+    log.error("EOD 锁冲突重试 %d 次后仍失败", EOD_LOCK_RETRIES)
+    return None, last
+
+
+def _sector_snapshot_codes(conn) -> list[str]:
+    """从板块快照里取板块代码（含 `gn_*`）。读不到就返回空列表，不抛。"""
+    try:
+        row = conn.execute(
+            "SELECT payload FROM snapshot_cache WHERE scope = 'sector'").fetchone()
+        if not row or not row[0]:
+            return []
+        payload = _json_load(row[0]) or {}
+        return [r.get("code") for r in payload.get("rows", []) if r.get("code")]
+    except Exception:                              # noqa: BLE001 —— 读不到就不补，别拖垮刷新
+        # **必须留痕**（v0.2.194）：静默返回空列表会让"概念板块永远补不上"
+        # 变成一个没人看得见的状态——轮转每天照跑、一个板块都不补，日志一行没有。
+        log.warning("读不到板块快照，本次跳过概念板块补齐", exc_info=True)
+        return []
 
 
 def _own_connection(conn):
@@ -711,12 +1253,14 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
     # 过期后每个工作日都会被当成交易日。这本身不致命——EOD 会被上游快照的日期闸
     # 挡成 `skipped`，而 `skipped` 立即 `break`、不会反复刷请求——但**没人会注意到
     # 表已经过期**，直到某天在节假日里看到莫名其妙的重试。
-    from core.clock import builtin_holidays
+    # v0.2.243 起 `calendar_stale_reason()` 用的是「内置表 + config/holidays.yaml」
+    # 合并后的最大值，判据只有一份（原来是这里另外用 max(builtin_holidays) 再算一遍，
+    # 于是运维往配置里补了假、这里照样喊过期）。
+    from core.clock import calendar_stale_reason
 
-    if builtin_holidays and _ymd(today) > max(builtin_holidays):
-        log.warning("节假日表已过期：末条 %d，今日 %d。之后的节假日会被当成交易日，"
-                    "请更新 core/clock.py 的 builtin_holidays",
-                    max(builtin_holidays), _ymd(today))
+    reason = calendar_stale_reason(SystemClock().now())
+    if reason:
+        log.warning("交易日历：%s", reason)
 
     # 跨日缺口：从「最后一次成功的 eod」之后逐日补跑（最多 5 天，避免一次开机跑一整天）
     cal = TradingCalendar(conn)
@@ -779,17 +1323,31 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
     # 46 小时内没有任何自愈动作，只在次日 08:55 报了一条 backup_stale。
     # `catch_up_missed_backup` 判断"今天该备但没备"就立刻补一份。
     try:
-        made = catch_up_missed_backup(conn, data_dir, clock)
-        if made is not None:
-            out["backup_catch_up"] = str(made)
-            log.warning("启动补备完成：%s", made)
+        # **补备也要按磁盘水位收缩份数**（v0.2.194，评审指出）：这里原来用默认
+        # `keep=5`，于是"磁盘 80%+ 时部署重启"——恰恰是最常见的情形——补一份备份
+        # 就又把份数轮回到 5，把上一处刚省下的空间还回去。
+        try:
+            from jobs.cleanup import disk_used_pct
+
+            _pct = disk_used_pct(data_dir)
+        except Exception:                          # noqa: BLE001 —— 读不到就按默认值
+            _pct = None
+        # **备份停用时不补备、也不做陈旧检查**（v0.2.218）：备份不跑，
+        # 陈旧检查每天都会报一条"备份过期"的 P0，那是必然的误报。
+        if _backup_enabled():
+            made = catch_up_missed_backup(conn, data_dir, clock,
+                                          keep=effective_keep(disk_pct=_pct))
+            if made is not None:
+                out["backup_catch_up"] = str(made)
+                log.warning("启动补备完成：%s", made)
     except Exception: # noqa: BLE001 ——补备失败不能拖死启动恢复
         log.warning("启动补备失败", exc_info=True)
-    try:
-        with write_lock:
-            check_backup_freshness(conn, data_dir, now=now, dispatcher=dispatcher)
-    except Exception: # noqa: BLE001 ——启动恢复不能被它拖死
-        log.warning("启动时备份陈旧检查失败", exc_info=True)
+    if _backup_enabled():
+        try:
+            with write_lock:
+                check_backup_freshness(conn, data_dir, now=now, dispatcher=dispatcher)
+        except Exception: # noqa: BLE001 ——启动恢复不能被它拖死
+            log.warning("启动时备份陈旧检查失败", exc_info=True)
     
     out["eod_days"] = closed[-5:]
     runner = run_eod
@@ -888,10 +1446,17 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
     return out
 
 
-def maintenance_on(conn) -> bool:
-    """维护模式：`job_state('maintenance.flag') == '1'` 时跳过全部告警。"""
-    row = conn.execute("SELECT value FROM job_state WHERE name='maintenance.flag'").fetchone()
-    return bool(row) and str(row[0]) == "1"
+def maintenance_on(conn, clock=None) -> bool:
+    """维护模式是否生效（**带 TTL**，判定统一在 `core/maintenance.py`）。
+
+    v0.2.209：原来只看 `flag == '1'`，置位后忘清就是无限期静默；现在没有
+    `until` 的老标记会被补一个 6 小时 TTL，到期自动恢复告警。
+    """
+    from core.maintenance import is_on
+    if clock is None:
+        from core.clock import SystemClock
+        clock = SystemClock()
+    return is_on(conn, clock)
 
 
 def _warn_if_placeholder_config(cfg) -> None:  # pragma: no cover - 进程入口
@@ -948,6 +1513,62 @@ def _setup_logging() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _warn_if_llm_config(cfg) -> None:
+    """**LLM 没配好别等到第一次调模型才炸**（v0.2.170）。"""
+    from core.config import llm_config_problems
+
+    for why in llm_config_problems(cfg):
+        log.warning("LLM 配置：%s", why)
+
+
+def _warn_if_calendar_stale() -> None:
+    """**内置交易日历过期不报错、只静默跑错**（v0.2.170）。
+
+    `is_trading_day()` 判据是「周一至周五 且 不在 `builtin_holidays` 里」，
+    而表只填到 2027 年。2028 年起，元旦/春节这些**落在工作日的假**会被当成
+    正常交易日：开盘扫描、EOD、agent 回合全部照跑，推出来的是空转，
+    日志里一个字都不提。启动时吼一声，别让它悄悄发生。
+    """
+    from core.clock import calendar_stale_reason
+
+    reason = calendar_stale_reason(SystemClock().now())
+    if reason:
+        logging.getLogger("jobs").warning("交易日历：%s", reason)
+
+
+class _DeferredLock:
+    """**延迟绑定**的锁转发器：`with` 时才去取真正的锁。
+
+    记账钩子在 `Http` 构造时就要给定，而 `SnapshotLoops`（锁的持有者）
+    在那之后才创建。传 `None` 会让记账绕过锁——生产已经因此丢过一整轮
+    `members` 记账。这个转发器在锁还没就绪时退化成"不加锁"，
+    就绪后与直接传锁完全等价。
+    """
+
+    def __init__(self, box: list):
+        self._box = box
+
+    def __enter__(self):
+        lock = self._box[0] if self._box else None
+        self._lock = lock
+        if lock is not None:
+            lock.acquire()
+        else:
+            # **无锁退化必须出声**（v0.2.189，codex 评审）：仓库的硬约定是
+            # "共享连接的所有访问都串行"。锁还没绑定时静默地不加锁，
+            # 就等于让记账绕过约定——正是它要修的那个问题。
+            # 这段时间只覆盖 `SnapshotLoops` 创建到 `_lock_box` 回填之间，
+            # 但"短暂违规"和"没违规"必须在日志里分得开。
+            log.warning("记账锁尚未绑定，本次记账无锁执行（应只在启动瞬间发生）")
+        return self
+
+    def __exit__(self, *exc):
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            lock.release()
+        return False
+
+
 def main() -> int:                                  # pragma: no cover - 进程入口
     from core.config import load_config
     from core.db import connect, migrate
@@ -961,15 +1582,33 @@ def main() -> int:                                  # pragma: no cover - 进程�
     _install_stack_dump()
     cfg = load_config(Path("config"))
     _warn_if_placeholder_config(cfg)
+    _warn_if_llm_config(cfg)
+    _warn_if_calendar_stale()
     conn = connect()
     migrate(conn)
     clock = SystemClock()
     from jobs.snapshot import make_recorder
 
     # 唯一出口带记账钩子：eod / members / backfill / auction 的 scope 才不会再恒为 0
+    #
+    # **锁要延迟绑定**：`loops` 在 `http` 之后才创建，而记账必须与其它共享连接访问
+    # 走同一把锁（否则这条 INSERT 会搭上别的线程的半条事务，回滚时一起消失——
+    # 生产 2026-11-30 08:50 的 members 记账就是这么全丢的）。
+    # 用一个转发器拿到"稍后才存在的锁"，`SnapshotLoops` 建好后填进去。
+    _lock_box: list = []
+
     http = Http({"tencent": RateLimiter(0.3), "sina": RateLimiter(0.3)},
-                on_request=make_recorder(conn, clock))
+                on_request=make_recorder(conn, clock, lock=_DeferredLock(_lock_box)))
     reg = SourceRegistry(TencentSource(http), SinaSource(http))
+
+    def _alert_locked(loops_obj, disp, kind, text, level="P0"):
+        """持写锁发告警——和本文件其它 alert 调用点保持同一约定。
+
+        `_write_lock()` 是 `make_scheduler` 里的局部函数，这里用不到；
+        直接取 `loops_obj.lock`（就是 `tick.lock`，两种写法等价）。
+        """
+        with loops_obj.lock:
+            return disp.alert(kind, text, level)
 
     detector = EventDetector(conn, clock, cfg)
     detector.seed_today()
@@ -979,11 +1618,29 @@ def main() -> int:                                  # pragma: no cover - 进程�
         cfg, reg, conn, clock,
         on_pool=tick.on_pool, on_sector=tick.on_sector,
         # 不接这行，「数据源连续失败 60 秒发 P0」永远不触发（告警只写在纸面上）
-        on_alert=lambda kind, text, level="P0": dispatcher.alert(kind, text, level),
+        #
+        # **必须和其它 alert 调用点一样持写锁**（v0.2.208，审查发现）：
+        # 这是全文件唯一一个不持锁就写 `push_log` 的调用点。快照线程抛错时
+        # 从这里进 `dispatcher.alert()`，而它内部第一步就是 `BEGIN IMMEDIATE`；
+        # 此刻别的线程（tick / 心跳）很可能正握着未提交事务（两者共用同一个 conn），
+        # 于是抛 `cannot start a transaction within a transaction`——
+        # 「上游连续失败 60 秒」这条 P0 告警**一条都发不出去**，异常还会继续冒到
+        # `_run_scope` 的 except 再撞一次，快照线程就可能直接退出。
+        #
+        # `loops` 在下一行才赋值：lambda 取的是闭包，调用时才解析，安全。
+        on_alert=lambda kind, text, level="P0": _alert_locked(
+            loops, dispatcher, kind, text, level),
         lock=tick.lock)
+
+    # 锁就绪后交给记账钩子（上面那个转发器从此指向真锁）
+    _lock_box[:] = [loops.lock]
 
     # 09:00 自选股导入读的是 `/state/westock.env`（D13 的可写挂载）
     _westock = _make_westock()
+    # **hooks 必须在 make_scheduler 之前建**（v0.2.196）：调度器里要挂一个
+    # 每日滚动刷新的 job，而以前只有 `startup_recovery` 拿得到这两个回调。
+    # 后果是生产实测 `refresh_actions.last` 停在 20261117——除权数据 15 天没刷新，
+    # 而"只在启动时推进、每次只推进 40 只"意味着全市场需要约 140 次重启才滚完一圈。
     sched, state = make_scheduler(cfg, conn, clock, loops=loops, tick=tick,
                                     dispatcher=dispatcher, reg=reg, mcp=_westock)
     # `startup_recovery` **自己管理锁**：它先 `loops.start()` 拉起快照线程，
@@ -997,7 +1654,7 @@ def main() -> int:                                  # pragma: no cover - 进程�
     # 期间被判 unhealthy（实测 Up 13 分钟 unhealthy，FailingStreak=9）。
     threading.Thread(target=_touch_loop, args=(state,), daemon=True).start()
 
-    refine_actions, refine_susp = make_refresh_hooks(_westock, cfg, conn)
+    refine_actions, refine_susp = make_refresh_hooks(_westock, cfg, conn, clock)
     startup_recovery(cfg, conn, clock, reg=reg, tick=tick, dispatcher=dispatcher, loops=loops,
                         refresh_actions=refine_actions, refresh_suspensions=refine_susp)
     # **必须在 startup_recovery 之后再算一次**：它可能耗时数十分钟，
@@ -1033,7 +1690,7 @@ def _make_westock():                                   # pragma: no cover - 进�
     return WestockMcp(env_path=Path("/state/westock.env"))
 
 
-def make_refresh_hooks(mcp, cfg, conn):
+def make_refresh_hooks(mcp, cfg, conn, clock=None):
     """返回 `(refresh_actions, refresh_suspensions)`；客户端不支持时返回 `(None, None)`。
 
     **这两个刷新从来没有真正跑过**：`startup_recovery` 有「键缺失或距上次 ≥7 天就补跑」
@@ -1064,7 +1721,11 @@ def make_refresh_hooks(mcp, cfg, conn):
 
     all_codes = [r[0] for r in conn.execute("SELECT code FROM stock_meta ORDER BY code")]
 
-    def _actions(lock=None):
+    def _actions(lock=None, now=None):
+        # **`now` 不能留空**：游标绕圈完成时的"完成戳"必须与调度/回放用同一个时钟。
+        # 原来加了个没人传的可选参，结果这个键在生产里永远不更新（评审指出）。
+        if now is None and clock is not None:
+            now = clock.now()
         """取一段、写库、前移游标。
 
         `lock` 给定时**取数在锁外、写库在锁内**：取数要发 4 个请求还带退避，
@@ -1078,16 +1739,26 @@ def make_refresh_hooks(mcp, cfg, conn):
         # 一轮只拉游标之后的一小段（上游限频决定了一次拉不完），下一轮接着走
         tail = actions_cursor(conn, all_codes)
         batch = tail[: ACTIONS_MAX_REQUESTS * 10]
-        actions, done = fetch_actions(mcp, batch, max_requests=ACTIONS_MAX_REQUESTS)
+        actions, done, answered = fetch_actions(
+            mcp, batch, max_requests=ACTIONS_MAX_REQUESTS)
         if actions is None:
-            return None                      # 失败：游标不动，下次重试同一段
+            # **整批都没拿到响应**（上游故障/限频）：游标原地不动才是对的——
+            # 一个字节都没收到时，"前移"等于把没确认的票静默跳过。
+            # 这里**不做"绕回"**（v0.2.198 评审后改）：能走到这里说明上游整体无响应，
+            # 那是瞬时故障，正确反应是原地等；绕回会丢掉已推进的位置，
+            # 一整圈 140 轮 × 4 请求 ≈ 560 次请求白花，占当日预算的 1/5。
+            # 真正的死锁是"答了空"那条路径，已由 `answered` 覆盖集解决。
+            return None                      # 报失败，调用方按天去重告警
+        # **只把"确实收到响应"的代码算作已处理**（v0.2.198，评审指出）：
+        # `answered` 由 `batch_dividend` 按**分块**给出——某个 chunk 回包了就把它
+        # 请求过的票整块算进来（空包也是答案），而**完全没回包的 chunk 一个都不算**。
+        # 原来用 `done if done else set(batch)` 兜底，会把"整块没响应"的票也前移，
+        # 那正是旧注释要防的静默跳过——修死锁不能靠猜。
         with (lock if lock is not None else nullcontext()):
             written = store_actions(conn, actions)
-            # **游标只按"确实收到响应的代码"推进**：限频伪装成空/残缺数据时，
-            # 没出现的票不能算处理过，否则滚动一圈约 3 天才再遇到。
-            # 用 `done` 而不是整个 `batch`，残缺返回也不会把缺失的票跳过去。
-            advance_actions_cursor(conn, all_codes, done,
-                                    start=batch[0] if batch else None)
+            advance_actions_cursor(conn, all_codes, set(answered) or done,
+                                    start=batch[0] if batch else None,
+                                    now=now)
         return written
 
     def _suspensions(lock=None):
@@ -1227,13 +1898,20 @@ def _cached_quotes(conn, scope: str) -> dict:
 
 
 def _auction_baselines(conn, today: int, cfg) -> dict[str, list[float]]:
-    """每只票最近 N 个交易日的竞价量（股），供 `eval_auction` 算量能异动。"""
+    """每只票最近 N 个交易日的竞价量（股），供 `eval_auction` 算量能异动。
+
+    **0 不算一个观测**：0 量的日子要么当天没撮合到，要么是采集时缓存还没撮合
+    （v0.2.260 之前的常态——实测 12-11 ~ 12-18 有 5 天全市场都是 0）。把 0 算进
+    均量会把基线压到真值的零头，下一天只要有真值就整片误报 `auction_vol`
+    （12-15 / 12-16 两天各 1200+ 条）。凑不满 `baseline_days` 个真实观测时
+    `eval_auction` 自己会跳过量能判定，这是它原本的行为，不是新加的静默。
+    """
     days = int(cfg.strategy.intraday.auction.baseline_days)
     out: dict[str, list[float]] = {}
     for code, vol in conn.execute(
             "SELECT code, auction_vol FROM auction_daily WHERE trade_date < ? "
             "ORDER BY trade_date DESC", (today,)):
-        if vol is None:
+        if vol is None or float(vol) <= 0:
             continue
         values = out.setdefault(code, [])
         if len(values) < days:

@@ -10,12 +10,17 @@
 from __future__ import annotations
 
 import functools
-from datetime import date, datetime, time
+import logging
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
+import yaml
+
 from core.config import load_config
+
+log = logging.getLogger(__name__)
 
 SH = ZoneInfo("Asia/Shanghai")
 
@@ -112,6 +117,25 @@ def snapshot_is_today(quote_ts: datetime, today: date) -> bool:
     return quote_ts.astimezone(SH).date() == today
 
 
+def snapshot_is_auction_window(quote_ts: datetime, today: date) -> bool:
+    """快照是不是落在当日集合竞价**撮合之后**的窗口 `[09:25, 09:30)`。
+
+    `capture_auction` 用它挡「缓存里的快照还是撮合前（09:14–09:25）的」：
+    竞价没撮合时累计成交量恒为 0（实测 2026-12-11 ~ 12-18 有 5 天全市场 5582 行
+    `auction_daily` 记成 0），拿它写基线会把竞价均量拉到真值的零头——下一天只要
+    有真值就整片误报 `auction_vol`（12-15 / 12-16 两天各 1200+ 条假异动）；
+    简报里的「高开/低开」也成了撮合前的虚拟价（12-18 简报 10 条竞价涨跌有 6 条
+    对不上真实开盘价，最离谱一条报「低开 -2.8%」、实际开盘 +0.07%）。
+
+    09:30 之后累计量混了连续竞价，不再是纯竞价量，同样不收。
+    """
+    if quote_ts.tzinfo is None:
+        local = quote_ts
+    else:
+        local = quote_ts.astimezone(SH)
+    return local.date() == today and _MATCH <= local.time() < _OPEN
+
+
 def _minutes_between(start: time, end: time) -> int:
     return (end.hour * 60 + end.minute) - (start.hour * 60 + start.minute)
 
@@ -147,6 +171,89 @@ builtin_holidays: frozenset[int] = frozenset(
         20271001, 20271004, 20271005, 20271006, 20271007,            # 国庆
     }
 )
+
+
+#: 内置节假日表覆盖到的最后一天。**过了这天，所有工作日都会被当成交易日。**
+CALENDAR_LAST_HOLIDAY = max(builtin_holidays) if builtin_holidays else 0
+#: 提前多少天开始提醒。留够时间等国办公布、再补表。
+#: 提醒的**起点**按「表末端 - 这个天数」算，不写死某个日期——否则运维补完表，
+#: 提醒仍会在旧日期上一直响。
+CALENDAR_WARN_DAYS = 100
+#: 兼容旧调用方的固定起点（内置表 2027-10-07 往前 100 天即 2027-06-29）。
+#: 只在表末端解析失败时作为回退值使用。
+CALENDAR_WARN_FROM = 20270701
+
+#: 运营补充的节假日文件（可选）。**补下一年的假不必再发版**：国办公布后把日期
+#: 加进这个文件，重启进程即可。格式见文件里的注释。
+HOLIDAYS_FILE = Path("config") / "holidays.yaml"
+
+
+@functools.lru_cache(maxsize=1)
+def extra_holidays() -> frozenset[int]:
+    """读 `config/holidays.yaml` 里的补充节假日；读不到/写坏了就当没有。
+
+    为什么需要它（v0.2.243）：内置表只到 2027-10-07，而新一年的安排要等国务院
+    办公厅公布。原来"补表"意味着改代码 + 发版，运维手上没有一条不必发版的路径。
+
+    读坏了只告警不崩：节假日表是兜底，不是主判据（主判据是 `sh000300` 的 bar）。
+    """
+    try:
+        raw = yaml.safe_load(HOLIDAYS_FILE.read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        return frozenset()
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("读 %s 失败（%s: %s），补充节假日按空处理", HOLIDAYS_FILE,
+                    type(exc).__name__, exc)
+        return frozenset()
+    items = raw.get("holidays") if isinstance(raw, dict) else raw
+    if not isinstance(items, (list, tuple)):
+        log.warning("%s 的 holidays 不是列表，已忽略", HOLIDAYS_FILE)
+        return frozenset()
+    out: set[int] = set()
+    for item in items:
+        try:
+            out.add(int(str(item).strip()))
+        except (TypeError, ValueError):
+            log.warning("%s 里有不是日期的条目 %r，已跳过", HOLIDAYS_FILE, item)
+    return frozenset(out)
+
+
+def holidays_all() -> frozenset[int]:
+    """内置表 + 配置文件补充表。"""
+    return builtin_holidays | extra_holidays()
+
+
+def calendar_stale_reason(now) -> str | None:
+    """内置交易日历是不是快过期了 / 已经过期了；返回原因，否则 `None`。
+
+    **过期不报错、只静默跑错**（v0.2.170）：`is_trading_day()` 的判据是
+    「周一至周五 且 不在 `builtin_holidays` 里」。表只填到 2027 年，
+    2028 年起元旦/春节/清明/劳动节/端午/中秋/国庆这些**工作日里的假**会被
+    当成正常交易日：jobs 照常开盘扫描、跑 EOD、agent 照常跑回合烧预算，
+    推出来的却是「无行情」的空转，而且日志里一个字都不会提。
+
+    调用方在进程启动时打一条 warning 即可，不影响任何判定。
+    """
+    day = getattr(now, "date", lambda: now)()
+    ymd = int(day.strftime("%Y%m%d"))
+    last = max(holidays_all() or {0})
+    if ymd > last:
+        return (f"节假日表只到 {last}，今天 {ymd} 已经超出：工作日的法定假日会被"
+                f"当成交易日（开盘扫描/EOD/回合都会空跑）。把新日期加进 "
+                f"{HOLIDAYS_FILE}（格式见文件注释）后重启，不必发版")
+    # 提醒窗口跟着表的**末端**走（原来写死 20270701，运维往配置里补了 2028 的日期
+    # 之后仍然照喊"已进入边界"，等于把配置这条路堵了一半）。
+    warn_from = CALENDAR_WARN_FROM
+    try:
+        warn_from = int((_as_date(last) - timedelta(days=CALENDAR_WARN_DAYS))
+                        .strftime("%Y%m%d"))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    if ymd >= warn_from:
+        return (f"节假日表只到 {last}，今天 {ymd} 已进入该边界（还剩不到"
+                f" {CALENDAR_WARN_DAYS} 天）：把新年度的日期加进 {HOLIDAYS_FILE}"
+                f"（格式见文件注释）后重启，不必发版")
+    return None
 
 
 @functools.lru_cache(maxsize=1)
@@ -199,7 +306,7 @@ class TradingCalendar:
         if self._max is None or d <= self._max:
             # 历史区间内没有这根 bar → 那天休市（节假日、停市）。
             return False
-        return _as_date(d).weekday() < 5 and d not in builtin_holidays
+        return _as_date(d).weekday() < 5 and d not in holidays_all()
 
     def open_time(self, d: int) -> str | None:
         """交易日返回开盘时刻常量，非交易日返回 `None`（视为休市）。"""

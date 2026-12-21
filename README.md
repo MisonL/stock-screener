@@ -1,14 +1,20 @@
 # A 股跌深横盘突破盯盘 agent
 
-一套自托管的 A 股盯盘系统：每天盘后从全市场筛出「**跌深 → 横盘缩量 → 放量突破**」形态的候选池，盘中实时检测突破并通过手机推送提醒，同时有一个 LLM agent 在事件发生时做上下文判断。
+**一个人的自托管盯盘系统**：每天盘后从全市场筛出「**跌深 → 横盘缩量 → 放量突破**」形态的候选池，盘中实时检测突破并通过手机推送提醒，同时有一个 LLM agent 在事件发生时做上下文判断。
 
 不是荐股软件，不是自动交易。它做的是**把符合特定形态的票筛出来并告诉你为什么**，决策仍然是你自己的。
+不做多用户、多副本、多市场——单实例 SQLite + 一个网页口令，就是为了一个人在一台机器上长期跑。
+
+![界面轮播：首页、观察池、信号、工作日志、个股](docs/assets/demo.gif)
+
+*画面来自 `make demo` 生成的合成演示库，不是真实持仓或真实行情。*
 
 > ### ⚠️ 部署前必读
 >
-> 1. **必须设网页口令**：不设 `SS_WEB_PASS` 时**所有接口都不鉴权**。本项目的默认
->    部署方式（Cloudflare Tunnel + 域名）是**公网可达**的——不设口令等于把状态、
->    观察池、聊天接口全部对外开放，而 `/api/chat` 每调一次都会**花你自己的 LLM 预算**。
+> 1. **公网部署必须设网页口令**：`public_host` 一旦改成真域名、而 `SS_WEB_PASS` 为空，
+>    `api` **会拒绝启动**（`api/main.py` 的 fail-closed 检查，容器直接 unhealthy）。
+>    本地调试时 `public_host` 留着 `example.com`、口令留空仍可启动，那时接口不鉴权——
+>    所以别把没设口令的实例挂到公网上，`/api/chat` 每调一次都**花你自己的 LLM 预算**。
 >    详见「快速开始」里的 `web.env`。
 > 2. **数据源是非官方接口**：A 股行情接口没有官方授权，随时可能变更或封禁，
 >    使用前请自行判断合规性。见文末「免责」。
@@ -21,8 +27,14 @@
 
 - **盘后选池**：全市场约 5500 只票，按 A/B 两组因子打分排序，取 Top N 进观察池，每只带分项因子值
 - **盘中检测**：09:15–15:05 每秒 tick，检测已入池股票的放量突破，写事件、发推送
-- **集合竞价**：09:25:30 抓一次竞价数据，识别高开/低开异动
+- **集合竞价**：09:25 撮合后抓竞价数据（09:25:30 首跑、09:27:30 补跑，只认撮合后 09:25–09:30 的快照），识别高开/低开与量能异动
 - **LLM 盯盘**（可选）：事件触发时由模型结合上下文判断是否值得打扰你，产出可读的理由
+- **预算配速**：额度花得比交易时段进度快时，心跳与自排回访**主动让路**，把额度留给
+  下午的真行情（事件回合永远放行）。不配速的话 agent 常常上午就把一天的额度烧光。
+  日预算上限在 `config/llm.yaml` 的 `budget.agent` / `budget.chat`（`[输入, 输出]`），
+  **出厂默认 `[0, 0]` = 不限**——此时硬上限与配速都不生效，用量照旧记账
+- **盘后补答**：当天没跑成的回访，等收盘数据定盘后用真实收盘价回答一条，而不是等次日静默作废；
+  一条消息最多点名 6 只个股 + 3 个指数 + 3 个板块，没答上的会在摘要里点名说没回答
 - **网页**：观察池、信号列表、事件流、agent 工作日志、聊天
 - **推送**：自建 ntfy，手机 App 订阅，支持去重、合并、每日上限、P0/P1/P2 分级
 
@@ -34,6 +46,46 @@
 | 盘后检测突破 | 突破是分时行为，盘后看收盘价已经错过买点 |
 | 荐股 / 预测涨跌 | 只做形态筛选和事实呈现 |
 | 回测收益 | 没有历史成交回放引擎，不要拿它当策略验证工具 |
+
+---
+
+## 十分钟看到效果
+
+不想先接数据源，也可以先把整条链路跑一遍：`make demo` 会用**合成数据**建一份演示库
+（130 只「样例」票 × 300 根日线，外加信号/回合/推送样本），真的调用
+`jobs.build_pool` 的因子链出池，再用这份库启动网页。不联网，不碰任何行情接口，
+也不会写你的生产配置。
+
+```bash
+make demo          # 首次会先构建 dev 镜像；跑完打开 http://127.0.0.1:8088
+# Ctrl-C 停止
+```
+
+本机实测（Mac + Docker Desktop，dev 镜像已构建）：生成到出池约 15 秒，服务启动约 9 秒。
+首次还要先构建镜像，时间取决于网络和机器。
+
+<details>
+<summary>看细节：观察池、信号、工作日志、个股 K 线</summary>
+
+![观察池](docs/assets/demo-pool.png)
+
+![信号](docs/assets/demo-signals.png)
+
+![工作日志：每一回合看了什么、为什么沉默](docs/assets/demo-agent-log.png)
+
+![个股页：箱体与位置](docs/assets/demo-stock.png)
+
+</details>
+
+演示库落在 `data/demo.db`（已在 `.gitignore` 里），删掉文件即可重来。想换规模或基准日，
+用同一个镜像自己跑（`--help` 有全部参数）：
+
+```bash
+docker run --rm -v "$PWD":/app -w /app --user "$(id -u):$(id -g)" ss-dev \
+  python scripts/make_demo_db.py --stocks 60 --as-of 20261216
+```
+
+**别拿演示库当真实行情用**：里面的价格、成交量、信号全是生成的。
 
 ---
 
@@ -117,10 +169,20 @@ docker compose -f deploy/docker-compose.yml --project-directory . exec api \
 ```bash
 docker compose -f deploy/docker-compose.yml --project-directory . build api
 docker compose -f deploy/docker-compose.yml --project-directory . \
-  --profile tools run --rm backfill python -m jobs.backfill --years 3
+  --profile tools run --rm backfill python -m jobs.backfill
 ```
 
-回填是**限速**的（每请求间隔 300ms），3 年全市场大约需要数小时。可以先 `--limit 500` 试跑。
+`backfill` **没有 `--years` 参数**（v0.2.207 修正，此前这里写的命令会直接
+`unrecognized arguments` 退出）。每只票默认拉 **1700 根**日线（约 7 年，远超
+选池要求的 265 日）；想少拉就传 `--count`：
+
+```bash
+# 只拉约 3 年（250 根/年），且先试 500 只
+... run --rm backfill python -m jobs.backfill --count 750 --limit 500
+```
+
+回填是**限速**的（每请求间隔 300ms），全市场大约需要数小时。中断后重跑会自动
+续跑（判据是 `fetch_log.status`，不是根数）。
 
 ### 3. 启动
 
@@ -145,6 +207,9 @@ docker compose -f deploy/docker-compose.yml --project-directory . up -d api jobs
 - 每个 scope 的调用都记进 `upstream_calls`，可查用量
 - 主源失败自动降级到备源，两个都失败发 P0 告警
 
+接口清单、降级判据、换源步骤与合规边界见 [`docs/datasource.md`](docs/datasource.md)。
+一句话：**这些都是非官方接口**，一个部署只跑一份 `jobs`（腾讯是 IP 级 WAF，并发会一起被封）。
+
 **自选股**数据依赖 westock MCP（个人账号登录态，工具包 `westock-data-clawhub`）。
 凭据放在 `~/.config/stock-screener/state/westock.env`（见 RUNBOOK §1）。没有账号时
 自选股为空，其余功能不受影响。
@@ -164,6 +229,9 @@ docker compose -f deploy/docker-compose.yml --project-directory . up -d api jobs
   超出范围后会退化成「工作日即交易日」，元旦/春节会被当成交易日。跨年前要补表。
 - **上游接口随时可能变**：解析逻辑没有版本协商，对方改字段就会直接失败（会发 P0）。
 - **单实例设计**：共享同一个 SQLite 与同一份上游限速预算，不支持多副本部署。
+- **LLM 冗余要自己配**：默认只有 1 个端点，`llm.fallbacks` 为空时故障转移**不会生效**——
+  供应商一旦不可用，agent 会整段静默（启动日志会明确告警）。配置方法见 RUNBOOK §7.6。
+- **推送没有下游回执**：只记到「ntfy 已接受」，手机是否真的收到系统无法确认。
 
 ---
 
@@ -188,6 +256,26 @@ make release VERSION=0.3.0 APPLY=1 # 真执行
 
 运维手册见 [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)——里面有备份恢复、演练、故障处置的具体命令。
 
+## 版本与变更
+
+发版用 `vX.Y.Z` 的 annotated git tag，**不发 GitHub Release**——每个 tag 对应
+`CHANGELOG.md` 里同名小节，那是唯一的变更记录。
+
+```bash
+# 线上跑的是哪一版
+curl -s https://<你的域名>/healthz          # {"ok":true,"version":"x.y.z"}
+
+# 从旧版升到新版：拉 tag、重建、重启（发版说明见 CHANGELOG 对应小节）
+git fetch --tags && git checkout v0.2.242
+SS_DEPLOY_HOST=your-server SS_DEPLOY_DIR=~/stock-screener python3 scripts/deploy.py
+
+# 两版之间改了什么（把两个 tag 换成你要比的版本）
+# https://github.com/MisonL/stock-screener/compare/v0.2.241...v0.2.242
+```
+
+升级前先看 `CHANGELOG.md` 的小节标题：破坏性变更（配置键改名、推送口径变化、
+数据库迁移）都会写在同一节里。
+
 ---
 
 ## 目录
@@ -195,6 +283,7 @@ make release VERSION=0.3.0 APPLY=1 # 真执行
 | 路径 | 内容 |
 |---|---|
 | [`docs/strategy.md`](docs/strategy.md) | 策略与因子的完整定义 |
+| [`docs/datasource.md`](docs/datasource.md) | 数据源清单、降级与换源、合规边界 |
 | [`docs/architecture.md`](docs/architecture.md) | 服务拓扑、数据流、关键设计决策 |
 | [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) | 运维手册 |
 | `config/` | 策略参数、推送配置、交易日历兜底 |

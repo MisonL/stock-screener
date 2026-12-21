@@ -85,7 +85,9 @@ class FakePusher:
         self.grounded.append(grounded)
         return "push-2"
 
-    def agent_note(self, decision, grounded, code=None, target=None):
+    def agent_note(self, decision, grounded, code=None, target=None, *, critical=False):
+        # `critical` 是 v0.2.151 加的（极端行情可突破通道 B 日上限）：
+        # 假件签名必须同步，否则真实调用一到就 TypeError。
         self.agent_note_calls += 1
         self.grounded.append(grounded)
         self.agent_note_args.append((code, target))
@@ -97,16 +99,6 @@ class FakePusher:
         return "push-4"
 
 
-class MemoryStub:
-    def recall(self, conn, target, now):
-        return []
-
-    def write(self, *a, **k):
-        return 1
-
-    def supersede(self, *a, **k):
-        pass
-
 
 @pytest.fixture
 def conn(tmp_path):
@@ -115,14 +107,15 @@ def conn(tmp_path):
     return c
 
 
-def deps_for(conn, script=None, pusher=None, rendered=None):
+def deps_for(conn, script=None, pusher=None, rendered=None, limits=None):
     clock = FixedClock(T0)
     return Deps(conn=conn, cfg=CFG, clock=clock, llm=FakeLlm(script),
-                budget=Budget(conn, "agent", CFG.llm.budget.agent),
+                budget=Budget(conn, "agent",
+                              limits if limits is not None else CFG.llm.budget.agent),
                 tools=ToolRegistry(conn, CFG, clock, mcp=None),
                 render=rendered or (lambda t: Rendered("…", 1, False, {})),
                 pusher=pusher if pusher is not None else FakePusher(),
-                memory=MemoryStub(), westock=None)
+                westock=None)
 
 
 def emit(speak=True, body=None, why_silent=None, **extra):
@@ -183,6 +176,33 @@ async def test_no_tool_calls_is_invalid(conn):
     assert (await run(conn, script=[text_only("好的")])).decision.kind == "invalid"
 
 
+class _BrokenEmit:
+    """参数是坏 JSON 的 emit_decision：模拟生产 2026-12-17 10:17 的回合。"""
+
+    id = "emit_decision"
+
+    def __init__(self, raw):
+        self.name = "emit_decision"
+        self.function = SimpleNamespace(name="emit_decision", arguments=raw)
+
+    def get(self, key, default=None):
+        return getattr(self, key, default)
+
+
+async def test_invalid_emit_logs_args_length_not_content(conn, caplog):
+    """invalid 的 emit 参数只留**长度**样本：区分「截断」与「乱码」，
+    不把参数原文（可能含模型正文/间接的用户内容）写进日志（v0.2.227 同口径）。"""
+    import logging as _logging
+
+    raw = '{"speak": tr'
+    with caplog.at_level(_logging.WARNING, logger="agent.loop"):
+        r = await run(conn, script=[Step(tool_calls=[_BrokenEmit(raw)])])
+    assert r.decision.kind == "invalid"
+    msg = " ".join(rec.getMessage() for rec in caplog.records)
+    assert f"参数长度={len(raw)}" in msg
+    assert "speak" not in msg, "原文不能进日志"
+
+
 async def test_deadline_returns_timeout_with_rendered(conn):
     """超时回合仍带 rendered（wait_for 取消后 run_turn 局部变量全丢）。"""
     r = await run(conn, script=[Step(delay=30)], deadline=0.2)
@@ -238,9 +258,12 @@ async def test_ctx_grounding_without_tool_calls(conn):
 
 
 async def test_budget_exhausted_skips_model(conn):
-    d = deps_for(conn, script=[emit(speak=True)])
+    # **上限配 0 = 不限**（v0.2.256，仓库默认已改成 [0, 0]）：要测"额度用尽"
+    # 必须自己钉一个有限上限，再把它扣光。
+    limits = (1000, 100)
+    d = deps_for(conn, script=[emit(speak=True)], limits=limits)
     # 新模型没有"事后 charge"：直接把额度扣光（扣到限额）
-    d.budget.deduct(CFG.llm.budget.agent[0], CFG.llm.budget.agent[1])
+    assert d.budget.deduct(*limits), "前提不成立：有限额度没扣进去"
     r = await run_with_deadline(event_trigger(), d)
     assert r.decision.kind == "error" and "预算" in (r.why or "")
     assert d.llm.sent == []                                   # 一次模型都没调

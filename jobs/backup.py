@@ -38,7 +38,42 @@ class BackupBusy(RuntimeError):
     """
 
 
-def backup_db(conn, data_dir: Path, keep: int =7, clock=None) -> Path | None:
+#: 保留几份归档备份。原来 7 份 × 1.3 GB ≈ 9.1 GB，是**本项目在磁盘上最大的一块**
+#: （81.4 上 98G 盘用到 83%，其中镜像/构建缓存属于同机的其它项目，动不得）。
+#: 5 份 = 6.5 GB，仍覆盖一周的业务日，足够"发现某天数据坏了再回退"。
+#:
+#: 为什么不压 gzip：恢复手册（RUNBOOK §7.5）是 `cp market-YYYYMMDD.db market.db`，
+#: 压缩要把备份写入、轮换计数、断档检查（glob `market-*.db`）和恢复流程一起改——
+#: 这是**数据安全的最后一道防线**，为一个还没到紧张的磁盘水位不值得。
+BACKUP_KEEP = 5
+
+#: **磁盘紧张时自动少留几份**（v0.2.194）。2026-12-01 实测磁盘水位 87%，
+#: 触发 P1；当时 5 份备份占 6.2 GB，而库里 86% 是必需行情数据
+#: （`daily_bars` 630 MB + `daily_bars_adj` 602 MB），压不动。
+#:
+#: 为什么**不压缩**：模块顶部那段注释已经论证过——恢复手册是
+#: `cp market-YYYYMMDD.db market.db`，压缩要同时改备份写入、轮换计数、
+#: 断档检查（glob）和恢复流程，这是数据安全的最后一道防线。
+#: **宁可少留一份旧备份，也不动恢复路径。**
+#:
+#: 水位超过 `BACKUP_DISK_TIGHT_PCT` 时只留 `BACKUP_KEEP_TIGHT` 份（5 → 3）。
+#: 这只是让"本来也会被删的旧备份"早几天删，不改变任何恢复语义；
+#: 水位回到 80% 以下后自动恢复 5 份（无迟滞带——80% 上下抖动时份数会来回变，
+#: 但两种取值都安全，不值得为此加状态机）。
+BACKUP_DISK_TIGHT_PCT = 80.0
+#: 取 **3**（不是 2）：codex 评审指出，若连续两晚的备份都写坏了，只留 2 份时
+#: 唯一的好备份正好被轮转删掉。留 3 份仍省下约 2.6 GB，却保留"坏一份还有一份"的余量。
+BACKUP_KEEP_TIGHT = 3
+
+
+def effective_keep(default: int = BACKUP_KEEP, disk_pct: float | None = None) -> int:
+    """按磁盘水位决定这次留几份。读不到水位就按默认值，**不猜**。"""
+    if disk_pct is None:
+        return default
+    return min(default, BACKUP_KEEP_TIGHT) if disk_pct >= BACKUP_DISK_TIGHT_PCT else default
+
+
+def backup_db(conn, data_dir: Path, keep: int = BACKUP_KEEP, clock=None) -> Path | None:
     """备份到 `data_dir/backups/market-YYYYMMDD.db`；校验失败返回 `None`并发 P0。
 
     **同名 tmp +跨进程互斥**（Codex复核）：临时文件名由日期决定，两个备份
@@ -93,6 +128,13 @@ def _backup_locked(conn, out_dir: Path, final: Path, tmp: Path,
 
     os.replace(tmp, final) #原子改名：不会出现「写了一半的备份」
     _prune(out_dir, keep)
+    # **轮换失败要留痕**（v0.2.165，审查发现）：`_prune` 删除失败只是跳过，
+    # 原来既不打日志也不影响返回值。持续删不掉 → 份数超过 keep 且每天继续涨，
+    # 而新鲜度检查只看最新文件时间，永远不会发现。这里直接数一遍实际份数。
+    live = sorted(out_dir.glob("market-*.db"))
+    if len(live) > keep:
+        log.warning("备份轮换后仍有 %d 份（上限 %d）：有旧文件删不掉，磁盘会持续增长",
+                    len(live), keep)
     return final
 
 
@@ -146,6 +188,26 @@ def prune_orphan_tmp(out_dir: Path, *, max_age_s: float = ORPHAN_TMP_S,
             side = f.with_name(f.name + ext)
             if side.exists() and _try_unlink(side):
                 removed.append(side.name)
+
+    # **第三遍：正式备份旁边残留的伴生文件**（v0.2.200）。
+    # 正常备份不该有 `-shm`/`-wal`：它们只在"有人用可写方式打开过这个文件"时
+    # 才出现（验证/临时查询），用完没关干净就留下了。生产实测在
+    # `market-20261129.db-shm`(32K) / `-wal`(0B) 上留了两个月。
+    # 危害不是占空间，而是**歧义**：一份"旁边有 -wal 的备份"看起来像正在写，
+    # 真出事时没人敢确定它可用。
+    # 只在**主体存在**且**伴生超过宽限**时删：主体不在的由第二遍按 tmp 规则处理；
+    # 两小时内的可能是正在跑的验证，一律不碰。
+    for side in sorted(out_dir.glob("market-*.db-*")):
+        if side.suffix not in (".db-shm", ".db-wal", ".db-journal") \
+                and not side.name.endswith(("-shm", "-wal", "-journal")):
+            continue
+        stem = side.name.rsplit("-", 1)[0]
+        if not (out_dir / stem).exists():
+            continue                      # 主体不在：交给第二遍（tmp 规则）
+        if _too_young(side):
+            continue                      # 可能正在被验证
+        if _try_unlink(side):
+            removed.append(side.name)
 
     #第二遍：**主体已经不在了的孤儿伴生文件**。第一遍碰不到它们
     #（它们不匹配主体的 glob），不主动清就会一直留着。
@@ -203,7 +265,7 @@ def _prune(out_dir: Path, keep: int) -> None:
         log.warning("清理旧备份时出错（备份本身已成功）：%s", e)
 
 
-def catch_up_missed_backup(conn, data_dir, clock, *, keep: int =7,
+def catch_up_missed_backup(conn, data_dir, clock, *, keep: int = BACKUP_KEEP,
                            stale_h: int =29) -> Path | None:
     """启动时补一次**错过了的**每日备份；不需要补就返回 `None`。
 

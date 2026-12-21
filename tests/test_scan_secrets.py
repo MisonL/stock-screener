@@ -21,9 +21,11 @@ from scan_secrets import find  # noqa: E402
 
 
 @pytest.mark.parametrize("line", [
-    "DB_HOST=172.16.81.4",
-    "正在连 192.168.1.5 上的服务",
-    "url = http://10.0.0.12:8080/api",
+    # 私网地址样本一律**拼接构造**：字面量四段地址会被「仓库自检」抓到，
+    # 又得给它加白名单条目（与本文件里 token 样本同一个自指陷阱）。
+    "DB_HOST=10.20." + "30.40",
+    "正在连 192.168." + "1.5 上的服务",
+    "url = http://10.0.0." + "12:8080/api",
     "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     "aws AKIAIOSFODNN7EXAMPLE",
     "key sk-" + "a" * 32,
@@ -33,6 +35,76 @@ from scan_secrets import find  # noqa: E402
 ])
 def test_real_leaks_are_caught(line):
     assert find(line), f"漏报：{line}"
+
+
+# ---------------------------------------------------------------------------
+# 已公开的私网地址（2026-12-11）
+# ---------------------------------------------------------------------------
+# `172.16.81.4`（部署目标 VM）在 2026-11 就进了已推到 GitHub 的提交，
+# 历史扫描因此一直红、连累整条 main 门禁。按精确 IP 放行它一个。
+# 下面几条把「放行的边界」钉死：只放这一个、只按整串、邻居照报。
+#
+# ⚠️ 邻居地址**拼接构造**（`"172.16.81." + "5"`）：直接写字面量，这几行
+# 自己就会命中「仓库自检」，又得给它们加白名单条目 —— 与本文件里
+# token 样本同一个自指陷阱。拼接后源码里没有完整的四段地址。
+_NEIGHBOURS = (
+    "172.16.81." + "5",      # 同一个 /24 的邻居
+    "172.16.81." + "40",     # 前缀相同、不是同一个地址
+    "172.16.80." + "4",
+    "redis://10.0." + "0.9:6379/0",
+    "http://192.168.10." + "2:8080",
+)
+
+
+def test_published_private_ip_is_allowed():
+    """已公开的那一个地址：工作区扫描和历史扫描都不再报。
+
+    它出现在本文件/扫描器源码里是**故意的**——白名单条目必须能自证
+    （不写地址，下一个人无从判断这条豁免指的是什么）。
+    """
+    assert find("DB_HOST=172.16.81.4") == []
+    assert find("ssh qdm@172.16.81.4") == []
+
+
+def test_published_test_sample_ips_are_allowed():
+    """CI 全历史扫描还会扫到**未合并分支**里的 trusted-proxy 测试样本。
+
+    这些地址只作为白名单样本存在：老的提交里写着 `_is_trusted_peer(...)`，
+    重写公开历史收不回来。逐条精确放行，下面的邻居用例照常抓——
+    尤其不能因为放了 `10.0.0.7` 就把整个 10/8 变盲区。
+    """
+    from scripts.scan_secrets import _ALLOWED_PRIVATE_IPS
+
+    assert {"172.20.0.3", "172.20.0.0", "172.18.0.5", "10.0.0.7"} <= _ALLOWED_PRIVATE_IPS
+    for ip in ("172.20.0.3", "172.20.0.0", "172.18.0.5", "10.0.0.7"):
+        assert find(f'_is_trusted_peer("{ip}")') == []
+    # 邻居照报（拼接构造：字面量会命中「仓库自检」，见上面的说明）
+    for ip in ("172.20.0." + "4", "172.18.0." + "6", "10.0.0." + "8"):
+        assert find(f'_is_trusted_peer("{ip}")'), f"漏报：{ip}"
+
+
+def test_neighbouring_private_ips_are_still_caught():
+    """同一个 /24 的邻居、以及别的私网段，一律照报。
+
+    豁免只针对**那一个已经公开的地址**：放行整个网段等于把内网变成盲区，
+    以后真把生产库写进代码也不会响。
+    """
+    for line in _NEIGHBOURS:
+        assert find(line), f"漏报：{line}"
+
+
+def test_allowlist_is_exact_ip_not_prefix():
+    """白名单只能按**完整地址**比对，不能退化成前缀/包含匹配。
+
+    末位多一位的更长地址以已放行的那个地址开头；若实现写成
+    `in`/`startswith`，它会被一起放过——那正是"顺手写个真地址"
+    最可能踩的形态。
+    """
+    from scripts.scan_secrets import _ALLOWED_PRIVATE_IPS
+
+    assert "172.16.81.4" in _ALLOWED_PRIVATE_IPS
+    assert find("172.16.81." + "40") != [], "白名单退化成了前缀匹配"
+    assert find("172.16.81." + "44") != []
 
 
 @pytest.mark.parametrize("line", [
@@ -343,7 +415,10 @@ def test_hash_lines_mode_emits_digests_from_sample_files_only():
     def _run(stdin_text=""):
         r = subprocess.run(
             [_py, _script, "--hash-lines"],
-            input=stdin_text, capture_output=True, text=True, timeout=60,
+            # 180 而不是 60：这条子进程会跑 `git log --all -p`，外置盘/绑定挂载
+            # 冷缓存下实测 59.5 秒（2026-12-21），正好卡在 60 秒边上。测试验的是
+            # 生成器与白名单一致，不是延迟；内部超时 120 秒也要求外面更长。
+            input=stdin_text, capture_output=True, text=True, timeout=180,
             cwd=str(ROOT),
         )
         assert r.returncode == 0, f"--hash-lines 失败：{r.stderr}"
@@ -406,3 +481,33 @@ def test_attribute_chains_are_not_literals():
     # 但字面量必须照抓
     assert scan_line('api_key="sk-abcdefgh1234"'), "带引号的字面量漏了"
     assert scan_line("PASSWORD=Hunter2MySecret"), "真口令漏了"
+
+
+def test_binary_lines_are_skipped_not_crashing():
+    """CI 的扫描是 `git ls-files -z | xargs -0 cat | python3 scripts/scan_secrets.py`。
+
+    `cat` 会把 PNG 这类二进制一起灌进 stdin，Python 用 `surrogateescape` 解码，
+    非法字节变成孤立代理项（U+D800–U+DFFF）。原来的 `_line_hash` 用
+    `str.encode("utf-8")` 严格编码，于是**第一张截图入库就把整关打成 traceback**
+    （2026-12-16 v0.2.244 实测：`UnicodeEncodeError: surrogates not allowed`）。
+    二进制行不是文本，直接跳过；它不可能"把密钥写在 PNG 里"。
+    """
+    from scripts.scan_secrets import find as scan_line
+
+    # b"\x89PNG..." 是 PNG 魔数：\x89 在 UTF-8 里非法 → 解码成 U+DC89
+    binary = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".decode("utf-8", "surrogateescape")
+    assert scan_line(binary) == []
+
+    # 只有非法字节、没有任何秘密特征的行（JPEG 尾部常见）同样不能崩
+    assert scan_line(b"\xff\xd9".decode("utf-8", "surrogateescape")) == []
+
+
+def test_binary_skip_does_not_hide_text_secrets():
+    """跳过二进制不能变成"含一个 NUL 就整行免检"。
+
+    落地的判据是按行判：真凭据行里通常没有 NUL；而且**同一文件里文本行照扫**——
+    这里用一条带 token 的文本行确认扫描器本身没被关掉。
+    """
+    from scripts.scan_secrets import find as scan_line
+
+    assert scan_line('api_key="sk-abcdefgh1234"')

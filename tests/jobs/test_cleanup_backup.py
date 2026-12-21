@@ -578,9 +578,15 @@ def test_disk_alert_is_not_repeated_at_a_steady_waterline(conn):
         cl._alert_disk(D(), pct, conn)
     assert len(calls) == before, f"同档位小幅波动又推了：{calls[before:]}"
 
-    # 同档位但明显恶化（≥3 个百分点）：再喊一次
+    # **同档位内再怎么恶化也不重发**（v0.2.177）：86→91 仍在同一档，
+    # 不再推一条"磁盘水位 91%"——生产实测 8 天 113 条就是这么来的。
+    # 真要让它再喊，必须跨越档位（85%→95% 的 disk_p0），而不是涨几个百分点。
     cl._alert_disk(D(), 91.0, conn)
-    assert calls[-1] == ("disk_p1", "P1"), calls
+    assert len(calls) == before, f"同档位恶化又推了：{calls[before:]}"
+
+    # 跨到 P0：必须再喊，且级别是 P0
+    cl._alert_disk(D(), 96.0, conn)
+    assert calls[-1] == ("disk_p0", "P0"), calls
     assert len(calls) == before + 1
 
 

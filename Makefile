@@ -3,7 +3,7 @@ IMAGE ?= ss-dev
 # 结尾的 network rm 可能删掉另一个会话正在用的网络。
 NET ?= ss-test-$$$$
 
-.PHONY: test test-web test-integration release check-version
+.PHONY: init test test-web test-integration release check-version demo
 
 # 测试一律在 dev 镜像里跑：生产是 3.12 + TA-Lib，宿主机 Python 不参与。
 # 用 $$PWD 而不是 $PWD —— 后者会被 make 展开成 $P + 字面 WD，挂载成空卷。
@@ -15,6 +15,10 @@ NET ?= ss-test-$$$$
 # **`exec` 不能省**：Docker 的 `--tmpfs` 默认带 `noexec`，于是 `/tmp` 里的脚本
 # 执行不了——`tests/test_release_script.py` 的 fake `git` 正好在 /tmp 下，
 # 会静默退回真实 git 然后报 `fatal: not a git repository`（实测 4 条假红）。
+# 首次部署前建好宿主机侧的目录与空文件（幂等，不会覆盖已填的密钥）
+init:
+	bash scripts/init_site.sh
+
 test:
 	docker build --target dev -t $(IMAGE) -f deploy/Dockerfile .
 	docker run --rm --tmpfs /tmp:rw,exec,size=2g -v "$$PWD":/app -w /app $(IMAGE) pytest -q
@@ -37,6 +41,18 @@ test-web:
 	docker run --rm -v "$$PWD/web":/w -w /w -v ss-npm-cache:/npm-cache \
 	  -e npm_config_cache=/npm-cache $(WEB_NODE_IMAGE) \
 	  sh -c "npm ci --silent && npx vitest run"
+
+# 演示：合成数据把「日线 → 出池 → 网页」跑一遍，不联网、不碰行情接口。
+# 库里全是「样例XX」票，可以放心截图。跑完直接起在 http://127.0.0.1:8088。
+# **`--user` 别省**：容器默认 root，生成的 data/demo.db 会归 root 所有——之后用
+# 宿主机进程写它会 EACCES（比如自己 `sqlite3 data/demo.db` 看看，或某个脚本直接打开）。
+# `--user` 让生成物归你；`HOME=/tmp` 只是给可能读 HOME 的库一个可写目录。
+demo:
+	docker build --target dev -t $(IMAGE) -f deploy/Dockerfile .
+	docker run --rm -p 127.0.0.1:8088:8088 -v "$$PWD":/app -w /app \
+	  --tmpfs /tmp:rw,exec,size=2g -e HOME=/tmp -e SS_DB_PATH=/app/data/demo.db \
+	  --user "$$(id -u):$$(id -g)" $(IMAGE) \
+	  sh -c 'python scripts/make_demo_db.py && exec python -m uvicorn api.main:app --host 0.0.0.0 --port 8088'
 
 # 版本门禁：包清单 + core/version.py + CHANGELOG 小节 + git tag 必须一致。
 # **不依赖 Docker**：纯文本检查没必要先 build 镜像（Docker Hub 一抽风就跑不了），

@@ -12,16 +12,29 @@
 """
 from __future__ import annotations
 
+import contextlib
+import logging
+
+log = logging.getLogger(__name__)
+
 import json
+import sqlite3
 from datetime import datetime, timedelta
 
-from core.intraday.detector import level_for
 from notify.hmac_sign import ensure_secret
-from notify.policy import NON_PUSH_KINDS, pushed_today, recent_independent_push
+
+from notify.policy import QUOTA_EXEMPT_KINDS, pushed_today, recent_independent_push
 from notify.drill import drill_skip
 from notify.templates import (BriefRow, CloseStats, Message, SigRow, render_alert, render_batch,
                               render_breakdown, render_breakout, render_close_digest,
                               render_open_brief)
+
+
+@contextlib.contextmanager
+def _null_tx():
+    """空事务：调用方已经开着事务时用它，把提交留给外层。"""
+    yield
+
 
 _EVENT_KINDS = ("breakout", "breakdown")
 
@@ -82,7 +95,13 @@ class Dispatcher:
         """每秒 job 调：到点的合并缓冲在这里发出（也是唯一 flush 点）。"""
         # **先丢跨日的，再 flush**：反过来的话，隔夜的缓冲会被判定「窗口早就到了」
         # 而立刻发出去，正是要避免的陈旧推送
-        self._drop_stale()
+        dropped = self._drop_stale()
+        if dropped:
+            # **丢弃必须留痕**（v0.2.177 审查）：`_drop_stale` 早就算好了条数，
+            # 但 tick 把它扔了——15:00–15:05 入队的板块合并批/池子上溢汇总会
+            # 静默消失，事后查 push_log、/api/status、收盘摘要全都看不到它们。
+            log.warning("合并缓冲跨日丢弃 %d 条（收盘后入队，次日不再发）", dropped)
+            self.dropped_stale = getattr(self, "dropped_stale", 0) + dropped
         self._flush_due()
 
     def _drop_stale(self) -> None:
@@ -163,7 +182,7 @@ class Dispatcher:
         # 日熔断会被提前触发。
         # 口径与批2 共用 policy 一份：只计「新通知」——第二段是同一 seq 的更新、
         # 确认卡是交互卡、confirm_result 是审计行，三者都不占额度
-        n = pushed_today(self.conn, exclude_segments=(2,), exclude_kinds=NON_PUSH_KINDS,
+        n = pushed_today(self.conn, exclude_segments=(2,), exclude_kinds=QUOTA_EXEMPT_KINDS,
                          day=day)
         return n >= self.cfg.notify.daily_cap
 
@@ -251,7 +270,13 @@ class Dispatcher:
         # **必须 BEGIN IMMEDIATE**：`with conn` 是延迟事务，SELECT 不开启写事务，
         # api 与 jobs 会同时查到「没有」，然后同时插入——认领等于没做（实测双发 2 条）。
         # IMMEDIATE 在语句开始时就拿写锁，把「查 + 插」变成真正的跨进程原子操作。
-        self.conn.execute("BEGIN IMMEDIATE")
+        # **调用方已开事务时不能再 BEGIN**（v0.2.208，审查发现）：
+        # 会抛 `cannot start a transaction within a transaction`，而这是
+        # `alert()` 的第一步——异常一抛，整条告警一条都发不出去，
+        # 调用方还会以为"发过了"。`agent/push.py` 同一类缺陷已按此修过。
+        own_tx = not self.conn.in_transaction
+        if own_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
         try:
             # **额度判断也放进这个事务**：原来 `_route` 在事务外先查一次
             # `_capped()`，等真正写 `pending` 时额度可能已经被另一个服务
@@ -269,7 +294,8 @@ class Dispatcher:
                         (now, row["code"], row["kind"], row["level"], row["seq_id"],
                          row["segment"], msg.body, row["event_id"], row["signal_id"],
                          row["trade_date"]))
-                self.conn.commit()
+                if own_tx:
+                    self.conn.commit()
                 return False
             if claim:
                 claimed = self.conn.execute(
@@ -287,13 +313,16 @@ class Dispatcher:
                      msg.body, row["event_id"], row["signal_id"], row["trade_date"]),
                 )
                 ids.append(cur.lastrowid)
-            self.conn.commit()
+            if own_tx:
+                self.conn.commit()
         except Exception:
-            self.conn.rollback()
+            if own_tx:
+                self.conn.rollback()
             raise
         if drill_skip("dispatcher", kind=getattr(msg, "seq_id", "")):
             # 演练：**不发送、也不把行标成 accepted**（演练数据不能进真实推送统计）
-            with self.conn:
+            # 与 `_log` 同理：调用方可能有未提交事务，别替它提交
+            with (self.conn if not self.conn.in_transaction else _null_tx()):
                 # 状态只能取 CHECK 里的四个值；演练记 `suppressed` + error 说明，
                 # 既不算 accepted（不污染统计）也留得下痕迹
                 self.conn.executemany(
@@ -307,7 +336,7 @@ class Dispatcher:
         except Exception as exc:                  # noqa: BLE001 —— 上游挂了也要记一行
             ntfy_id, status, error = None, "failed", str(exc)[:200]
             self._fail_streak += 1
-        with self.conn:
+        with (self.conn if not self.conn.in_transaction else _null_tx()):
             self.conn.executemany(
                 "UPDATE push_log SET status = ?, ntfy_id = ?, error = ? WHERE id = ?",
                 [(status, ntfy_id, error, i) for i in ids],
@@ -320,7 +349,10 @@ class Dispatcher:
     def _channel_down(self) -> None:
         """D20：推送通道连续失败 3 次 → 写一条本地失败留痕，api 侧据此报 `notify_ok=false`。"""
         now = self.clock.now()
-        with self.conn:
+        # **不能无条件 `with self.conn:`**（v0.2.208）：它会在块尾提交，
+        # 而调用方可能正包着一个更大的事务（这正是 `agent/push.py` 刚修的一类）。
+        own = not self.conn.in_transaction
+        with (self.conn if own else _null_tx()):
             self.conn.execute(
                 "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, trade_date, status, error)"
                 " VALUES (?, NULL, 'push_channel_down', 'P2', ?, 1, ?, 'failed', ?)",
@@ -331,7 +363,8 @@ class Dispatcher:
 
     def _log(self, sig: SigRow, status: str) -> None:
         now = self.clock.now().isoformat()
-        with self.conn:
+        # 与 `_channel_down` 同理：调用方可能正包着大事务，别替它提交
+        with (self.conn if not self.conn.in_transaction else _null_tx()):
             self.conn.execute(
                 "INSERT INTO push_log(ts, code, kind, level, seq_id, segment, body, event_id,"
                 " signal_id, trade_date, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -411,9 +444,12 @@ class Dispatcher:
 
     def open_brief(self, rows: list[BriefRow], n: int, overflow=None, pool_date=None,
                    baseline_days=None, auction_detections=None) -> None:
+        # `seq_date` 与下面 push_log 的 `trade_date` 必须是**同一个值**，否则
+        # 第一段落的 seq 与 agent 追加第二段时查的 seq 对不上（v0.2.164）。
         msg = render_open_brief(rows, n, self.secret, self.cfg, overflow=overflow,
                                 pool_date=pool_date, baseline_days=baseline_days,
-                                auction_detections=auction_detections)
+                                auction_detections=auction_detections,
+                                seq_date=self.clock.today())
         self._push_log(row={"code": None, "kind": "open_brief", "level": "P2",
                             "seq_id": msg.seq_id, "event_id": None, "signal_id": None,
                             "segment": 1, "trade_date": self.clock.today()}, msg=msg)
@@ -429,16 +465,81 @@ class Dispatcher:
         day = self.clock.today()
         # 按 seq_id 去重：合并批的成员行是同一「条」，按行数算等于把 1 条算成 N 条
         pushed = pushed_today(self.conn, exclude_segments=(2,),
-                              exclude_kinds=NON_PUSH_KINDS, day=day)
+                              exclude_kinds=QUOTA_EXEMPT_KINDS, day=day)
         suppressed = self.conn.execute(
             "SELECT count(*) FROM push_log WHERE trade_date=? AND status='suppressed'", (day,)).fetchone()[0]
         by_kind = {r[0]: r[1] for r in self.conn.execute(
             "SELECT kind, count(*) FROM signals WHERE trade_date=? GROUP BY kind", (day,))}
         by_level = {r[0]: r[1] for r in self.conn.execute(
             "SELECT level, count(*) FROM signals WHERE trade_date=? GROUP BY level", (day,))}
+        breadth = self._close_breadth()
         return CloseStats(pushed=pushed, suppressed=suppressed,
                           signals_n=sum(by_kind.values()),
-                          by_kind=by_kind, by_level=by_level, pool_sizes=self._pool_sizes())
+                          by_kind=by_kind, by_level=by_level, pool_sizes=self._pool_sizes(),
+                          limit_up=breadth.get("limit_up"),
+                          limit_down=breadth.get("limit_down"),
+                          up_n=breadth.get("up"), down_n=breadth.get("down"),
+                          dropped=self._dropped_today())
+
+    def _close_breadth(self) -> dict:
+        """收盘时的市场概况，**读 `snapshot_cache` 里最后一个全市场快照**。
+
+        2026-11-27：涨停 250→306 的强势日，收盘统计只报"推送 26 条 | 压制 0 条"，
+        对当天行情只字未提——用户想知道的是"今天是什么日子"。
+
+        **取不到就返回空字典**：节假日、抓取失败、缓存被清理时不能凭空写
+        "涨停 0"，那比不写更误导。
+        """
+        try:
+            row = self.conn.execute(
+                "SELECT payload FROM snapshot_cache WHERE scope = 'market'").fetchone()
+            if not row or not row[0]:
+                return {}
+            rows = json.loads(str(row[0])).get("rows") or []
+        except (TypeError, ValueError, sqlite3.Error):
+            return {}
+        if not rows:
+            return {}
+
+        def _num(r, key):
+            return r.get(key) if isinstance(r.get(key), (int, float)) else None
+
+        up_n = down_n = limit_up = limit_down = 0
+        for r in rows:
+            price, prev = _num(r, "price"), _num(r, "prev_close")
+            if price is None or prev is None:
+                continue
+            if price > prev:
+                up_n += 1
+            elif price < prev:
+                down_n += 1
+            cap = _num(r, "up")
+            floor = _num(r, "down")
+            if cap is not None and price >= cap:
+                limit_up += 1
+            if floor is not None and price <= floor:
+                limit_down += 1
+        return {"up": up_n, "down": down_n, "limit_up": limit_up, "limit_down": limit_down}
+
+    def _dropped_today(self) -> int:
+        """今天因通道上限/节流被**丢弃**的发言数（`push.dropped.<day>.*` 求和）。
+
+        原来摘要里的"压制 N 条"只数 `push_log.status='suppressed'`，而通道上限丢掉的
+        那些**根本不写 push_log**——2026-11-27 实际丢了 31 条，摘要报的是 0。
+        """
+        try:
+            rows = self.conn.execute(
+                "SELECT value FROM job_state WHERE name LIKE ?",
+                (f"push.dropped.{self.clock.today()}.%",)).fetchall()
+        except sqlite3.Error:
+            return 0
+        total = 0
+        for (v,) in rows:
+            try:
+                total += int(v)
+            except (TypeError, ValueError):
+                continue
+        return total
 
     def close_digest(self) -> None:
         day = self.clock.today()
@@ -556,7 +657,6 @@ def load_sig(conn, event_id: int) -> SigRow | None:
 
 def _limit_of(conn, code: str, trade_date: int, prev_close: float, which: int) -> float | None:
     from core.market import classify_market, limit_prices
-
     market = classify_market(code)
     if market is None:
         return None

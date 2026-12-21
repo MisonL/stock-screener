@@ -30,6 +30,25 @@ def test_missing_key_raises(tmp_path):
         load_config(dst)
 
 
+def test_old_site_config_without_auction_vol_still_loads(tmp_path):
+    """**老站点的 `strategy.yaml` 没有 `auction_vol` 键也必须能起。**
+
+    `config/strategy.yaml` 是站点保留文件（`deploy.py` 的 `PRESERVE_ON_TARGET`），
+    升级时不会被覆盖；而 `load_config()` 对必填键缺失是直接抛 ConfigError 的——
+    把新键列进必填清单等于让所有老站点在升级当天起不来。缺键由
+    `core/intraday/salience.py` 退回代码里的默认值兜底。
+    """
+    dst = tmp_path / "config"
+    shutil.copytree(Path("config"), dst)
+    strategy = dst / "strategy.yaml"
+    lines = strategy.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept = [ln for ln in lines if "auction_vol:" not in ln]
+    assert len(kept) == len(lines) - 1
+    strategy.write_text("".join(kept), encoding="utf-8")
+    cfg = load_config(dst)                     # 不抛 ConfigError
+    assert "auction_vol" not in cfg.strategy.attention.base
+
+
 def test_enabling_hk_fails(tmp_path):
     dst = tmp_path / "config"
     shutil.copytree(Path("config"), dst)

@@ -41,7 +41,7 @@ function Column({ title, items, loaded }: { title: string; items: Signal[]; load
                 未知 kind 用中性色，不猜。 */}
             <span style={{ color: kindColor(s.kind) }}>{s.level}</span>
             <span className="muted">
-              {s.ts.slice(11, 19)}
+              {typeof s.ts === "string" && s.ts.length >= 19 ? s.ts.slice(11, 19) : "—"}
               {s.read_at ? " · 已读" : ""}
             </span>
           </li>

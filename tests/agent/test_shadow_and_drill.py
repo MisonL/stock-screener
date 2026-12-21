@@ -81,16 +81,24 @@ def _agent_raw():
     return yaml.safe_load(Path("config/agent.yaml").read_text(encoding="utf-8"))
 
 
-def _cfg(shadow=True):
-    """真实配置对象，只覆盖 `agent.attention.shadow_mode`（其余阈值保持文件值）。"""
+def _cfg(shadow=True, budget_agent=None):
+    """真实配置对象，只覆盖 `agent.attention.shadow_mode`（其余阈值保持文件值）。
+
+    `budget_agent`：覆盖 `llm.budget.agent`。**仓库默认现在是 `[0, 0]` = 不限**
+    （v0.2.256），而 `llm_budget` 的耗尽判定只在有限上限下成立——要测那条路径，
+    调用方必须自己钉一个有限上限，不能指望默认值。
+    """
     from core.config import Config
 
     agent = _agent_raw()
     agent.setdefault("attention", {})["shadow_mode"] = shadow
+    llm_doc = yaml_safe_load_llm()
+    if budget_agent is not None:
+        llm_doc["llm"]["budget"]["agent"] = list(budget_agent)
     return Config(json.loads(json.dumps(PROD_CFG._strategy_raw)),
                   json.loads(json.dumps(PROD_CFG._markets_raw)),
                   json.loads(json.dumps(PROD_CFG.notify._d)), agent,
-                  yaml_safe_load_llm())
+                  llm_doc)
 
 
 def _cfg_without_shadow_key():
@@ -145,7 +153,7 @@ def _env(tmp_path, *, shadow=True, slot=" ", llm=None, occupy_open=True):
                 budget=Budget(conn, "agent", cfg.llm.budget.agent),
                 tools=ToolRegistry(conn, cfg, clock, mcp=None),
                 render=lambda t: Rendered("…", 1, False, {}),
-                pusher=pusher, memory=None, westock=None)
+                pusher=pusher, westock=None)
     deps.conn_factory = lambda: conn
     deps.alert = lambda *a, **k: None
     main = AgentMain(deps, clock)
@@ -469,7 +477,7 @@ def test_boot_wires_heartbeat_service_from_env(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_main, "Heartbeat", FakeHeartbeat, raising=False)
     monkeypatch.setattr("notify.ntfy.NtfyClient", FakeNtfy)
     monkeypatch.setattr("mcp.westock.WestockMcp", lambda: None)
-    monkeypatch.setattr("core.db.make_conn_factory", lambda: _factory)
+    monkeypatch.setattr("core.db.make_conn_factory", lambda **k: _factory)
     monkeypatch.setattr("core.config.load_config", lambda *a, **k: _cfg(shadow=True))
     conn = connect(tmp_path / "boot.db")
     migrate(conn)
@@ -509,7 +517,7 @@ def test_boot_wires_default_service_without_env(tmp_path, monkeypatch):
     monkeypatch.setattr(agent_main, "Heartbeat", FakeHeartbeat, raising=False)
     monkeypatch.setattr("notify.ntfy.NtfyClient", FakeNtfy)
     monkeypatch.setattr("mcp.westock.WestockMcp", lambda: None)
-    monkeypatch.setattr("core.db.make_conn_factory", lambda: (lambda: conn))
+    monkeypatch.setattr("core.db.make_conn_factory", lambda **k: (lambda: conn))
     monkeypatch.setattr("core.config.load_config", lambda *a, **k: _cfg(shadow=True))
     with pytest.raises(Stop):
         agent_main.main()
@@ -581,8 +589,10 @@ async def test_failed_alarm_turn_releases_the_alarm(tmp_path):
                    market="cn_main", target="sh600519", note="回访")
     alarm = due_alarms(env.conn, env.clock.now())[0]
 
-    # 认领 → 跑一个注定失败的回合
-    assert env.main._claim_alarm_for_test(alarm["id"]) if False else True
+    # 认领 → 跑一个注定失败的回合。
+    # 这里原来有一句 `assert ... if False else True`——**恒为 True**，
+    # 而且 `_claim_alarm_for_test` 这个方法根本不存在。它是个占位，删掉。
+    # 真正的断言在下面：回合失败后闹钟必须能退避重试，而不是立刻又到期。
     env.conn.execute("UPDATE agent_schedule SET status='fired' WHERE id=?", (alarm["id"],))
     env.conn.commit()
 

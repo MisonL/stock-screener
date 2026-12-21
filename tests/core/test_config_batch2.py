@@ -36,8 +36,10 @@ def test_llm_and_retry_are_root_level_siblings():
     retry_on = [str(x) for x in CFG.retry.retry_on]
     assert "429" in retry_on, "429 限流必须自动重试"
     assert "429" not in [str(x) for x in CFG.retry.never_retry]
-    # 预算是保守预扣（实测约 3.2 倍），值会随标定调整——这里只钉住结构
-    assert len(tuple(CFG.llm.budget.agent)) == 2 and CFG.llm.budget.agent[0] > 0
+    # 预算是保守预扣（实测约 3.2 倍），值会随标定调整——这里只钉住结构。
+    # **0 = 该维度不限**（v0.2.256，2026-12-19 运维决定不限制日预算）；
+    # 负数才是配错（`Budget.__init__` 直接抛 ValueError）。
+    assert len(tuple(CFG.llm.budget.agent)) == 2 and CFG.llm.budget.agent[0] >= 0
     assert CFG.llm.pricing.is_estimate is True
 
 
@@ -63,6 +65,9 @@ def test_config_without_batch2_files_still_loads(tmp_path):
 
 def test_agent_budget_covers_a_full_trading_day():
     """预算必须够跑完**一个真实交易日**。
+
+    上限配 0 = 不限（v0.2.256）时，这条断言自动成立——不限就没有"不够一天"。
+    它仍然要留着：谁把默认值改回一个偏小的有限值，这里立刻红。
 
     这个断言被写过三次，前两次都栽在"凭直觉估"：先按"每 10 分钟一次心跳"
     算出 34 个回合（实际 68 次），又按"每回合一次请求"估额度（实际一个回合
@@ -109,10 +114,12 @@ def test_agent_budget_covers_a_full_trading_day():
     need_in = total_attempts * per_attempt
 
     limit_in, limit_out = CFG.llm.budget.agent
-    assert limit_in >= need_in, (
+    # **0 = 该维度不限**（v0.2.256）：不限就一定够一天，所以这条断言对
+    # "配了有限额度"和"不限"两种情况都要成立。
+    assert limit_in == 0 or limit_in >= need_in, (
         f"输入额度 {limit_in:,} 不够一天：{turns} 个回合 × {attempts_per_turn} 次 "
         f"attempt × 每次约 {per_attempt:,} = {need_in:,}")
-    assert limit_out >= total_attempts * MAX_TOKENS, (
+    assert limit_out == 0 or limit_out >= total_attempts * MAX_TOKENS, (
         f"输出额度 {limit_out:,} 不够 {total_attempts} 次 attempt 的 max_tokens 预留")
 
 

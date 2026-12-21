@@ -7,19 +7,33 @@ import { Home } from "./pages/Home";
 import { Quotes } from "./pages/Quotes";
 import { Sector } from "./pages/Sector";
 import { Settings } from "./pages/Settings";
-import { Auth } from "./pages/Auth";
 import { Stock } from "./pages/Stock";
 import { Pool } from "./pages/Pool";
 import { Watch } from "./pages/Watch";
 import { Signals } from "./pages/Signals";
 import { AgentLog } from "./pages/AgentLog";
 import { Chat } from "./pages/Chat";
-import { usePoll } from "./lib/api";
+import { useSyncExternalStore } from "react";
+import { usePoll, isUnauthorized, subscribeAuth } from "./lib/api";
 import { IndexBar, type QuoteRow } from "./components/IndexBar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { NotFound } from "./components/Status";
 
 const stockCodeOf = (route: string) => route.startsWith("/stock/") ? route.slice("/stock/".length) : null;
+
+/** 会话失效时的顶部提示：**只提示、不自动跳转**。 */
+function AuthBanner() {
+  // 后端 `/auth` 只接受本机访问或一次性 token，直接跳过去只会拿到 403，
+  // 所以这里给一句能照做的话，而不是把用户甩到一个打不开的页面。
+  const lost = useSyncExternalStore(subscribeAuth, isUnauthorized, isUnauthorized);
+  if (!lost) return null;
+  return (
+    <div className="auth-banner" role="alert">
+      会话已失效。旧链接是一次性的、已经用掉，刷新本页也没用——
+      请在服务器本机执行 <code>curl -X POST http://127.0.0.1:5000/api/auth/start</code> 取一条新链接再打开。
+    </div>
+  );
+}
 
 /**
  * 已知的顶层路由。**必须与下面渲染分支保持一致** ——
@@ -29,7 +43,7 @@ const stockCodeOf = (route: string) => route.startsWith("/stock/") ? route.slice
  */
 const KNOWN_ROUTES = [
   "/", "/quotes", "/pool", "/watch", "/sector", "/signals",
-  "/agent-log", "/chat", "/settings", "/auth",
+  "/agent-log", "/chat", "/settings",
 ];
 
 // 个股路径必须带**非空代码段**（2026-11-29）：`/stock/`（空 code）和
@@ -123,6 +137,7 @@ export function App() {
 
       <main>
         {/* 用当前路由做 key：切页时边界自动重置，上一页的错误不会留在下一页 */}
+        <AuthBanner />
         <ErrorBoundary key={route}>
         {route === "/" && <Home market={shownMarket} />}
         {route === "/quotes" && <Quotes />}
@@ -133,7 +148,6 @@ export function App() {
         {route === "/agent-log" && <AgentLog />}
         {route === "/chat" && <Chat market={shownMarket} />}
         {route === "/settings" && <Settings />}
-        {route === "/auth" && <Auth />}
         {route.startsWith("/stock/") && (
           <Stock code={route.slice("/stock/".length)} market={shownMarket} />
         )}

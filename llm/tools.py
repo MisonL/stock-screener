@@ -478,11 +478,37 @@ class ToolRegistry:
         rows, missing = [], []
         for code in POOL_INDICES:
             row = self._snap.row_for("pool", code)
-            (rows.append(row) if row is not None else missing.append(code))
+            if row is None:
+                missing.append(code)
+                continue
+            # **昨收要补全**（v0.2.217）：2026-12-07 09:27 的生产推送里，指数行的
+            # `prev_close` 是 `None`，模型只能写出「深证成指 10605.19 对昨收 None」，
+            # 随后整句被判为无法校验、替换成「数据校验失败，请查网页。」——当天 20 条
+            # 推送里 4 条带这个占位句，其中一条就是这个原因。
+            # 开盘前后上游还没给出昨收（大概率是竞价阶段字段为空），而本地日线里
+            # 一定有。只补这一个字段，不碰 `self._snap` 里的共享行。
+            row = dict(row)
+            if row.get("prev_close") is None:
+                row["prev_close"] = self._prev_close_from_bars(code)
+            rows.append(row)
         if not rows:
             return envelope(ok=False, reason="no_snapshot", as_of=now)
         return envelope(data={"rows": rows, "missing": missing},
                         as_of=self._snap.get("pool").get("as_of") or now, adjust="raw")
+
+    def _prev_close_from_bars(self, code: str) -> float | None:
+        """最近一根**今天之前**的日线收盘价；没有就返回 None。
+
+        用 `daily_bars_adj`（复权后）：指数的复权因子恒为 1，和原始价一致；
+        这里只给 agent 当"昨收"引用，不参与任何涨跌停/信号计算。
+        """
+        try:
+            row = self.conn.execute(
+                "SELECT close FROM daily_bars_adj WHERE code = ? AND date < ?"
+                " ORDER BY date DESC LIMIT 1", (code, self.clock.today())).fetchone()
+        except Exception:                          # noqa: BLE001 —— 补不到就算了，别影响工具
+            return None
+        return float(row[0]) if row and row[0] is not None else None
 
     def _tool_get_event_context(self, args, now):
         event_id = args.get("event_id")

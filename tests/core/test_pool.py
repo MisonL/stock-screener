@@ -86,13 +86,73 @@ def test_exright_day_not_in_pool(db, CFG):
     assert report.size == 0
 
 
-def test_pool_low_alert(db_with_12_hits, CFG):
-    """`pool_low` 按 `candidates` 判：12 只过完成部门槛 → 告警，且两个数都记下来。"""
-    report = build_pool(db_with_12_hits, CFG, MARKET, AS_OF)
+def test_pool_low_alert_is_relative_to_recent_history(db_with_12_hits, CFG):
+    """`pool_low` **按自身近 20 日的中位数判**，不是写死的绝对数（v0.2.198）。
+
+    生产实测：`cn_main` 在 2026-11-10~11-18 常态 83~100 只，11-23 之后稳定
+    24~32 只——`pool_alert_min: 30` 于是天天报 P1。数据完全正常（bar 5575 根、
+    `amount` 全非空、`stock_stats` 当日刷新、配置与仓库逐字节一致），变的是行情。
+    天天喊的后果是没人再看它，真正塌到个位数那天也被无视。
+    """
+    conn = db_with_12_hits
+    # 造 20 天历史：每天 60 只 → 中位数 60，今天只有 12 只 → 相对塌方，必须报
+    with conn:
+        for i in range(20):
+            for j in range(60):
+                conn.execute(
+                    "INSERT INTO pool(trade_date, market, code, rank, score, factors,"
+                    " box_days, box_high_adj, box_low_adj, box_high_raw, box_low_raw,"
+                    " close_raw, box_vol_mean, pos_in_box)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (AS_OF - 1 - i, MARKET, f"sh{j:06d}", 1, 1.0, "{}",
+                     20, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5))
+    report = build_pool(conn, CFG, MARKET, AS_OF)
     assert "pool_low" in report.alerts
     assert report.candidates == 12
     assert report.size == 12
-    assert len(codes_in_pool(db_with_12_hits)) == 12
+    assert len(codes_in_pool(conn)) == 12
+
+
+def test_pool_low_floor_is_scale_free(db_with_12_hits, CFG):
+    """**地板必须与市场规模无关**（v0.2.201）。
+
+    `cn_star` 常态只有 5~8 只，原来地板写 10——比常态还高，等于天天报。
+    生产实测 12-02、12-03 各报一次，正是 cn_star(7 只) 撞地板。
+    地板只兜"中位数不可信"的极端情形，任何市场都至少出几只，3 就够。
+    """
+    from core.strategy.pool import build_pool
+
+    assert int(CFG.strategy.universe.pool_alert_min) <= 3, "地板又调回去了"
+    # 12 只、无历史：不该报（12 > 3）
+    report = build_pool(db_with_12_hits, CFG, MARKET, AS_OF)
+    assert "pool_low" not in report.alerts
+
+
+def test_pool_low_alert_stays_quiet_in_a_normal_regime(db_with_12_hits, CFG):
+    """历史中位数也就十来只时，12 只**不该报**——那是常态，不是异常。"""
+    conn = db_with_12_hits
+    with conn:
+        for i in range(20):
+            conn.execute(
+                "INSERT INTO pool(trade_date, market, code, rank, score, factors,"
+                " box_days, box_high_adj, box_low_adj, box_high_raw, box_low_raw,"
+                " close_raw, box_vol_mean, pos_in_box)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (AS_OF - 1 - i, MARKET, f"sh{i:06d}", 1, 1.0, "{}",
+                 20, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5))
+    with conn:
+        for i in range(20):
+            conn.execute("DELETE FROM pool WHERE trade_date = ?", (AS_OF - 1 - i,))
+            for j in range(14):
+                conn.execute(
+                    "INSERT INTO pool(trade_date, market, code, rank, score, factors,"
+                    " box_days, box_high_adj, box_low_adj, box_high_raw, box_low_raw,"
+                    " close_raw, box_vol_mean, pos_in_box)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (AS_OF - 1 - i, MARKET, f"sh{j:06d}", 1, 1.0, "{}",
+                     20, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5))
+    report = build_pool(conn, CFG, MARKET, AS_OF)
+    assert "pool_low" not in report.alerts, "中位数只有 14 时，12 只是常态，不该报警"
 
 
 def test_resume_day_excluded_from_b4_denominator(db, CFG):
@@ -252,3 +312,32 @@ def test_missing_today_factor_row_rejects(db, CFG):
     report = build_pool(db, CFG, MARKET, AS_OF)
     assert codes_in_pool(db) == []
     assert report.rejects["sh600519"] == ("data", "no_factor")
+
+
+def test_single_candidate_sample_falls_back_to_pool_table(db_with_12_hits, CFG):
+    """**`pool.candidates` 样本不足时用 `pool` 表历史兜底**（v0.2.206）。
+
+    `pool.candidates.*` 是 v0.2.201 才开始写的，刚上线时只有 1~2 个样本。
+    拿一天的值当"中位数"，等于把噪声当信号：这里造一个**孤立的高值**
+    （40 只）而 `pool` 表 20 天都是 10 只——旧逻辑会认为"腰斩"，报出来；
+    新逻辑用 20 天历史（中位数 10）判，12 只不是塌方，不报。
+    """
+    conn = db_with_12_hits
+    # 20 天历史：每天 10 只
+    with conn:
+        for i in range(20):
+            for j in range(10):
+                conn.execute(
+                    "INSERT INTO pool(trade_date, market, code, rank, score, factors,"
+                    " box_days, box_high_adj, box_low_adj, box_high_raw, box_low_raw,"
+                    " close_raw, box_vol_mean, pos_in_box)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (AS_OF - 1 - i, MARKET, f"sz{j:06d}", 1, 1.0, "{}",
+                     20, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5))
+        # 只有**一天**的 candidates 样本，而且是个孤立高值
+        conn.execute("INSERT INTO job_state(name, value) VALUES (?, ?)",
+                     (f"pool.candidates.{MARKET}.{AS_OF - 1}", "40"))
+    report = build_pool(conn, CFG, MARKET, AS_OF)
+    assert report.candidates == 12
+    assert "pool_low" not in report.alerts, (
+        "拿孤立单日样本当中位数，把常态当成塌方")

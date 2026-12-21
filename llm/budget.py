@@ -23,12 +23,19 @@ import time
 #: （真实只花了 1.87M）。原因：上下文大半是 JSON（工具 schema、工具返回），
 #: JSON 标点 tokenize 极省，实测 ~0.43 token/字符。
 #:
-#: 取 **0.7**：对实测最大值 0.530 留 32% 余量（预扣必须偏高——低估会让真实
-#: 花费突破额度上限，而 `deduct()` 没有退款路径）。
+#: 取 **0.85**（v0.2.189）：原值 0.7 是 2026-11 早期用 247 条样本标定的
+#: （当时 P90 0.475、最大 0.530）。到 12-01，生产自己的告警连续报了
+#: `budget_under_reserved`：最近 50 次调用真实用量已达预扣的 **86%**（阈值 85%），
+#: 当日实测真实/预扣 = **96.1%**——安全余量只剩 4%，而设计意图是留 32%。
+#:
+#: 原因是上下文构成变了：工具返回的 JSON 占比上升，token 密度比早期高。
+#: 按当日反推 `real/chars ≈ 0.673`，取 0.85 可把余量恢复到约 26%。
+#:
+#: **必须偏高**：低估会让真实花费突破额度上限，而 `deduct()` 没有退款路径。
 #:
 #: **放在 `llm/budget.py`**是因为 agent 池和 chat 池都要用。以前两处各写一份
 #: `1.2`，改一处就会漂——第六轮评审正是靠"chat 池比值偏低"发现探针被稀释的。
-CHARS_TO_TOKENS = 0.7
+CHARS_TO_TOKENS = 0.85
 
 WRITE_FAILED_PROBE_S = 30.0
 
@@ -43,11 +50,31 @@ class Budget:
             self.limit_in, self.limit_out = int(limits[0]), int(limits[1])
         except (IndexError, TypeError) as exc:
             raise ValueError(f"预算上限必须是 (输入, 输出) 两维，收到 {limits!r}") from exc
+        # **0 = 该维度不限**（v0.2.256，2026-12-19 运维决定不限制日预算）：
+        # 与 `llm.timeouts.agent_call_s: 0` = 不设超时同一惯例。负数是配错，
+        # 直接报错——错了要响，不能默默当成"不限"。
+        if self.limit_in < 0 or self.limit_out < 0:
+            raise ValueError(f"预算上限不能为负（0 表示不限），收到 {limits!r}")
         self.conn = conn
         self.pool = pool
         # **必须按上海时区的自然日**：容器 TZ=UTC 时 `datetime.now()` 会在北京时间
         # 00:00–08:00 把用量记到前一天，额度要到早上 8 点才重置
         self.clock = clock if clock is not None else _SystemClock()
+
+    # ---- 不限（上限配 0） ------------------------------------------------
+
+    @property
+    def unlimited_in(self) -> bool:
+        return self.limit_in <= 0
+
+    @property
+    def unlimited_out(self) -> bool:
+        return self.limit_out <= 0
+
+    @property
+    def unlimited(self) -> bool:
+        """两维都不限。**上限不限，账照记**：`deduct()` 照常扣、`audit()` 照常写。"""
+        return self.unlimited_in and self.unlimited_out
 
     # ---- 读 --------------------------------------------------------------
 
@@ -64,15 +91,22 @@ class Budget:
         row = self._row()
         return (row[0], row[1]) if row else (0, 0)
 
-    def remaining(self) -> tuple[int, int]:
+    def remaining(self) -> tuple[float, float]:
+        """剩余额度。**不限的维度返回 `inf`**（上限配 0，v0.2.256）——
+        调用方（`agent/main.py::_budget_exhausted_now`）的 `< MIN_TURN` 比较
+        对 inf 恒为 False，不用再记一个"是不是不限"的分支。"""
         used_in, used_out = self._used()
-        return max(0, self.limit_in - used_in), max(0, self.limit_out - used_out)
+        rem_in = float("inf") if self.unlimited_in else max(0, self.limit_in - used_in)
+        rem_out = float("inf") if self.unlimited_out else max(0, self.limit_out - used_out)
+        return rem_in, rem_out
 
     def allow(self, est_in: int, est_out: int) -> bool:
         """按**未截零**的原始总量判断：已经超限时 `remaining` 是 0，
         用剩余量比较会让 `allow(0, 1)` 在超限后依然为真、额度形同虚设。"""
         used_in, used_out = self._used()
-        return used_in + est_in <= self.limit_in and used_out + est_out <= self.limit_out
+        ok_in = self.unlimited_in or used_in + est_in <= self.limit_in
+        ok_out = self.unlimited_out or used_out + est_out <= self.limit_out
+        return ok_in and ok_out
 
     # ---- 保守扣减（硬上限的唯一落点）-------------------------------------
 
@@ -131,6 +165,42 @@ class Budget:
         self._last_probe_at = now
         return True
 
+    def probe_recovery(self) -> bool:
+        """**记账标志置位期间，由外部定期探一次**（v0.2.167）。
+
+        为什么需要它：清除标志挂在 `_try_deduct()` 成功扣减上，而
+        `agent/main.py::_once()` 一旦读到 `budget_exhausted=True` 就**整轮跳过**
+        ——poll / 心跳 / 闹钟 / 开盘全不跑，于是 `deduct()` 永远不会被调用，
+        探测也就永远到不了。一次写锁抖动（push 的 `BEGIN IMMEDIATE` 撞上 EOD
+        长事务）就能让 agent 停到有人手工 `DELETE` 那个键为止，
+        而 watchdog 的 `agent_stalled` / `llm_down` 也会因同一标志静音。
+
+        这里用**一次零额度写入**探活：写进去了就说明记账恢复，顺手清标志。
+        返回是否已恢复；`_probe_allowed()` 负责限频，不会变成撞锁风暴。
+        """
+        if not self._write_failed():
+            return True
+        if not self._probe_allowed():
+            return False
+        try:
+            with self.conn:
+                cur = self.conn.execute(
+                    "UPDATE llm_budget SET tokens_in = tokens_in + 0, tokens_out = tokens_out + 0"
+                    " WHERE day = ? AND pool = ?", (self.day, self.pool))
+                if not cur.rowcount:
+                    # 当天行还没建（首启/跨日）：建一行同样算"写得进去"
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO llm_budget(day, pool, tokens_in, tokens_out)"
+                        " VALUES (?,?,0,0)", (self.day, self.pool))
+                self.conn.execute("DELETE FROM job_state WHERE name = ?",
+                                  (f"budget.write_failed:{self.pool}",))
+            return True
+        except Exception:                                  # noqa: BLE001 —— 探活失败就是还没恢复
+            import logging
+            logging.getLogger("budget").warning(
+                "预算记账探活失败（池 %s），继续 fail-closed", self.pool)
+            return False
+
     def _mark_write_failed(self) -> None:
         """置本池故障标志。**写不进去也不能抛**：调用方已经在失败路径上。"""
         import logging
@@ -148,12 +218,20 @@ class Budget:
                 "预算写失败标志也无法写入（池 %s）", self.pool, exc_info=True)
 
     def _try_deduct(self, est_in: int, est_out: int) -> bool:
+        # 条件按维度拼：**不限的维度没有上限条件**（上限配 0，v0.2.256），
+        # 但仍照常累加——账要记，只是不拦。
+        where = "day = ? AND pool = ?"
+        params: list = [est_in, est_out, self.day, self.pool]
+        if not self.unlimited_in:
+            where += " AND tokens_in + ? <= ?"
+            params += [est_in, self.limit_in]
+        if not self.unlimited_out:
+            where += " AND tokens_out + ? <= ?"
+            params += [est_out, self.limit_out]
         with self.conn:
             cur = self.conn.execute(
                 "UPDATE llm_budget SET tokens_in = tokens_in + ?, tokens_out = tokens_out + ?"
-                " WHERE day = ? AND pool = ? AND tokens_in + ? <= ? AND tokens_out + ? <= ?",
-                (est_in, est_out, self.day, self.pool, est_in, self.limit_in,
-                 est_out, self.limit_out))
+                f" WHERE {where}", params)
             if cur.rowcount:
                 # **成功扣减就清掉故障标志**（v0.2.90 修的 M5）。
                 # 原来 `clear_write_failed()` 在生产里**零调用者**：一次写锁抖动置上

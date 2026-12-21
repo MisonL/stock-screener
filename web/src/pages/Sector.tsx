@@ -4,7 +4,14 @@ import { usePoll, getJson } from "../lib/api";
 import { Link } from "../components/Link";
 import { ErrorNote, Loading, StaleNote } from "../components/Status";
 
-type SectorRow = { code: string; name: string; chg: number | null; members: number | null };
+type SectorRow = {
+  code: string;
+  name: string;
+  chg: number | null;
+  members: number | null;
+  /** 有没有成分股**名单**（`members` 只是数量）。false 时不该让用户点进去看空白。 */
+  has_members?: boolean;
+};
 type Member = { code: string; name: string | null };
 
 export function Sector() {
@@ -73,19 +80,24 @@ export function Sector() {
           const chg = Number.isFinite(s.chg) ? (s.chg as number) : null;
           return (
             <li key={s.code}
-                onClick={() => open(s.code)}
+                // **没有名单的板块不可点**（v0.2.194）：172 个概念板块有成员**数**
+                // 但没有名单，点开是一个永远空白的面板——用户会以为"数据丢了"。
+                onClick={s.has_members === false ? undefined : () => open(s.code)}
                 // 键盘可达（2026-11-29）：原先只有 onClick，不用鼠标的人
                 // 打不开成分股 —— 而那是这个页面唯一的内容。
                 onKeyDown={(e) => {
+                  if (s.has_members === false) return;
                   if (e.key !== "Enter" && e.key !== " ") return;
                   e.preventDefault();            // 空格否则会滚页
                   open(s.code);
                 }}
-                tabIndex={0}
+                tabIndex={s.has_members === false ? undefined : 0}
                 role="button"
                 aria-pressed={picked === s.code}
-                className={`clickable${picked === s.code ? " selected" : ""}`}
-                title="点击查看成分股">
+                className={s.has_members === false
+                  ? (picked === s.code ? "selected" : "")
+                  : `clickable${picked === s.code ? " selected" : ""}`}
+                title={s.has_members === false ? "这个板块暂无成分股名单" : "点击查看成分股"}>
               <span>{s.name}</span>
               <span style={chg === null ? undefined : { color: colorVar(chg) }}>
                 {chg === null ? "—" : `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%`}

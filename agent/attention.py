@@ -25,7 +25,7 @@ from notify.policy import channel_b_today
 # 通道归属（§5.4.3.1）：C/C′ 组（策略层自己算出来的）走 A，agent 觉得该说的走 B
 CHANNEL_A_KINDS = frozenset({"breakout", "breakdown"})
 CHANNEL_B_KINDS = frozenset({"index_move", "sector_move", "near_breakout", "stall",
-                             "auction_anomaly", "watch_rule", "data_anomaly"})
+                             "auction_anomaly", "auction_vol", "watch_rule", "data_anomaly"})
 DEDUPE_MIN = 30
 MERGE_COUNT = 3
 STATUS_NEW = "new"
@@ -64,6 +64,42 @@ class EventRow:
         return self.payload.get("industry") or self.payload.get("sector")
 
 
+def attach_industry(conn, events) -> None:
+    """把事件的**行业**从 `stock_meta` 补进 `payload["industry"]`。
+
+    **为什么要在读的时候补**（v0.2.165）：`event_log.payload` 里从来没有
+    `industry` 这个键——2026-11-29 在生产库上实测，payload 的键只有
+    `baseline_days / chg / extended / panic / reason / scope / sealed / watch`。
+    而 `EventRow.industry` 只读 `payload["industry"] or payload["sector"]`，
+    于是**恒为 None**，后果有两个：
+
+    1. `_merge()` 里 `if not e.industry: singles` —— 同板块合并**从未触发**，
+       板块异动洪峰时 12 只同行业票会各自跑 12 个回合（合并本来就是为了防这个，
+       这也是一天花光预算的一条真实路径）；
+    2. `context._sector_block` 的【同板块事件】**永远不会出现**。
+
+    检测器写库时并不知道行业，读出来再补是最省事、也最不容易漏的位置。
+    `stock_meta.industry` 为空（未生成）时保持原样，不编造。
+    """
+    codes = sorted({e.code for e in events if e.code})
+    if not codes:
+        return
+    try:
+        marks = ",".join("?" for _ in codes)
+        rows = conn.execute(
+            f"SELECT code, industry FROM stock_meta WHERE code IN ({marks})", codes).fetchall()
+    except Exception:                                  # noqa: BLE001 —— 补齐失败不影响主流程
+        return
+    ind = {r[0]: r[1] for r in rows if r[1]}
+    if not ind:
+        return
+    for e in events:
+        if not e.payload.get("industry") and not e.payload.get("sector"):
+            got = ind.get(e.code)
+            if got:
+                e.payload["industry"] = got
+
+
 @dataclass
 class WakeGroup:
     id: str
@@ -72,6 +108,52 @@ class WakeGroup:
     events: list[EventRow] = field(default_factory=list)
     channel: Literal["A", "B"] = "B"
     salience: float = 0.0
+    #: 组里是否有**自选股**（`watch_rule`）事件。
+    #: 自选股不吃疲劳阈值——见 `poll()` 里放行条件处的说明。
+    watch: bool = False
+
+
+def _is_watch(e: EventRow) -> bool:
+    """这条事件是否来自**自选股**（`watch_rule`）。
+
+    只认 kind，不看 payload 里的 `watch` 字段：`watch_rule` 全部由
+    `core/intraday/watch_rules.py::eval_watch()` 产出，语义唯一。
+    """
+    return e.kind == "watch_rule"
+
+
+#: 自选股**弱信号**的触发原因（只有量比 / 均线）：同市场合批，不各自叫醒回合。
+#: 强原因（pct / near_high / near_low）以及未知/缺失 reason 一律单条立刻放行。
+WEAK_WATCH_REASONS = frozenset({"vol", "ma20"})
+WATCH_BATCH_COUNT = 5
+#: 等够这么久就把已积累的弱信号放成一批。**取 900 秒而不是 300 秒**（v0.2.247）：
+#: 用 2026-12-17 生产真实到达分布（合批上线后 10:03–14:29 的 51 条弱信号、3 个市场）
+#: 模拟，300 秒要跑 26 个回合、900 秒 15 个、1800 秒 9 个。300 秒等于「来一条放一条」，
+#: 合批只在开盘洪峰生效；900 秒把散落的弱信号也并起来，代价是最迟 15 分钟后送达。
+WATCH_BATCH_WINDOW_S = 900
+
+
+def _watch_is_strong(e: EventRow) -> bool:
+    """自选股事件是否属于强信号（价格 / 接近高低点）。
+
+    `eval_watch()` 把命中原因用 `+` 拼进 `payload["reason"]`
+    （pct / vol / near_high / near_low / ma20）。含任一强原因、出现未知原因、
+    或**根本没有 reason**（旧数据 / 手工构造）都按强信号处理——合批只能压住
+    确定无疑的弱信号，不能靠猜。
+    """
+    reason = str((e.payload or {}).get("reason") or "")
+    parts = {p for p in reason.split("+") if p}
+    if not parts:
+        return True
+    return not parts <= WEAK_WATCH_REASONS
+
+
+def _watch_batch_cfg(cfg) -> tuple[int, int]:
+    """`notify.watch_batch.{count, window_s}`；缺配置时用默认 5 条 / 300 秒。"""
+    wb = getattr(getattr(cfg, "notify", None), "watch_batch", None)
+    count = int(getattr(wb, "count", WATCH_BATCH_COUNT))
+    window_s = int(getattr(wb, "window_s", WATCH_BATCH_WINDOW_S))
+    return max(1, count), max(0, window_s)
 
 
 class AttentionLayer:
@@ -100,6 +182,7 @@ class AttentionLayer:
                                 scope=r[5], target=r[6], payload=payload, salience=float(r[8]),
                                 escalated=int(r[9] or 0), turn_id=r[10], agent_status=r[11],
                                 escalated_at=r[12], dedupe_key=r[13] or ""))
+        attach_industry(self.conn, out)
         return out
 
     # ---- 判定 ------------------------------------------------------------
@@ -148,7 +231,8 @@ class AttentionLayer:
                     groups.append(WakeGroup(
                         id=f"merged-{run[0].id}-{len(run)}", market=run[0].market,
                         kind="merged", events=list(run), channel=channel_of(kind),
-                        salience=_merged_salience(run, self.cfg)))
+                        salience=_merged_salience(run, self.cfg),
+                        watch=any(_is_watch(e) for e in run)))
                     i = j + 1                   # 整段消费掉
                 else:
                     # **只追加锚点这一条**。整段 extend 的话，`i += 1` 后下一轮
@@ -225,9 +309,37 @@ class AttentionLayer:
                     self._write_turn(by_id[eid], "deduped",
                                      "30 分钟内已升级过同类事件", commit=False)
 
-        singles_groups = [WakeGroup(id=f"event-{e.id}", market=e.market, kind="event",
-                                    events=[e], channel=channel_of(e.kind), salience=e.salience)
-                          for e in kept]
+        # **自选股弱信号合批**（v0.2.246）：2026-12-16 导入 134 只自选后，
+        # `watch_rule` 单日 159 条，其中 139 条是 09:45:03 开盘判定那一刻的弱信号
+        # （只有 vol / ma20），每条各自叫醒一个 LLM 回合——事件回合 192（正常 ~42）、
+        # 输出额度 14:40 就打满、16 次「轮数用尽」。弱信号同市场凑够 count 条
+        # 或最早一条等了 window_s 秒才并成一个回合；不够数就留在 new 等下一轮。
+        # 强信号（pct / near_high / near_low，或无 reason）不吃合批，单条立刻放行。
+        weak_watch: dict[str, list[EventRow]] = {}
+        singles_groups: list[WakeGroup] = []
+        for e in kept:
+            if _is_watch(e) and not _watch_is_strong(e):
+                weak_watch.setdefault(e.market, []).append(e)
+                continue
+            singles_groups.append(WakeGroup(
+                id=f"event-{e.id}", market=e.market, kind="event", events=[e],
+                channel=channel_of(e.kind), salience=e.salience, watch=_is_watch(e)))
+        batch_count, batch_window = _watch_batch_cfg(self.cfg)
+        now_dt = self.clock.now()
+        close_dt = _close_moment(now_dt, self.cfg)
+        for market, items in weak_watch.items():
+            items.sort(key=lambda x: x.ts)
+            age = _age_s(items[0].ts, now_dt)
+            # 算不出时间差（格式/时区异常）按已等够处理，不能把事件永远扣在 new
+            if (len(items) >= batch_count or age is None or age >= batch_window
+                    # **尾盘不等满窗口**（v0.2.258）：等到窗口满时 `poll()` 已经停了，
+                    # 事件就永远停在 `new`、次日被 housekeeping 标 `expired`。
+                    or _waits_past_close(now_dt, age, batch_window, close_dt)):
+                singles_groups.append(WakeGroup(
+                    id=f"watch-batch-{market}-{items[0].id}-{len(items)}",
+                    market=market, kind="merged", events=list(items),
+                    channel=channel_of(items[0].kind),
+                    salience=max(e.salience for e in items), watch=True))
 
         if shadow:
             # **shadow 在疲劳门之前分支**：§10 说「上线头两周只记录不升级」，就是为了
@@ -258,7 +370,17 @@ class AttentionLayer:
         allowed: list[WakeGroup] = []
         suppressed: list[int] = []
         for g in singles_groups + merged:
-            if g.channel == "A" or g.salience >= threshold:   # ④ 通道 A 不看疲劳
+            # ④ 通道 A 不看疲劳
+            #
+            # **自选股也不看疲劳**（2026-11-27）：`watch_rule` 的显著度是
+            # `base 0.45 × focus.watch 1.3 = 0.585`，而疲劳阈值在当天推满 13 条后
+            # 就涨到 0.65 以上——**自选股告警在历史上一条都没推出去过**
+            # （全库 `event_log` 只有 2 条 `watch_rule`，全被 suppressed，
+            # `push_log` 里 0 条）。用户手动加的票是**最高意图**，
+            # 不该被"今天已经说够了"这类全局疲惫度压住；
+            # 刷屏风险由 30 分钟去重（`notify.dedupe_min`）与通道 B 日上限兜住
+            # ——实测茅台一天触发 2 次，去重后只剩 1 次。
+            if g.channel == "A" or g.watch or g.salience >= threshold:
                 allowed.append(g)
             else:
                 suppressed.extend(e.id for e in g.events)
@@ -346,6 +468,48 @@ def _iso_of(epoch: float, now) -> str:
     from datetime import datetime
 
     return datetime.fromtimestamp(epoch, tz=now.tzinfo).isoformat()
+
+
+def _age_s(ts: str, now) -> float | None:
+    """`ts` 距 `now` 过了多少秒；解析失败或时区不一致时返回 None。"""
+    from datetime import datetime
+
+    try:
+        then = datetime.fromisoformat(ts)
+        if (then.tzinfo is None) != (now.tzinfo is None):
+            return None
+        return (now - then).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+def _close_moment(now_dt, cfg):
+    """今天「收盘冻结时刻」的 datetime（`markets.session.close_time`，14:57）。
+
+    拿不到（缺配置 / 格式不对）返回 `None` —— 此时不启用尾盘提前放行，
+    行为与以前完全一样（少一条通知总比多一条错消息安全）。
+    """
+    try:
+        hh, mm = (int(x) for x in str(cfg.markets.session.close_time).split(":"))
+        return now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _waits_past_close(now_dt, age: float | None, window_s: int, close_dt) -> bool:
+    """照现在的年龄再等满窗口，会不会已经过了收盘冻结时刻。
+
+    `watch_batch.window_s` 是 900 秒，而 `poll()` 只在盘中跑（`in_session` 到
+    15:05）。14:50 之后到的弱信号等到凑满窗口时已经收盘：事件永远停在 `new`，
+    次日被 housekeeping 标成 `expired`——用户自选股的尾盘信号静默丢掉。
+    生产实测 2026-12-18 14:52 的 `watch_rule`（sh603725，reason=ma20）。
+
+    合批是为了省回合，不是为了把信号扣过收盘——尾盘一律不等。
+    """
+    if close_dt is None or age is None:
+        return False
+    remaining = max(0.0, float(window_s) - float(age))
+    return now_dt.timestamp() + remaining > close_dt.timestamp()
 
 
 def _merged_salience(items: list[EventRow], cfg) -> float:

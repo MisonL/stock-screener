@@ -13,7 +13,6 @@ import json
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
 
 from llm.budget import CHARS_TO_TOKENS, Budget
 from llm.client import LlmClient

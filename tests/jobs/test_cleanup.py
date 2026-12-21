@@ -188,3 +188,96 @@ def test_recent_backup_does_not_alert(tmp_path):
 
     assert age is not None and age <10
     assert calls == [], f"备份很新却报警：{calls}"
+
+
+def test_auction_daily_and_audit_tables_are_pruned():
+    """**只增不减的表要进清理清单**（v0.2.194）。
+
+    实测 2026-12-01：`auction_daily` 22 天积了 89,328 行，`token_audit` 3,465 行，
+    `fetch_log` 11,179 行，三者都不在 `PRUNE_RULES` 里——永远增长。
+    """
+    from jobs.cleanup import PRUNE_RULES
+
+    names = {t for t, *_ in PRUNE_RULES}
+    for t in ("auction_daily", "token_audit", "fetch_log"):
+        assert t in names, f"{t} 没有保留期，会无限增长"
+
+
+def test_auction_daily_keeps_enough_history_for_baselines(CFG):
+    """**保留期必须远大于基线窗口**：消掉基线需要的天数会让竞价异动永远不触发。"""
+    from jobs.cleanup import PRUNE_RULES
+
+    days = {t: d for t, _c, d, _e in PRUNE_RULES}["auction_daily"]
+    need = int(CFG.strategy.intraday.auction.baseline_days)
+    assert days >= need * 3, f"只留 {days} 天，而基线要 {need} 天，余量太小"
+
+
+def test_fetch_log_prune_never_deletes_backfill_resume_markers(conn):
+    """**`purpose='backfill'` 的行是断点续跑判据，绝不能按保留期删掉**（v0.2.194）。
+
+    `jobs/backfill.py` 用 `SELECT code FROM fetch_log WHERE purpose='backfill'
+    AND status='ok'` 判断哪些票已经拉完。删光 → `done_codes` 空集 →
+    下次 `backfill(resume=True)` 把整个宇宙（约 5581 只 × 1700 根）重拉一遍，
+    而 `report.skipped` 静默归零，没有任何提示。
+    """
+    from jobs.cleanup import PRUNE_RULES
+
+    rules = {t: (c, d, e) for t, c, d, e in PRUNE_RULES}
+    assert "fetch_log" in rules, "fetch_log 没有保留期会无限增长"
+    _col, _days, extra = rules["fetch_log"]
+    assert extra and "backfill" in extra, (
+        "fetch_log 的清理没有排除 backfill 行，会把断点续跑标记删掉")
+    assert "<>" in extra or "!=" in extra, "条件写反了会只删 backfill、保留其余"
+
+
+def test_dated_key_detection_rejects_non_dates():
+    """按名字里的 8 位段兜底清理，但**不能把非日期当成日期**（v0.2.229）。
+
+    原来的守卫用例是硬编码清单，新键永远查不出来（独立评审 Minor）。
+    现在清理逻辑自己兜底，这里钉住"日期判定"这条唯一的边界。
+    """
+    from jobs.cleanup import _date_segment
+
+    assert _date_segment("agent_close.20261210") == 20261210
+    assert _date_segment("push.dropped.20261210.通道 B 日上限") == 20261210
+    assert _date_segment("another.key.20261210.am") == 20261210
+    assert _date_segment("anomaly.batch.12345678") is None      # 纯数字 ID
+    assert _date_segment("anomaly.batch.20261301") is None      # 13 月
+    assert _date_segment("refresh_actions.cycle_done") is None
+
+
+def test_successful_cleanup_leaves_a_trace():
+    """**成功也要留痕**（v0.2.199）。
+
+    原来 `cleanup_job` 只在异常时打日志，成功时把 `cleanup()` 返回的
+    `{表: 行数}` **直接丢掉**——昨晚清了多少行完全不可查，
+    而且"没跑"和"没东西可清"在日志里长得一模一样。
+    """
+    import pathlib
+
+    src = pathlib.Path("jobs/main.py").read_text(encoding="utf-8")
+    body = src.split("def cleanup_job():")[1].split("def push_retry_job")[0]
+    assert "report = cleanup(" in body, "清理结果被丢掉了"
+    assert "每日清理：" in body, "成功路径没有日志"
+    assert "cleanup.last." in body, "没有落 `job_state`，事后无法核对"
+    # 留痕键带日期，会被"日期段兜底"清理（v0.2.229 起不再依赖前缀白名单）
+    from jobs.cleanup import _date_segment
+
+    assert _date_segment("cleanup.last.20261203") == 20261203
+
+
+def test_cleanup_log_counts_rows_not_percentages():
+    """**"共 N 行"只能累加行数**（v0.2.201）。
+
+    `cleanup()` 的返回值里混着非行数：`disk_used_pct`（百分比）、
+    `gap_pending`（待办条数）、`optimize`（状态码，失败记 -1）。
+    原来一律相加，生产实测打出"共 9848 行"，其中 40 是磁盘百分比、
+    1 是 gap 待办——数字看着像真的，其实错得没边。
+    """
+    import pathlib
+
+    src = pathlib.Path("jobs/main.py").read_text(encoding="utf-8")
+    body = src.split("def cleanup_job():")[1].split("def push_retry_job")[0]
+    assert "NON_COUNT" in body, "又把非行数指标加进总数了"
+    for name in ("disk_used_pct", "gap_pending", "optimize"):
+        assert name in body, f"{name} 必须被排除在行数之外"

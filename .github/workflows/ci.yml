@@ -112,7 +112,12 @@ jobs:
       - name: 扫描工作区
         run: |
           set -euo pipefail
-          git ls-files | xargs cat | python3 scripts/scan_secrets.py
+          # **`-z`/`--null` 不能省**：`git ls-files` 默认会把非 ASCII 路径按
+          # C 风格转义并加引号（`"docs/process/2026-12-09-\350\257\204..."`），
+          # `xargs cat` 拿到的是转义串本身，`cat` 找不到文件、整步以 123 退出。
+          # 2026-12-10 加了两份中文名的过程文档，这条门禁就开始假红。
+          # `-z` 输出原始字节、`xargs -0` 按 NUL 切分，一并解决空格与中文。
+          git ls-files -z | xargs -0 cat | python3 scripts/scan_secrets.py
 
       # ⚠️ `--pretty=format:` 只留 diff、去掉提交头与提交说明。
       # 2026-11-26：第一次全量扫描就红了 —— 命中的不是代码，而是**我自己的

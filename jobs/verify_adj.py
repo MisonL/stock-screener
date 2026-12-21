@@ -28,7 +28,11 @@ TOLERANCE = 5e-3
 
 def fetch_qfq(http: Http, code: str, count: int = 1700) -> list[Bar]:
     """`fqkline` 的 `qfqday` 分支：列序与 `day` 相同，价格已前复权。"""
-    text = http.get(f"{KLINE_URL}?param={code},day,,,{count},", scope="backfill")
+    # **末尾必须是 `qfq`**（v0.2.177，审查发现）：腾讯 `newfqkline/get` 只有传了
+    # `qfq` 才返回 `qfqday`，只写 `day` 拿到的是**未复权**序列。原来的 URL 少了它，
+    # 于是本地"没有 qfqday"→ 抛 ValueError → `bad += 1` → 退出码 1。
+    # 也就是说这个对拍脚本**上线以来从没真正对拍过复权**，却一直在报失败。
+    text = http.get(f"{KLINE_URL}?param={code},day,,,{count},qfq", scope="backfill")
     payload = json.loads(text)
     node = (payload.get("data") or {}).get(code) or {}
     rows = node.get("qfqday") or []
@@ -47,13 +51,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="逗号分隔的代码；默认取 spec §10 的三只对拍样本")
     args = parser.parse_args(argv)
 
-    cfg = load_config(Path("config"))
+    # 只做「配置能加载」这道自检，返回值不参与计算
+    load_config(Path("config"))
     conn = connect()
     migrate(conn)
     http = Http({"tencent": RateLimiter(0.3)})
 
     worst = 0.0
     bad = 0
+    compared = 0          # 真正参与对拍的样本数（0 = 复权表不可用，见下方出口）
+    skipped = 0 
     for code in [c.strip() for c in args.codes.split(",") if c.strip()]:
         try:
             qfq = fetch_qfq(http, code)
@@ -63,8 +70,13 @@ def main(argv: list[str] | None = None) -> int:
             continue
         diffs = verify_adj(conn, code, qfq)
         if not diffs:
-            print(f"{code}: 本地 adj 与 qfq 无重叠区间，跳过")
+            # **零比较不能算通过**（v0.2.165，审查发现）：`daily_bars_adj` 没有该 code
+            # 的因子行（没跑 rebuild_adj / 新库 / 回填中断）或日期完全不重叠时，
+            # 三个样本全跳过，最后 worst=0 bad=0 退出 0——把"根本没验"报成"复权正确"。
+            print(f"{code}: 本地 adj 与 qfq 无重叠区间，**未参与对拍**")
+            skipped += 1
             continue
+        compared += 1
         peak = max(diffs, key=lambda d: abs(d[1]))
         worst = max(worst, abs(peak[1]))
         flag = "OK" if abs(peak[1]) <= TOLERANCE else "MISMATCH"
@@ -72,7 +84,11 @@ def main(argv: list[str] | None = None) -> int:
         if flag != "OK":
             bad += 1
 
-    print(f"worst={worst:.4%} bad={bad} at {SystemClock().now().isoformat()}")
+    print(f"worst={worst:.4%} bad={bad} compared={compared} skipped={skipped}"
+          f" at {SystemClock().now().isoformat()}")
+    if compared == 0:
+        print("ERROR 没有任何样本参与对拍——复权表可能根本没建，不能算通过", flush=True)
+        return 2
     return 0 if bad == 0 else 1
 
 

@@ -2,12 +2,14 @@
 
 `next_heartbeat`：自适应心跳间隔，S-A18 统一口径。
 `schedule_alarm` / `after_alarm`：模型自排的闹钟。
+`review_room` / `schedule_day`：某一天的回访容量（闸门与喂模型的上下文共用一份口径）。
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta
 
 from core.clock import SH
+from notify.policy import channel_b_today, channel_b_window_cap
 
 #: 心跳节奏的**默认值**。真实来源是 `config/agent.yaml::heartbeat`，
 #: 由 `next_heartbeat(now, hb)` 的 `hb` 参数传入；这些常量只是"没传就用它们"，
@@ -133,12 +135,24 @@ def schedule_alarm(conn, turn_id: int, due_at: str, market: str,
     return cur.lastrowid
 
 
-def due_alarms(conn, now: datetime) -> list[dict]:
-    """到期且未认领的闹钟。"""
-    rows = conn.execute(
-        "SELECT id, created_at, due_at, market, target, note, status, fired_turn"
-        " FROM agent_schedule WHERE status = 'pending' AND due_at <= ?"
-        " ORDER BY due_at LIMIT 10", (now.isoformat(),)).fetchall()
+def due_alarms(conn, now: datetime, min_due: str | None = None) -> list[dict]:
+    """到期且未认领的闹钟。
+
+    `min_due`：**只取 `due_at` 不早于它的那些**（ISO 串）。用来把「迟太久、
+    问题已经过时的闹钟」挡在门外（v0.2.255）——它们留在 `pending`，由收盘清扫
+    的 `_answer_missed_alarms` 用真实收盘数据补答，而不是几小时后再补跑一轮
+    去回答一个开盘时的问题。
+
+    **必须在 SQL 里挡，不能取回 10 条再在 Python 里过滤**：积压超过 10 条时，
+    `LIMIT 10` 取回的是最旧的 10 条（全是陈货），新鲜的闹钟反而取不到。
+    """
+    sql = ("SELECT id, created_at, due_at, market, target, note, status, fired_turn"
+           " FROM agent_schedule WHERE status = 'pending' AND due_at <= ?")
+    params: list = [now.isoformat()]
+    if min_due is not None:
+        sql += " AND due_at >= ?"
+        params.append(min_due)
+    rows = conn.execute(sql + " ORDER BY due_at LIMIT 10", params).fetchall()
     return [{"id": r[0], "created_at": r[1], "due_at": r[2], "market": r[3],
              "target": r[4], "note": r[5], "status": r[6], "fired_turn": r[7]}
             for r in rows]
@@ -194,15 +208,23 @@ def release_alarm(conn, alarm_id: int, *, now: datetime | None = None,
     # **要连 `fired_turn` 一起清掉**：`_run` 里是先 `set_fired_turn` 再判失败，
     # 带上 `fired_turn IS NULL` 这个条件会让释放永远不生效（实测就是这样）。
     # 清空后下一次成功的回合会重新写上正确的 turn_id。
+    #
+    # **转 `cancelled` 时必须写 `cancelled_reason`**（2026-12-11）：这条路径
+    # 没有任何通知、没有日志，只有 `attempts` 悄悄走到 3。原因字段是事后
+    # 唯一能回答「这条回访为什么没兑现」的东西；不写就是又一条 NULL。
     conn.execute(
         "UPDATE agent_schedule"
-        "   SET status = CASE WHEN attempts + 1 >= ? THEN 'cancelled' ELSE 'pending' END,"
+        "   SET status = CASE WHEN attempts + 1 >= :max THEN 'cancelled' ELSE 'pending' END,"
+        "       cancelled_reason = CASE WHEN attempts + 1 >= :max"
+        "           THEN printf('重试次数用尽（连续 %d 次回合失败）', :max)"
+        "           ELSE cancelled_reason END,"
         "       attempts = attempts + 1,"
         "       fired_turn = NULL,"
-        "       due_at = ?"
-        " WHERE id = ? AND status = 'fired'",
-        (ALARM_MAX_ATTEMPTS,
-         (now + timedelta(seconds=backoff)).isoformat(), alarm_id))
+        "       due_at = :due"
+        " WHERE id = :id AND status = 'fired'",
+        {"max": ALARM_MAX_ATTEMPTS,
+         "due": (now + timedelta(seconds=backoff)).isoformat(),
+         "id": alarm_id})
     conn.commit()
     row = conn.execute("SELECT status, attempts FROM agent_schedule WHERE id = ?",
                        (alarm_id,)).fetchone()
@@ -214,3 +236,75 @@ def set_fired_turn(conn, alarm_id: int, turn_id: int) -> None:
     conn.execute("UPDATE agent_schedule SET fired_turn = ?"
                  " WHERE id = ? AND fired_turn IS NULL", (turn_id, alarm_id))
     conn.commit()
+
+
+def schedule_day(when: datetime) -> str:
+    """`due_at` 归属哪一天（`YYYY-MM-DD`）。带时区就先换到上海时区再取日期。
+
+    抽出来只有一份：排期闸门（`AgentMain._alarm_room`）和喂给模型的容量提示
+    （`agent/context.py`）必须算同一天，否则「告诉模型还剩 3 条」和「实际拦掉它」
+    会分家——那比完全不给数更糟。
+    """
+    if getattr(when, "tzinfo", None) is not None:
+        return when.astimezone(SH).strftime("%Y-%m-%d")
+    return when.strftime("%Y-%m-%d")
+
+
+def pending_count(conn, day: str) -> int:
+    """那天还排着多少条待触发的回访。"""
+    row = conn.execute(
+        "SELECT count(*) FROM agent_schedule WHERE status = 'pending'"
+        " AND substr(due_at, 1, 10) = ?", (day,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def review_room(conn, cap, day: str) -> dict | None:
+    """某一天的回访容量 `{'day','used','cap','left'}`；**名额读不到时返回 None**。
+
+    `cap` 是通道 B 的日上限（`agent.channel_b_daily_cap`）。返回 None 的只有
+    「配置读不出整数」这一种：宁可不告诉模型，也不能编一个数让它当成事实讲出去。
+    `cap <= 0` 不是读不到 —— 那是「通道 B 关着」，照实给出 `left = 0`。
+    """
+    try:
+        cap = int(cap)
+    except (TypeError, ValueError):
+        return None
+    used = pending_count(conn, day)
+    return {"day": day, "used": used, "cap": cap, "left": max(0, cap - used)}
+
+
+def _hour(now: datetime) -> int:
+    """按上海时区取小时；**naive 时间就按它自己的小时**（不假设本机时区）。"""
+    return now.astimezone(SH).hour if getattr(now, "tzinfo", None) else now.hour
+
+
+def followup_room(conn, agent_cfg, now: datetime) -> dict | None:
+    """今天**最多还能兑现几条回访** = 排期名额与通道 B 推送额度的较小者。
+
+    只看排期名额不够（v0.2.230，评审 P2）：上午真正的天花板是
+    `channel_b_morning_cap`（15 → 8）。额度花完后 `agent_note` 会把便签直接丢掉——
+    回访照样跑，只是跑完说不出话。这时对模型说「还能再排 10 条」，只是把
+    空头承诺从「排不上」换成「说了等于没说」，比原来更像保证。
+
+    返回 `{'day','scheduled','cap','schedule_left','pushed','push_cap','push_left','left'}`；
+    日上限读不出来时返回 None（调用方整行不写，别编数字）。
+    老库里没有 `push_log` 表时只给排期那一半：`push_cap=None`、`left == schedule_left`。
+    """
+    day = schedule_day(now)
+    room = review_room(conn, getattr(agent_cfg, "channel_b_daily_cap", None), day)
+    if room is None:
+        return None
+    total = room["cap"]
+    try:
+        pushed = channel_b_today(conn, int(day.replace("-", "")))
+    except Exception:                          # noqa: BLE001 —— 批1 库可能没有 push_log
+        pushed = None
+        push_cap = None
+    else:
+        push_cap = channel_b_window_cap(agent_cfg, total, _hour(now))
+    push_left = None if pushed is None else max(0, push_cap - pushed)
+    left = room["left"] if push_left is None else min(room["left"], push_left)
+    return {"day": day, "scheduled": room["used"], "cap": total,
+            "schedule_left": room["left"], "pushed": pushed, "push_cap": push_cap,
+            "push_left": push_left, "left": left}
+

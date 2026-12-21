@@ -17,11 +17,14 @@
 """
 from __future__ import annotations
 
+import logging
+
 import json
 import threading
 from datetime import datetime, timedelta
 
 from core.clock import TradingCalendar, phase
+from core.universe import active_codes
 
 SCOPES = ("pool", "sector", "market", "eod", "auction", "members", "backfill")
 CHUNK = 600
@@ -82,22 +85,41 @@ SECTORS_PER_FETCH = 2          # `fetch_sector_snapshot` 实发两个请求（in
 _HOOK_SCOPES = {"eod", "members", "auction", "backfill"}   # 由 Http 钩子记账的 scope
 
 
-def make_recorder(conn, clock):
+def make_recorder(conn, clock, lock=None):
     """给 `Http.on_request` 用的记账闭包：**唯一 HTTP 出口每发一次就记一次**。
 
     各 scope 手工 `record_call` 的老做法会漏：失败出口不记、一个 flag 发两个请求记一条、
     eod/members/backfill 干脆没人记——预算表也就没法自证「≤3000/小时」。
+
+    **必须把 `lock` 传进来**（v0.2.186，生产实测）：不传时 `record_call` 走的是
+    "没有锁"分支，于是这条 INSERT 会**搭上别的线程正在进行的半条事务**——
+    那个事务一旦回滚，记账行跟着消失，而且 `except Exception: pass` 让整件事
+    无声无息。生产现场：2026-11-30 08:50 的 `members_job` 明明抓完 49 个板块
+    （`sector_member` 有数据、`sector_members.<日>=done`），但当天
+    `upstream_calls` 里 `scope='members'` 一条都没有——预算表因此长期低估。
+    手工在容器里跑同一个调用能正确记 3 条，说明代码本身没问题，是**并发下的
+    事务归属**把它吞了。
     """
+    failed = {"n": 0}
 
     def _record(scope: str) -> None:
         if scope not in _HOOK_SCOPES:
             return                      # pool/sector/market 由循环自己记，避免双计
         try:
-            record_call(conn, clock, scope)
+            record_call(conn, clock, scope, lock=lock)
         except Exception:                  # noqa: BLE001 —— 记账失败不能把请求本身搞挂
-            pass
+            # **但也不能完全不出声**：静默的记账失败会让预算表长期偏小，
+            # 而"预算够不够"正是运维唯一能看的那个数。每天只喊一次。
+            failed["n"] += 1
+            if failed["n"] == 1 or failed["n"] % 1000 == 0:
+                logging.getLogger(__name__).warning(
+                    "上游调用记账失败（累计 %d 次）：预算统计会偏小", failed["n"],
+                    exc_info=True)
 
     return _record
+
+
+log = logging.getLogger(__name__)
 
 
 class SnapshotLoops:
@@ -150,8 +172,13 @@ class SnapshotLoops:
                 self._poll_market(now)
             else:
                 raise ValueError(scope)
-        except Exception:                      # noqa: BLE001 —— 单次失败不能让循环线程死掉
+        except Exception as exc:               # noqa: BLE001 —— 单次失败不能让循环线程死掉
+            # **失败必须留下日志**（v0.2.212）：原来这里只计数、一声不响，
+            # 连续 60 秒才由 `_note_failure` 发 P0。于是"间歇性失败"（失败 30 秒、
+            # 恢复、再失败）**既不会告警也不会留下任何痕迹**——3 点被叫起来时，
+            # 日志里查不到它发生过。同文件记账那条已经立过同样的规矩。
             self._note_failure(scope, now)
+            self._log_failure(scope, now, exc)
             return False
         self._fails[scope] = 0
         self._fail_since[scope] = None
@@ -166,6 +193,22 @@ class SnapshotLoops:
         if n >= 3:
             base = min(base * (2 ** (n - 2)), MAX_INTERVAL)
         return base
+
+    def _log_failure(self, scope: str, now: datetime, exc: BaseException) -> None:
+        """每次失败都记，但不刷屏：第 1 次详细记（带栈），之后每 10 次记一条。
+
+        带上排障真正要的四个数：哪个 scope、连续第几次、已经持续多久、
+        `err` 的类型与原文。`interval()` 也会说出来——那是"下次多久重试"。
+        """
+        n = self._fails.get(scope, 0)
+        if n != 1 and n % 10 != 0:
+            return
+        since = self._fail_since.get(scope) or now
+        secs = int((now - since).total_seconds())
+        log.warning(
+            "快照轮询失败 scope=%s 连续=%d 已持续=%ds 下次 %ds 后重试 err=%s: %s",
+            scope, n, secs, self.interval(scope, now), type(exc).__name__, exc,
+            exc_info=(n == 1))
 
     def _note_failure(self, scope: str, now: datetime) -> None:
         self._fails[scope] += 1
@@ -186,7 +229,7 @@ class SnapshotLoops:
             quotes, used = self.reg.snapshot(codes)
         finally:
             # 失败也要记：预算表是「实际向上游发了多少」，不是「成功了多少」
-            record_call(self.conn, self.clock, "pool")
+            record_call(self.conn, self.clock, "pool", lock=self.lock)
         rows = [self._quote_row(q, now) for q in quotes.values()]
         self._write_cache("pool", rows, now, source=used)
         if self.on_pool is not None:
@@ -197,7 +240,7 @@ class SnapshotLoops:
             rows = self.reg.sina.fetch_sector_snapshot()
         finally:
             for _ in range(SECTORS_PER_FETCH):
-                record_call(self.conn, self.clock, "sector")
+                record_call(self.conn, self.clock, "sector", lock=self.lock)
         payload = [{"code": r.code, "name": r.name, "price": r.price, "prev_close": r.prev_close,
                     "chg": r.chg, "volume": r.volume, "members": r.members} for r in rows]
         self._write_cache("sector", payload, now, source="sina")
@@ -213,7 +256,7 @@ class SnapshotLoops:
             try:
                 chunk, used = self.reg.snapshot(part)         # 每块一个请求：10 块 = 10 次
             finally:
-                record_call(self.conn, self.clock, "market")
+                record_call(self.conn, self.clock, "market", lock=self.lock)
             quotes.update(chunk)
             source = used
         rows = [self._quote_row(q, now) for q in quotes.values()]
@@ -233,7 +276,9 @@ class SnapshotLoops:
         return sorted(set(codes))
 
     def _universe_codes(self) -> list[str]:
-        return sorted(r[0] for r in self.conn.execute("SELECT code FROM stock_meta"))
+        # 与 15:05 的 EOD 共用同一条判据（`core.universe`）：退市/死票不再占
+        # 每 30 秒一轮的全市场快照请求，停牌中的票继续抓。
+        return active_codes(self.conn)
 
     @staticmethod
     def _quote_row(q, now: datetime) -> dict:
@@ -243,14 +288,43 @@ class SnapshotLoops:
                 "up": q.limit_up, "down": q.limit_down,
                 "ts": q.ts.isoformat() if isinstance(q.ts, datetime) else q.ts}
 
-    def _write_cache(self, scope: str, rows: list[dict], now: datetime, source=None) -> None:
+    def _write_cache(self, scope: str, rows: list[dict], now: datetime, source=None) -> bool:
+        """写快照缓存；**空结果不覆盖已有的好数据**，返回是否真的写了。
+
+        为什么必须挡（v0.2.177，审查发现）：`INSERT OR REPLACE` 会把上一份正常快照
+        直接换成 `rows: []`，`as_of` 还刷成当前时刻，于是面板、agent 复盘、推送
+        全都看到"刚抓的、空的市场"，而不是"抓取失败"。三个 scope 的合法数据源
+        （池子、板块、全市场）一旦建好就不会真的变空——空了只能是上游出问题。
+        """
         body = json.dumps({"as_of": now.isoformat(), "source": source, "rows": rows},
                           ensure_ascii=False)
-        with self.lock, self.conn:
-            self.conn.execute(
-                "INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload) VALUES (?,?,?)",
-                (scope, now.isoformat(), body),
-            )
+        # **读写都要在同一把锁里**：`_cached_rows` 走的是**跨线程共享的同一个连接**，
+        # 在锁外读会与别的线程的写事务交错——本仓库把"共享连接的所有访问都要串行"
+        # 写成硬性约束（见 `core/db.py` 与 `record_call` 的注释）。
+        # **注意锁的种类**：生产路径上传进来的是 `tick.lock`，它是
+        # `threading.Lock()`——**不可重入**，同线程再取一次就永久自锁。
+        # 只有不传锁的测试路径才在 `__init__` 里退化成 RLock（见第 135 行）。
+        # 所以这里绝不能嵌套取同一把锁。
+        with self.lock:
+            if not rows and self._cached_rows(scope) > 0:
+                return False
+            with self.conn:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO snapshot_cache(scope, as_of, payload) VALUES (?,?,?)",
+                    (scope, now.isoformat(), body),
+                )
+        return True
+
+    def _cached_rows(self, scope: str) -> int:
+        """已有快照里有几行（判不出来就当 0，走原路径）。"""
+        try:
+            row = self.conn.execute(
+                "SELECT payload FROM snapshot_cache WHERE scope = ?", (scope,)).fetchone()
+            if row is None:
+                return 0
+            return len((json.loads(row[0]) or {}).get("rows") or [])
+        except Exception:                              # noqa: BLE001 —— 判不了就不改行为
+            return 0
 
     # ---- 线程 ------------------------------------------------------------
 
@@ -271,6 +345,10 @@ class SnapshotLoops:
                 if self._in_session(now):
                     self.poll(scope, now)
             except Exception as exc:              # noqa: BLE001 —— 线程不能死
+                # 线程级异常是"这个 scope 彻底不跑了"，必须留栈，否则只剩一条
+                # 200 字的告警文案，根因全丢
+                log.error("快照线程异常退出本轮 scope=%s err=%s: %s",
+                          scope, type(exc).__name__, exc, exc_info=True)
                 if self.on_alert is not None:
                     self.on_alert("snapshot_crash", f"{scope} 循环异常：{exc}"[:200], "P0")
             self._stop.wait(self.interval(scope, self.clock.now()))

@@ -134,10 +134,18 @@ def test_agent_yaml_is_preserved_on_target():
         "agent.yaml 不在保留名单：升级会覆盖站点的 shadow_mode 等设置")
 
 
-def test_script_warns_when_preserved_config_lacks_expected_keys():
-    """保留配置缺失关键键时要提示（沉默会让人以为新默认值已生效）。"""
+def test_script_dumps_preserved_configs_for_value_comparison():
+    """保留配置要**原文取回**，由本地逐键比值（v0.2.186）。
+
+    原来是远端 `grep -q "<key>"`——只判断键存不存在，从不比较值，于是
+    `budget: [300000, ...]` 和 `budget: [1500000, ...]` 都算"存在"，一声不吭。
+    值和比较现在都在本地做（`config_drift_report`），远端只负责 `cat`。
+    """
     sys.path.insert(0, str(ROOT / "scripts"))
     import deploy
     script = deploy.config_drift_script("/srv/app")
-    assert "config/agent.yaml" in script and "shadow_mode" in script
-    assert "config/llm.yaml" in script and "agent:" in script
+    for rel in ("config/agent.yaml", "config/llm.yaml", "config/notify.yaml"):
+        assert f"@@FILE {rel}" in script, f"{rel} 没有被取回"
+        assert f'cat "{rel}"' in script, f"{rel} 没有输出原文"
+    # 不能再退回"只看键名"的老做法
+    assert "grep -q" not in script, "又变回了只判断键存在的检测"

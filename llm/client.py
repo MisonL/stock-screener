@@ -19,7 +19,7 @@ import random
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
@@ -51,6 +51,39 @@ class RetriesExhausted(Exception):
     def __init__(self, last_error: Any, attempts: int, usage=None):
         super().__init__(f"重试 {attempts} 次仍失败: {last_error}")
         self.last_error = last_error
+        self.attempts = attempts
+        self.usage = usage
+
+
+#: 429 的两种含义要分开：
+#: - **突发限流**（"Rate limit reached ... try again in 1.2s"）：几秒后就好，值得重试；
+#: - **日额度用尽**（"Daily usage limit exceeded ... at most 1 pt per day ... resets at ..."）：
+#:   要等到下一个额度周期，重试一万次也一样。
+#: 混在一起重试只会把回合拖长三倍：生产实测 2026-12-17 / 12-18 上午 09:20-09:47
+#: 连续 23 个回合死在同一个 429 上，每次 attempt 24~285 秒，整个开盘段被卡住 27 分钟。
+_QUOTA_MARKERS = ("usage limit", "quota", "per day", "resets at",
+                  "已达额度上限", "每天（北京时间）最多", "每日额度")
+
+
+def _looks_like_quota_exhausted(text: str) -> bool:
+    """这条 429 的正文是不是「日额度用尽」而不是「突发限流」。"""
+    low = (text or "").lower()
+    return any(marker in low for marker in _QUOTA_MARKERS)
+
+
+class QuotaExhausted(RetriesExhausted):
+    """上游的**日额度**用尽：429 且正文写明额度上限与重置时刻。
+
+    **不重试**（见 `_looks_like_quota_exhausted`）。仍然继承 `RetriesExhausted`：
+    换端点（`LlmClient.chat` 的 failover 按 `(NonRetryable, RetriesExhausted)`
+    判断"这个端点没救了"）、上层降级（`agent/loop.py::_map_llm_error`、
+    `chat/session.py::_expected_errors`）都照旧接得住——真配了备用渠道时，
+    额度用尽正是该换端点的场景。
+    """
+
+    def __init__(self, detail: Any, attempts: int = 1, usage=None):
+        Exception.__init__(self, str(detail))
+        self.last_error = detail
         self.attempts = attempts
         self.usage = usage
 
@@ -112,6 +145,33 @@ class Usage:
 
 
 log = logging.getLogger(__name__)
+
+#: 故障转移的"落账"回调。**由进程启动时注册**（api 与 agent 各注册一份），
+#: 客户端本身不碰数据库——`LlmClient` 会被单测直接构造，不该背 DB 依赖。
+#:
+#: 2026-11-27 的教训：v0.2.150 加了故障转移，`last_failover` 只写在内存 + 一行
+#: WARNING 日志里，**没有任何消费方**。也就是说供应商真的被换掉时，没人会知道——
+#: 与"LLM_MODEL 写了没人读"是同一类错误：机制存在，但不为人知。
+_FAILOVER_SINK: Any = None
+
+
+def set_failover_sink(sink) -> None:
+    """注册故障转移回调：`sink(dict)`，参数同 `LlmClient.last_failover`。
+
+    回调抛异常**一律吞掉**：落账失败不能让一次已经成功的模型调用失败。
+    """
+    global _FAILOVER_SINK
+    _FAILOVER_SINK = sink
+
+
+def _notify_failover(info: dict) -> None:
+    sink = _FAILOVER_SINK
+    if sink is None:
+        return
+    try:
+        sink(dict(info))
+    except Exception:                            # noqa: BLE001
+        log.warning("LLM 故障转移落账失败（不影响本次调用）", exc_info=True)
 
 
 #: 主渠道连续失败后，多久之内把它排到队尾（秒）。到点自动恢复尝试，
@@ -245,6 +305,18 @@ class LlmClient:
         self._clients: dict[str, Any] = {}    # base_url -> AsyncOpenAI（每个端点一个）
         #: 主渠道 + 备用渠道。**主渠道永远排第一**，是否临时跳过由 `_skip_until` 决定。
         self.endpoints: list[_Endpoint] = self._build_endpoints(base_url, api_key)
+        # **只有一个端点时必须说出来**（v0.2.162）：故障转移、熔断、切换告警这一整套
+        # 机制在 `len(endpoints) == 1` 时**永远不会执行**——它不是坏了，是没有对象。
+        # 2026-11-27 的代价很具体：唯一供应商 403 权限丢失，agent 从 09:15 哑到 10:53，
+        # 四小时里所有行情它都没说。当时没人知道"备用渠道根本没配"。
+        # 打一行 warning，让运维在启动日志里就能看见这个状态。
+        # **用 INFO，不用 WARNING**（v0.2.218）：这是**已确认的部署状态**——用户
+        # 明确只有一条 API 渠道，备用能力保留但不启用。每次重启亮一条 WARNING
+        # 只会制造告警疲劳，真出事时反而没人看。启动日志是 INFO 级，信息不丢。
+        if len(self.endpoints) == 1:
+            log.info(
+                "LLM 只有 1 个端点（未配置 llm.fallbacks）：故障转移待启用，"
+                "该供应商故障时 agent 会整段静默。需要冗余时在 config/llm.yaml 配置 fallbacks 即可。")
         #: `base_url -> 跳过到这个时刻（monotonic）`。只影响"先试谁"，不影响正确性：
         #: 到点之后主渠道会**自动**被重新尝试，不需要人工切回。
         self._skip_until: dict[str, float] = {}
@@ -263,7 +335,12 @@ class LlmClient:
         """
         eps = [_Endpoint(base_url=base_url, model=self.model, api_key=api_key)]
         raw = getattr(getattr(self.cfg, "llm", None), "fallbacks", None) or []
-        if not isinstance(raw, list):
+        # **`list` 和 `tuple` 都要收**（v0.2.164，多代理审查发现）：`core/config.py`
+        # 的 `_freeze()` 会把 YAML 的 list 递归变成 **tuple**，所以生产上这里拿到
+        # 的永远是 tuple。原来只判 `isinstance(raw, list)`，于是 `llm.fallbacks`
+        # **配了也永远不生效**——故障转移整套机制在生产是空转，而单测用的是普通
+        # list 假配置，全绿。2026-11-27 那次 403 全天静默本可靠备用端点兜住。
+        if not isinstance(raw, (list, tuple)):
             return eps
         for item in raw:
             try:
@@ -319,8 +396,14 @@ class LlmClient:
     async def aclose(self) -> None:
         """自己建的连接自己关；调用方传进来的 httpx 实例归调用方管。"""
         # 没建过 client 就没有连接要关（不能走 property，否则会白导入 openai）
-        if self._owns_http and self._client is not None:
-            await self._client.close()
+        # **`self._client` 不存在**（v0.2.164，多代理审查发现）：`__init__` 只建
+        # `_http_client` 与 `_clients`（按 base_url 的字典），`client` 是 property。
+        # 原来这里必然 AttributeError，而且会**盖掉真正的异常**（`__aexit__` 抛错）。
+        # 测试因为注入了 http_client、`_owns_http=False` 短路而没暴露。
+        if not self._owns_http:
+            return
+        for http in {id(c): c for c in self._clients.values() if c is not None}.values():
+            await http.close()
 
     async def __aenter__(self) -> "LlmClient":
         return self
@@ -409,6 +492,8 @@ class LlmClient:
                 log.warning("LLM 端点不可用，切到备用：%s(%s) -> %s(%s) 原因=%s",
                             ep.base_url, ep.model, nxt.base_url, nxt.model,
                             type(exc).__name__)
+                # **必须有人能看见**：只打日志等于"悄悄换了供应商"。
+                _notify_failover(dict(self.last_failover))
         raise last_exc if last_exc is not None else RuntimeError("没有可用的 LLM 端点")
 
     async def _chat_at(self, ep: "_Endpoint",
@@ -474,6 +559,15 @@ class LlmClient:
                 raise NonRetryable(int(attempt.status or 0), attempt.payload)
 
             last_error = attempt.error or f"finish_reason={attempt.finish_reason}"
+            # **日额度用尽的 429 不重试**（v0.2.259）：正文写明日上限与重置时刻时，
+            # 2 秒后的第二次尝试必然还是同一个 429。生产实测 12-18 上午 23 个回合
+            # 卡在 09:20-09:47（单次 24~285 秒），开盘段整个被拖住。
+            # 保留 `QuotaExhausted` 这个类型给 failover / 上层降级用，但不在本端点
+            # 继续打——一次失败就结束，把时间还给下一个回合/事件。
+            if (int(attempt.status or 0) == 429
+                    and _looks_like_quota_exhausted(
+                        f"{attempt.error} {attempt.payload or ''}")):
+                raise QuotaExhausted(last_error, attempts, usage=total)
             if verdict == "double_tokens":
                 if doubled >= 1:
                     # 已经翻倍过一次还截断：降级（上层按模板兜底），别再翻成 8000

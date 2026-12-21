@@ -21,7 +21,14 @@ QUIET_PATHS: frozenset[str] = frozenset({"/healthz"})
 #: 查询串里要打码的参数名。推送链接会带 `?t=<签名>&exp=<到期>`，
 #: 那把整个 URL 记进 `docker logs` 等于把**免密凭据**写进日志文件，
 #: 任何能看日志的人都能拿它登录。日志留痕只保留路径就够了。
-SECRET_QUERY_KEYS: frozenset[str] = frozenset({"t", "exp"})
+#:
+#: `token` 是同一条规矩的另一个入口（2026-11-30）：`/auth?token=<一次性码>`
+#: 和 `/api/auth/status?token=<会话码>` 都是**看到就能登录**的凭据，
+#: 而它们原先不在这个集合里 —— 一次性码与会话码的明文一直进 docker logs。
+#: 上一轮我修了 `/auth` 页面轮询 401，恰恰让这条路径开始被高频访问。
+#: `session` / `sig` / `signature` 一并加上：同类凭据还在别处用过。
+SECRET_QUERY_KEYS: frozenset[str] = frozenset(
+    {"t", "exp", "token", "session", "sig", "signature"})
 
 
 def _redact_query(raw: str) -> str:

@@ -600,7 +600,8 @@ def test_watch_pct_threshold_rejects_bool(api, CFG):
                     for body in ({"code": "sh600519", "pct_threshold": True},
                                  {"code": "sh600519", "pct_threshold": "Infinity"},  # JSON 允许
 
-                                 {"code": "sh600519", "pct_threshold": 3.5})]
+                                 # 合法值按**比例**写：0.035 = 3.5%
+                                 {"code": "sh600519", "pct_threshold": 0.035})]
 
     bad_bool, bad_inf, ok = asyncio.run(run())
     assert bad_bool.status_code == 422 and bad_inf.status_code == 422
@@ -734,7 +735,12 @@ def test_api_disk_used_pct_matches_df_on_ext4(monkeypatch):
     assert _disk_used_pct("data") is None
 
 
-def test_public_deploy_without_password_refuses_to_start(monkeypatch):
+def test_public_deploy_without_password_refuses_to_start(monkeypatch, tmp_path):
+    # `import api.main` 会在**模块级**构造 app 并连数据库，默认路径是
+    # `/app/data/market.db`（容器内的 bind mount）。本地/CI 没这个目录，
+    # import 直接 OSError —— 看起来像被测逻辑坏了，其实是 import 副作用。
+    # 这两条只想测 `_warn_if_placeholder_config` 这个纯函数，把库指到 tmp 即可。
+    monkeypatch.setenv("SS_DB_PATH", str(tmp_path / "t.db"))
     """**公网部署 + 口令缺失 = 拒绝启动，不能 fail-open。**
 
     `api/auth.py` 的中间件在口令为空时 `return await call_next(request)`
@@ -759,7 +765,8 @@ def test_public_deploy_without_password_refuses_to_start(monkeypatch):
     assert "拒绝启动" in str(exc.value)
 
 
-def test_local_dev_without_password_still_starts(monkeypatch, caplog):
+def test_local_dev_without_password_still_starts(monkeypatch, caplog, tmp_path):
+    monkeypatch.setenv("SS_DB_PATH", str(tmp_path / "t.db"))   # 同上：避开 /app
     """本地开发（public_host 还是占位域）不该被拦——否则跑不起来。"""
     import api.main as api_main
 
@@ -771,6 +778,552 @@ def test_local_dev_without_password_still_starts(monkeypatch, caplog):
 
     api_main._warn_if_placeholder_config(_Cfg())   # 不抛
 
+
+def test_watch_delete_missing_returns_404_not_ok(api, CFG):
+    """删除一只不在自选里的票 = 404，不是 `{"ok": true}`（2026-11-28）。
+
+    原先一律返回 200 + `{"ok": True}`，前端据此显示「已删除」。
+    如果 code 拼错了（多一位、少一位），读者看到「已删除」而实际什么都没发生 ——
+    他会以为已经删干净了，下次打开还在。
+
+    三种结局必须能分开：删掉了 / 本来就没有 / 删除失败。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def run():
+        async with api() as client:
+            return await client.delete("/api/watch/sh999999", headers=hdr)
+
+    r = asyncio.run(run())
+    assert r.status_code == 404, f"删除不存在的票返回了 {r.status_code}，会让前端说「已删除」"
+    assert "不在自选里" in r.json()["detail"]
+
+
+def test_watch_delete_twice_second_is_404(api, CFG):
+    """连删两次：第一次 200，第二次 404（那条信息本身是准确的）。"""
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def run():
+        async with api() as client:
+            await client.post("/api/watch", json={"code": "sh600519"}, headers=hdr)
+            first = await client.delete("/api/watch/sh600519", headers=hdr)
+            second = await client.delete("/api/watch/sh600519", headers=hdr)
+            return first, second
+
+    first, second = asyncio.run(run())
+    assert first.status_code == 200 and first.json()["removed"] == 1
+    assert second.status_code == 404
+
+
+def test_settings_survives_missing_config_files(api):
+    """配置文件**不存在** = 确实没配，返回空对象（不该 500）。"""
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/settings")
+
+    r = asyncio.run(run())
+    assert r.status_code == 200
+    assert set(r.json()) == {"strategy", "markets"}
+
+
+def test_settings_reports_corrupt_config_instead_of_empty(api, tmp_path, monkeypatch):
+    """配置文件**坏了**必须说出来，不许返回空对象（2026-11-28）。
+
+    原先 `except (OSError, Exception): return {}` 把"文件不存在"和"文件
+    解析失败"混成同一个空字典 —— 设置页显示两个 `{}`，读者会以为
+    "这个系统没有配置"。同一条主线的服务端版本：空字典有资格被当成结论，
+    读失败没有。
+    """
+    import asyncio
+    from pathlib import Path
+
+    # 造一个缩进坏掉的 YAML
+    cfgdir = tmp_path / "config"
+    cfgdir.mkdir()
+    (cfgdir / "strategy.yaml").write_text("a:\n  b: 1\n   c: 2\n", encoding="utf-8")
+    (cfgdir / "markets.yaml").write_text("cn_main: true\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/settings")
+
+    r = asyncio.run(run())
+    assert r.status_code == 500, f"坏掉的配置返回了 {r.status_code}，页面会显示成空配置"
+    assert "解析失败" in r.json()["detail"]
+
+
+def test_unhandled_exception_hides_internals_but_logs_a_trace(api, tmp_db, caplog):
+    """兜底异常：响应脱敏 + 日志留全栈（2026-11-28）。
+
+    原实现 `{"detail": str(exc)}` 有两个问题：
+      1. 信息泄漏 —— `str(exc)` 常带绝对路径、表名、SQL 片段；
+      2. **没有日志** —— 500 只在浏览器出现过，服务端一个字都没留，
+         运维只能听用户说"出错了"，无从检索。
+
+    与看门狗那个 `except: pass` 是同一种病：**故障发生了，但没人能看见**。
+    """
+    import asyncio
+    import logging
+
+    # 让 latest_pool_date 抛一个带敏感内容的异常
+    import api.routes as R
+
+    async def run():
+        app = api()._transport.app
+        # 直接换掉路由函数的依赖：用 monkeypatch 风格临时替换
+        return app
+
+    app = asyncio.run(run())
+    # 通过一个必然抛错的请求触发：非法的 limit 已被 FastAPI 拦住，
+    # 所以这里直接调用 handler 本身来验证行为（不依赖具体路由）。
+    handler = None
+    for h in app.exception_handlers.values():
+        if h.__name__ == "_unhandled":
+            handler = h
+            break
+    assert handler is not None, "没有注册兜底异常处理器"
+
+    class FakeReq:
+        method = "GET"
+        url = type("U", (), {"path": "/api/boom"})()
+
+    with caplog.at_level(logging.ERROR, logger="api"):
+        resp = asyncio.run(handler(FakeReq(), RuntimeError("/app/data/market.db is locked")))
+
+    body = resp.body.decode()
+    assert resp.status_code == 500
+    # 对外：不泄露路径/原始消息
+    assert "market.db" not in body, f"响应里泄露了内部细节：{body}"
+    assert "服务内部错误" in body
+    # 编号必须出现在响应里，运维才能对照
+    import re
+    m = re.search(r"req=|编号 ([0-9a-f]{8})", body)
+    assert m or re.search(r"[0-9a-f]{8}", body), f"响应里没有可追溯的编号：{body}"
+    # 对内：日志里有完整堆栈
+    assert any("未处理异常" in r.message for r in caplog.records), "500 没有写日志"
+    assert any("market.db" in str(r.exc_info) for r in caplog.records if r.exc_info), (
+        "日志里没有原始异常（运维查不到根因）")
+
+
+def test_watch_add_rejects_non_ascii_code(api, CFG):
+    """含换行/空白的 code 必须 422（2026-11-29，P1）。
+
+    原判据只有 `len(code) < 6`，于是 `"sh6005\n19"`、六个空格、
+    `"abcdefgh"` 都能入库。watch_stock 的 code 会被 `jobs/snapshot.py`
+    **原样拼进上游请求 URL**，含换行的值让 httpx 抛 `InvalidURL` ——
+    它不是 `httpx.HTTPError` 子类，`core/http.py` 接不住，最终是
+    每轮 pool 快照全部失败、60 秒后发 P0。
+
+    而写这条数据的请求当时拿到的是 `{"ok": true}`。
+    一条脏数据换一个永久故障，两边都看不出来。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def post(code):
+        async with api() as client:
+            return await client.post("/api/watch", json={"code": code}, headers=hdr)
+
+    # 裸六位也在这一组：`classify_market` 对 600519 返回 None（"没有前缀
+    # 就没有市场信息，不要猜"），它会被并进上游请求但永远取不到报价，
+    # 于是这只票的所有告警静默 —— 而用户看到的是「已加入」。
+    for bad in ("sh6005\n19", "      ", "abc def", "sh600519;drop", "中文代码",
+                "a" * 30, "600519", "abcdefgh", "sh6005"):
+        r = asyncio.run(post(bad))
+        assert r.status_code == 422, f"{bad!r} 被接受了（{r.status_code}），会打进快照 URL"
+
+    for good in ("sh600519", "sz000002", "bj430047"):
+        assert asyncio.run(post(good)).status_code == 200, f"{good!r} 应该被接受"
+
+
+def test_watch_add_rejects_malformed_body_as_422_not_500(api, CFG):
+    """畸形请求体是 422，不是 500（2026-11-29）。
+
+    原先直接 `await request.json()`：非法 JSON / 空 body / 数组都会抛到
+    全局兜底 -> 500「服务内部错误」+ 一条未处理异常堆栈。
+    输入错误被呈现成服务坏了。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}", "Content-Type": "application/json"}
+
+    async def run():
+        async with api() as client:
+            return [await client.post("/api/watch", content=body, headers=hdr)
+                    for body in (b"not json", b"", b"[1,2]", b'"hello"')]
+
+    for r in asyncio.run(run()):
+        assert r.status_code == 422, f"畸形 body 返回了 {r.status_code}（应为 422）"
+
+
+def test_watch_add_is_idempotent_and_keeps_existing_config(api, CFG, tmp_db):
+    """重复加入同一只票不能清掉它的 note / pct_threshold（2026-11-29）。
+
+    原先 `INSERT OR REPLACE`：请求体没带的列被写成 NULL，source 被改成
+    'manual'。pct_threshold 是这只票的告警阈值，清掉后回到按市场默认值，
+    界面与接口都不提示。重复加入本应幂等。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    tmp_db.execute(
+        "INSERT INTO watch_stock(code, note, pct_threshold, source, added_at)"
+        " VALUES ('sh600519', '重要', 0.03, 'westock', '2026-01-01T00:00:00+08:00')")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.post("/api/watch", json={"code": "sh600519"}, headers=hdr)
+
+    assert asyncio.run(run()).status_code == 200
+    row = tmp_db.execute(
+        "SELECT note, pct_threshold, source FROM watch_stock WHERE code='sh600519'").fetchone()
+    assert row[0] == "重要", f"重复加入清掉了 note：{row[0]!r}"
+    assert row[1] == 0.03, f"重复加入清掉了阈值：{row[1]!r}"
+
+
+def test_watch_add_rejects_non_positive_threshold(api, CFG):
+    """阈值为 0 或负数必须拒（2026-11-29）。
+
+    `watch_rules` 的判据是 `abs(chg) >= pct_threshold`：阈值 <= 0 时对
+    任何有效行情都成立 —— 这只票每个 tick 都产生信号，不是"更灵敏"，
+    是永远触发。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def run():
+        async with api() as client:
+            return [await client.post("/api/watch",
+                                      json={"code": "sh600519", "pct_threshold": v}, headers=hdr)
+                    for v in (0, -5, -0.01, 5, 10)]
+
+    for v, r in zip((0, -5, -0.01, 5, 10), asyncio.run(run())):
+        # 5 / 10 是"按百分比填"的常见错误：存进去会被当成 500% / 1000%，
+        # 这条票的阈值告警静默失效。也要拒。
+        assert r.status_code == 422, f"阈值 {v} 被接受了（应为比例，10% 填 0.10）"
+
+
+def test_pct_threshold_is_a_ratio_not_a_percent(api, CFG, tmp_db):
+    """阈值存的是**比例**（0.10 = 10%），不是百分比（2026-11-29，P2）。
+
+    `watch_rules` 里是 `abs(price/prev - 1) >= pct_threshold`，
+    `config/strategy.yaml` 的注释写着"百分比/幅度类参数一律以比值存
+    （0.5% → 0.005，12% → 0.12）"，默认值是 0.05。
+
+    我第一版校验写成 `(0, 100]` 并注释"单位：百分比" —— 用户填 5
+    （想设 5%）会存成 5.0，判据拿它和 chg（如 0.05）比，永远不成立：
+    这条票的阈值告警**静默失效**，界面还显示"阈值 5%"。
+    单位写错不会报错，只会让功能不出声。
+    """
+    import asyncio
+
+    hdr = {"Origin": f"https://{CFG.notify.public_host}"}
+
+    async def post(v):
+        async with api() as client:
+            return await client.post("/api/watch",
+                                     json={"code": "sh600519", "pct_threshold": v},
+                                     headers=hdr)
+
+    # 按百分比填的常见错误值必须被拒
+    for wrong in (5, 10, 3.5):
+        assert asyncio.run(post(wrong)).status_code == 422, \
+            f"{wrong} 被当成比例收下了 —— 它会变成 {wrong * 100}% 阈值，告警永不触发"
+
+    # 比例必须收下，且原样存
+    assert asyncio.run(post(0.1)).status_code == 200
+    row = tmp_db.execute(
+        "SELECT pct_threshold FROM watch_stock WHERE code='sh600519'").fetchone()
+    assert row[0] == 0.1, f"0.10 没有原样存：{row[0]!r}"
+
+
+def test_status_counts_are_today_only(api, tmp_db, CFG):
+    """首页「今日活动」的三个计数必须是**今日**（2026-11-29，P1）。
+
+    原先是无条件 `count(*)`：event_log 由 cleanup 保留 30 天、signals
+    根本不清，于是那三枚徽章实际是「30 天事件数」「建库以来信号数」。
+    而日志页的同一组数字是按 trade_date 过滤的 —— 同一概念两个口径，
+    且首页那个每天都错（首日之后必然远大于当日）。
+    """
+    import asyncio
+
+    for _d, _ts in ((20261030, "2026-10-30"), (20260105, "2026-01-05")):
+        tmp_db.execute(
+            "INSERT INTO event_log(ts, trade_date, market, kind, scope, payload, salience, dedupe_key)"
+            " VALUES (?, ?, 'cn_main', 'x', 'stock', '{}', 1.0, ?)",
+            (f"{_ts}T09:30:00+08:00", _d, f"k{_d}"))
+        tmp_db.execute(
+            "INSERT INTO signals(ts, trade_date, market, code, kind, level, event_id, seq, payload)"
+            " VALUES (?, ?, 'cn_main', 'sh600519', 'x', 'info', 1, 1, '{}')",
+            (f"{_ts}T09:31:00+08:00", _d))
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/status")
+
+    c = asyncio.run(run()).json()["counts"]
+    assert c["event_log"] == 1, f"事件数不是今日口径：{c['event_log']}"
+    assert c["signals"] == 1, f"信号数不是今日口径：{c['signals']}"
+
+
+def test_signals_defaults_to_today_not_all_history(api, tmp_db):
+    """不传 date 应返回**今天**，不是全库历史（2026-11-29，P1）。
+
+    signals 表没有任何清理规则，会一直累积；前端 Signals 页只显示
+    `ts.slice(11,19)`，于是一条上个月的信号会显示成「09:31:00」，
+    与今天的无法区分。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        # 注意夹具的"今天"是 20261030（FixedClock），所以这里必须插别的日期
+        "INSERT INTO signals(ts, trade_date, market, code, kind, level, event_id, seq, payload)"
+        " VALUES ('2026-01-05T09:31:00+08:00', 20260105, 'cn_main', 'sh600519', 'x', 'info', 1, 1, '{}')")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/signals")
+
+    assert asyncio.run(run()).json()["rows"] == [], "默认返回了历史信号，不是今天"
+
+
+def test_signals_date_zero_does_not_return_everything(api, tmp_db):
+    """`date=0` 不许被当成「没传」，也不许返回全库历史（2026-11-29，P2）。
+
+    两种改法都能接受：返回空（那天没有）或 422（日期不合法）。
+    不可接受的是**静默返回全量** —— 调用方以为在看 0 号那天。
+    现在走 `Query(ge=19000101)` 的 422。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        # 注意夹具的"今天"是 20261030（FixedClock），所以这里必须插别的日期
+        "INSERT INTO signals(ts, trade_date, market, code, kind, level, event_id, seq, payload)"
+        " VALUES ('2026-01-05T09:31:00+08:00', 20260105, 'cn_main', 'sh600519', 'x', 'info', 1, 1, '{}')")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/signals?date=0")
+
+    r = asyncio.run(run())
+    assert r.status_code == 422, (
+        f"date=0 返回了 {r.status_code}；它要么该 422，要么该是空列表，"
+        "绝不能是「全库历史」")
+
+
+def test_huge_date_is_422_not_500(api):
+    """超大整数日期必须是 422，不是 500（2026-11-29，P2）。
+
+    原先没有上下界，FastAPI 正常解析任意精度整数，绑进 SQLite 时抛
+    OverflowError -> 兜底 500「服务内部错误」。
+    """
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return [await client.get(p) for p in
+                    ("/api/signals?date=99999999999999999999999999",
+                     "/api/pool?date=99999999999999999999999999")]
+
+    for r in asyncio.run(run()):
+        assert r.status_code == 422, f"超大日期返回了 {r.status_code}（应为 422）"
+
+
+def test_hook_read_out_of_range_id_is_403_not_500(api):
+    """超范围 id 必须 403（2026-11-29，P2）。
+
+    这条路由在 SELF_SIGNED_PREFIXES 里对公网匿名放行。原先只有
+    `row is None -> 403`，超 int64 的 id 让 sqlite3 抛 OverflowError
+    -> 500 + 带堆栈的 error 日志。匿名者因此能刷日志，也能从
+    「500 vs 403」区分出参数越界 —— 而这条路由的前提是「统一 403，
+    不给任何存在性探针」。
+    """
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return await client.post("/api/hook/signals/99999999999999999999999999/read?t=bad")
+
+    assert asyncio.run(run()).status_code == 403
+
+
+def test_turns_are_capped_and_say_so(api, tmp_db):
+    """回合列表要有上限，且截断必须说出来（2026-11-29，P1）。
+
+    `agent_turn` 在空转日会爆炸式增长（watchdog.py 的记录：单日 17998 行）。
+    按实测每回合约 428 字节，一次响应约 7.7MB，而前端每 30 秒拉一次 ——
+    **最需要看日志的那一天，排障页每半分钟拖 7.7MB**，恰好把排障能力压死。
+
+    而"只看到最近 500 条"必须明确说出来，否则会被当成
+    "这一天只有 500 个回合"。
+    """
+    import asyncio
+
+    for _ in range(600):
+        tmp_db.execute(
+            "INSERT INTO agent_turn(ts, wake_kind, context_digest, tool_calls,"
+            " rounds, decision, why, fallback, market) VALUES (?,?,?,?,?,?,?,?,?)",
+            ("2026-10-30T10:00:00+08:00", "heartbeat", "d", "[]", 1,
+             "silent", "", 0, "cn_main"))
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return (await client.get("/api/agent-log?date=20261030")).json()
+
+    body = asyncio.run(run())
+    assert len(body["turns"]) <= 500, f"回合没截断：{len(body['turns'])}"
+    assert body["turns_truncated"] is True, "截断了但没说 —— 会被当成只有这么多回合"
+
+
+def test_alert_reports_undelivered_as_not_sent(api, tmp_db, CFG):
+    """`_alert` 必须看 dispatcher 的返回值（2026-11-29，P2）。
+
+    dispatcher 的契约：True = 真的发了；False = 维护模式/去重跳过/
+    **发布失败**/演练。原先无条件返回 True —— 把"没送达"报告成"已发出"，
+    而 check() 的调用方按这个结果记录"已经告警过"。
+    """
+    from datetime import datetime
+    from api import watchdog
+    from core.clock import FixedClock
+
+    class _FailDispatcher:
+        def alert(self, kind, text, level="P0"):
+            return False            # ntfy 挂了 / 演练
+
+    now = datetime(2026, 10, 30, 10, 0, tzinfo=SH)
+    sent = watchdog._alert(tmp_db, FixedClock(now), _FailDispatcher(),
+                           "llm_down", "x", now)
+    assert sent is False, f"未送达被报告成已发出：{sent!r}"
+
+
+def test_corrupt_heartbeat_detail_is_logged_not_silent(api, tmp_db, caplog):
+    """`service_heartbeat.detail` 坏掉时必须留痕（2026-11-29）。
+
+    原先 `except ValueError: pass`，于是 `calls_by_scope` 全 0 ——
+    界面上看是"今天没调用任何接口"，而那是一个具体结论。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        "INSERT INTO service_heartbeat(service, last_beat_at, detail)"
+        " VALUES ('jobs', '2026-10-30T10:00:00+08:00', '{ 坏掉的 json')")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/status")
+
+    import logging
+    with caplog.at_level(logging.WARNING, logger="api"):
+        r = asyncio.run(run())
+    assert r.status_code == 200, "坏 detail 不该让整个 status 挂掉"
+    assert any("detail" in rec.message for rec in caplog.records), (
+        "detail 解析失败被静默吞掉了，界面上只会显示「今天没调用」")
+
+
+def test_chat_session_id_out_of_int64_is_422_not_500(api, CFG):
+    """超范围 `session_id` 必须 422（2026-11-30，P2）。
+
+    Pydantic 的 `int` 接受任意精度整数，而它会被绑进 SQLite 的 INTEGER
+    参数 —— 超过 int64 时 sqlite3 抛 OverflowError，落到兜底处理器
+    变成 500「服务内部错误」。那本该是 4xx。
+    """
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return await client.post(
+                "/api/chat",
+                json={"session_id": 10 ** 30, "text": "hi"},
+                headers={"Origin": f"https://{CFG.notify.public_host}"})
+
+    assert asyncio.run(run()).status_code == 422
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
+
+def test_opt_out_does_not_apply_when_password_is_set(monkeypatch):
+    """设了口令就不存在"豁免"这回事：不配豁免也不该有任何告警。"""
+    import api.main as api_main
+
+    monkeypatch.setenv("SS_WEB_PASS", "x")
+    monkeypatch.delenv("SS_ALLOW_OPEN_WEB", raising=False)
+
+    class _Cfg:
+        class notify:
+            public_host = "stock.mysite.dev"
+
+    api_main._warn_if_placeholder_config(_Cfg())
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
+
+def test_pool_exposes_adj_box_so_the_adj_chart_can_draw_it(api, tmp_db):
+    """**`/api/pool` 必须回 `box_*_adj`**（v0.2.194）。
+
+    详情页可以切到「前复权」，那时 K 线是复权价。原来接口只回 raw 箱体，
+    前端就只能画 raw 线——两者差着几倍因子，实机偏差 6%~19%。
+    库里有这两列，只是接口没回。
+    """
+    import asyncio
+
+    tmp_db.execute(
+        "INSERT OR REPLACE INTO pool(trade_date, market, code, rank, score, factors, box_days,"
+        " box_high_adj, box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
+        " VALUES (20261030,'cn_main','sh600519',1,90,'{}',40,30.0,27.0,10.0,9.0,9.5,1000.0,0.5)")
+    tmp_db.commit()
+
+    async def run():
+        async with api() as client:
+            return (await client.get("/api/pool?date=20261030")).json()
+
+    body = asyncio.run(run())
+    r = body["rows"][0]
+    assert r["box_high_adj"] == 30.0 and r["box_low_adj"] == 27.0
+    assert r["box_high_raw"] == 10.0 and r["box_low_raw"] == 9.0
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
+
+def test_public_deploy_can_opt_out_explicitly(monkeypatch, caplog):
+    """`SS_ALLOW_OPEN_WEB=1` 是"知道自己在做什么"的显式豁免，且必须写明网页不鉴权。
+
+    背景（v0.2.243）：README 的快速开始让人把 `public_host` 改成真域名。有人在本机
+    看效果时改了域名却没配口令，`api` 就会在 `restart: unless-stopped` 下无限重启，
+    原来没有任何出口。
+    """
+    import api.main as api_main
+
+    monkeypatch.delenv("SS_WEB_PASS", raising=False)
+    monkeypatch.setenv("SS_ALLOW_OPEN_WEB", "1")
+
+    class _Cfg:
+        class notify:
+            public_host = "stock.mysite.dev"
+
+    with caplog.at_level("WARNING"):
+        api_main._warn_if_placeholder_config(_Cfg())     # 不抛
+    assert any("完全不鉴权" in r.getMessage() for r in caplog.records), \
+        "豁免生效时没有日志说明网页不鉴权"
+
+
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
 
 def test_status_exposes_source_degradation(api, tmp_db):
     """**降级要能从 /api/status 看出来**（v0.2.188）。
@@ -800,30 +1353,7 @@ def test_status_exposes_source_degradation(api, tmp_db):
     assert body["sources"]["fallback_ratio"] == 0.1
 
 
-def test_pool_exposes_adj_box_so_the_adj_chart_can_draw_it(api, tmp_db):
-    """**`/api/pool` 必须回 `box_*_adj`**（v0.2.194）。
-
-    详情页可以切到「前复权」，那时 K 线是复权价。原来接口只回 raw 箱体，
-    前端就只能画 raw 线——两者差着几倍因子，实机偏差 6%~19%。
-    库里有这两列，只是接口没回。
-    """
-    import asyncio
-
-    tmp_db.execute(
-        "INSERT OR REPLACE INTO pool(trade_date, market, code, rank, score, factors, box_days,"
-        " box_high_adj, box_low_adj, box_high_raw, box_low_raw, close_raw, box_vol_mean, pos_in_box)"
-        " VALUES (20261030,'cn_main','sh600519',1,90,'{}',40,30.0,27.0,10.0,9.0,9.5,1000.0,0.5)")
-    tmp_db.commit()
-
-    async def run():
-        async with api() as client:
-            return (await client.get("/api/pool?date=20261030")).json()
-
-    body = asyncio.run(run())
-    r = body["rows"][0]
-    assert r["box_high_adj"] == 30.0 and r["box_low_adj"] == 27.0
-    assert r["box_high_raw"] == 10.0 and r["box_low_raw"] == 9.0
-
+# --- 下面是 main 独有的测试（PR 分支没有），合并时补回 ---
 
 def test_status_reuses_one_connection_per_request(tmp_db, CFG):
     """**一个请求只建一次连接**（v0.2.194）。
@@ -856,39 +1386,3 @@ def test_status_reuses_one_connection_per_request(tmp_db, CFG):
     assert resp.status_code == 200
     assert len(made) <= 2, (
         f"/api/status 建了 {len(made)} 次连接；应该复用一条（日历缓存另算）")
-
-
-def test_public_deploy_can_opt_out_explicitly(monkeypatch, caplog):
-    """`SS_ALLOW_OPEN_WEB=1` 是"知道自己在做什么"的显式豁免，且必须写明网页不鉴权。
-
-    背景（v0.2.243）：README 的快速开始让人把 `public_host` 改成真域名。有人在本机
-    看效果时改了域名却没配口令，`api` 就会在 `restart: unless-stopped` 下无限重启，
-    原来没有任何出口。
-    """
-    import api.main as api_main
-
-    monkeypatch.delenv("SS_WEB_PASS", raising=False)
-    monkeypatch.setenv("SS_ALLOW_OPEN_WEB", "1")
-
-    class _Cfg:
-        class notify:
-            public_host = "stock.mysite.dev"
-
-    with caplog.at_level("WARNING"):
-        api_main._warn_if_placeholder_config(_Cfg())     # 不抛
-    assert any("完全不鉴权" in r.getMessage() for r in caplog.records), \
-        "豁免生效时没有日志说明网页不鉴权"
-
-
-def test_opt_out_does_not_apply_when_password_is_set(monkeypatch):
-    """设了口令就不存在"豁免"这回事：不配豁免也不该有任何告警。"""
-    import api.main as api_main
-
-    monkeypatch.setenv("SS_WEB_PASS", "x")
-    monkeypatch.delenv("SS_ALLOW_OPEN_WEB", raising=False)
-
-    class _Cfg:
-        class notify:
-            public_host = "stock.mysite.dev"
-
-    api_main._warn_if_placeholder_config(_Cfg())         # 不抛

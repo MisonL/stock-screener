@@ -423,6 +423,11 @@ def _llm_down(conn, cfg, now: datetime) -> bool:
     base = _aware(fails[0][0]) if fails else None
     if base is None:
         return False                     # 最近一次成功之后没有 LLM 层失败
+    # **基线还要截断到本时段起点**（2026-11-29，PR #6）：agent 在午休与隔夜
+    # 不唤醒。若故障起点取到昨天 14:59，开盘后第一条 timeout 就立刻满足
+    # 「距上次成功 >= N 分钟」-> 误报 P0，而这条误报会写进 push_log，
+    # 随后把真正的那次告警去重压 30 分钟。
+    base = max(base, _session_start(now))
     if (now - base).total_seconds() >= span_min * 60:
         # **"还在重试"才算当前故障**：最后一次尝试必须落在窗口内，否则这轮
         # 故障早就没人再试了（进程停了归 `agent_down`/`agent_stalled` 管），
@@ -579,5 +584,10 @@ def _alert(conn, clock, dispatcher, kind: str, text: str, now: datetime,
     if recent is not None:
         return False                        # 30 分钟内已成功告警过，不重复
     # 告警直接由 api 发（§7.6.4）：jobs/agent 挂了还要靠它们转发的设计没有意义
-    dispatcher.alert(kind, text, level=level)
-    return True
+    #
+    # **必须看 dispatcher 的返回值**（2026-11-29，PR #6）：它的契约是
+    # True = 真的发了一条；False = 被维护模式/去重跳过、**发布失败**（ntfy 挂了）
+    # 或演练。原先无条件 `return True`，把"没送达"报告成"已发出" —— 而调用方
+    # 按这个结果记录"已经告警过"，真正的故障会被下一次去重压掉。
+    # 用 `is not False` 兼容测试里的假 dispatcher（返回 None）。
+    return dispatcher.alert(kind, text, level=level) is not False

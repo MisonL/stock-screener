@@ -139,3 +139,30 @@ describe("对话页", () => {
     expect(nav).toContain("对话");
   });
 });
+
+describe("未溯源（ungrounded）：不只是 failed", () => {
+  // 2026-11-29：`llm/grounding.py` 的两个标志分工不同 ——
+  // `ungrounded` = 有数字没出处（模型直接吐了一个数），
+  // `failed` = 有对不上的（重写一次后仍有）。
+  // 原先只看 `failed`，于是"模型编了一个没有出处的数字"这种最需要提醒的
+  // 情况，气泡和正常回答长得一模一样。
+
+  test("ungrounded=true 但 failed=false 时也要灰显", async () => {
+    stubFetch({ ...ANSWER, text: "现价 9999.00",
+      grounded: { ungrounded: true, failed: false } });
+    await mount("/chat");
+    typeAndSend("报个价");
+    await act(async () => { await Promise.resolve(); });
+    expect(host.querySelector(".chat-ungrounded"),
+      "模型编了一个没有出处的数字，但气泡和正常回答一样").toBeTruthy();
+  });
+
+  test("两个标志都 false 时不灰显（别把正常的也降级）", async () => {
+    stubFetch({ ...ANSWER, text: "现价 10.00（get_quote.data.price）",
+      grounded: { ungrounded: false, failed: false } });
+    await mount("/chat");
+    typeAndSend("报个价");
+    await act(async () => { await Promise.resolve(); });
+    expect(host.querySelector(".chat-ungrounded")).toBeFalsy();
+  });
+});

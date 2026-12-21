@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import ipaddress
 import logging
 import os
 import time
@@ -76,7 +77,18 @@ DEFAULT_USER = "admin"
 
 # **只放行不通外网的端点**：docker healthcheck 不带凭据，挡了会被判 unhealthy
 # 并触发无限重启；`/auth` 本身是登录入口，挡了就没法登录。
-OPEN_PATHS = ("/healthz", "/auth")
+# `/api/auth/status` 也必须放行（2026-11-29，P1）。
+#
+# `/auth` 页面的内联脚本通过它轮询"扫完了没有"。它不在放行名单时，被
+# 全局中间件先于路由拦成 401 —— 页面里的 `j.ok` 恒为 undefined，**永远
+# 显示「等待确认…」**。而这个入口正是"不用输 Basic 口令"的那条路，
+# 只在配置了 SS_WEB_PASS 时才有意义：配了口令它必挂，不配则根本不校验。
+#
+# 放行是安全的：路由自己用一次性 session token 校验
+# （`_valid_session`），不带 token / 带错 token 都拿不到任何信息。
+# 附带修掉一个副作用：轮询每 1.2s 一次，原先每次都记一次匿名 401，
+# 约 4 分钟就把该 IP 顶到 ANON_MAX=200 被锁。
+OPEN_PATHS = ("/healthz", "/auth", "/api/auth")
 
 #: 自带签名保护的路径**前缀**：它们的鉴权由路由自己用 `verify()` 完成，
 #: 全局口令中间件必须放行，否则 ntfy 的按钮请求（不携带任何浏览器凭据）会被 401。
@@ -87,14 +99,7 @@ OPEN_PATHS = ("/healthz", "/auth")
 #: read / confirm / session 三类票据互不通用。
 #:
 #: **新增 `/api/hook/` 下的路由时必须自己验签**，守卫测试会检查这一点。
-SELF_SIGNED_PREFIXES = (
-    "/api/hook/",
-    # **`/api/auth/status` 自带校验**（v0.2.177，审查发现）：它内部已经用
-    # `_valid_session(token)` 判过 403，而登录页 `_AUTH_HTML` 每 1.2 秒轮询它。
-    # 不放进这里的话，配了 `SS_WEB_PASS` 的生产环境会被口令中间件直接拦成 401，
-    # 于是登录页**永远**显示"等待确认…"——v0.2.175 想修的那个转圈其实还在。
-    "/api/auth/status",
-)
+SELF_SIGNED_PREFIXES = ("/api/hook/",)
 
 
 def _has_dotdot_segment(path: str) -> bool:
@@ -258,18 +263,91 @@ def _challenge() -> JSONResponse:
     )
 
 
-def _client_key(request: Request) -> str:
-    """取客户端 IP。**必须优先用 Cloudflare 的头**。
+#: 可选的受信代理白名单（逗号分隔的 IP 或网段），来自环境变量
+#: `SS_TRUSTED_PROXIES`。设了它就**只认这些地址**。
+_TRUSTED_CACHE: set | None = None
 
-    请求经过 cloudflared 才到 api，`request.client.host` 永远是隧道容器的地址。
-    用它当键等于全世界的失败共用一个桶——攻击者随便试 10 次就能把正常用户锁死。
+
+def _trusted_networks() -> set | None:
+    """解析 `SS_TRUSTED_PROXIES`；没配返回 None（表示退回宽松判定）。"""
+    global _TRUSTED_CACHE
+    if _TRUSTED_CACHE is not None:
+        return _TRUSTED_CACHE or None
+    raw = (os.environ.get("SS_TRUSTED_PROXIES") or "").strip()
+    out: set = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            out.add(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            logging.getLogger("api.auth").warning(
+                "SS_TRUSTED_PROXIES 里的 %r 不是合法 IP/网段，已忽略", part)
+    _TRUSTED_CACHE = out
+    return out or None
+
+
+def _is_trusted_peer(host: str) -> bool:
+    """连接方是不是"跑在自己前面的那个代理"。
+
+    **为什么不能只看"是不是私网"**（2026-11-29，回归审查发现）：
+    Compose 里 `api` / `jobs` / `agent` / `cloudflared` 默认共用同一个
+    私网。于是**任何一个能访问 API 的容器**都能伪造 `CF-Connecting-IP`，
+    把限流分桶切到任意地址 —— 一个被拿下的 agent 容器可以直接绕过
+    所有按 IP 的限流，甚至把攻击记到别人头上。回归审查用容器网段里的
+    对端地址、伪造头实测，`_client_key` 照样采信。
+
+    现在两种模式：
+    · 配了 `SS_TRUSTED_PROXIES` —— **只认列出的地址/网段**（推荐：
+      写 cloudflared 所在网段，或反代的固定 IP）
+    · 没配 —— 退回"本机 + 私网"（与旧行为一致，不会把现有部署弄挂），
+      但要明确这是**放宽**，并且只在这个进程**第一次**被调用时提示一次。
+
+    `testclient` 永远可信：那是 Starlette 的测试客户端，不是网络对端。
     """
-    for header in ("cf-connecting-ip", "x-forwarded-for"):
-        raw = request.headers.get(header)
-        if raw:
-            # X-Forwarded-For 可能是 "client, proxy1, proxy2"，第一跳才是客户端
-            return raw.split(",")[0].strip() or "unknown"
-    return request.client.host if request.client else "unknown"
+    if host == "testclient":                 # Starlette TestClient
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False                          # unix socket、主机名等一律不信
+
+    nets = _trusted_networks()
+    if nets is not None:
+        return any(ip in n for n in nets if n.version == ip.version)
+
+    if not ip.is_loopback:
+        logging.getLogger("api.auth").warning(
+            "未配置 SS_TRUSTED_PROXIES，按「私网即可信」判定转发头（%s）—— "
+            "同私网内的其它容器可伪造 CF-Connecting-IP 绕过限流。"
+            "建议在部署里把它设成 cloudflared/反代所在网段。", host)
+    return ip.is_private or ip.is_loopback
+
+
+def _client_key(request: Request) -> str:
+    """取客户端 IP，用于限流分桶。
+
+    **只有在请求确实来自代理时才读转发头**（2026-11-28 修）。
+
+    原实现无条件信任 `cf-connecting-ip` / `x-forwarded-for`：只要 api 端口
+    被直连到（配置漏了、或在同一网络里的其它容器），攻击者每次请求换一个
+    `CF-Connecting-IP: 203.0.113.<n>`，就被当成 n 个不同客户端 ——
+    `FAIL_MAX` 永远达不到，**限流完全失效**。`MAX_TRACKED` 那道上限只是
+    防止字典无限增长，挡不住这个绕过。
+
+    判据改成看**连接方地址**：私网/回环才可能是 cloudflared，
+    此时它转发的 `CF-Connecting-IP` 是 Cloudflare 填的（客户端改不了同名头，
+    CF 会覆盖）。公网直连时一律用真实对端地址。
+    """
+    peer = request.client.host if request.client else "unknown"
+    if _is_trusted_peer(peer):
+        for header in ("cf-connecting-ip", "x-forwarded-for"):
+            raw = request.headers.get(header)
+            if raw:
+                # X-Forwarded-For 可能是 "client, proxy1, proxy2"，第一跳才是客户端
+                return raw.split(",")[0].strip() or "unknown"
+    return peer
 
 
 def _blocked_until(key: str, now: float, anonymous: bool = False) -> float:
@@ -294,8 +372,6 @@ def _sweep(now: float) -> None:
     仍在窗口内（或仍在封锁中）的条目必须保留——否则清扫等于帮攻击者重置计数。
     """
     global _last_sweep
-    # **`_anon` 必须一起判**（v0.2.177 审查）：它同样是"每个来源 IP 一条"，
-    # 少了这一项，匿名面被海量 IP 撑大时早退条件仍然成立 → 永远不清 → 无界增长。
     if (now - _last_sweep < SWEEP_EVERY_S and len(_fails) <= MAX_TRACKED
             and len(_hook_hits) <= MAX_TRACKED and len(_anon) <= MAX_TRACKED):
         return
@@ -330,19 +406,30 @@ def _sweep(now: float) -> None:
         for k, _v in victims:
             _hook_hits.pop(k, None)
 
-    # `_anon` 与 `_hook_hits` 同一形态：公网扫描器/匿名首屏会给每个来源建一条。
-    # 它原来**完全没有容量上限**（审查实测 12000 条，`_sweep` 一条都不削）。
+    # **`_anon` 也要有硬容量**（2026-11-29，回归审查）。它原先只靠
+    # "窗口过期就删"，而匿名 401 是**每个来源 IP 一条**、公网扫描下
+    # 会无界增长 —— 而且它根本不参与上面那个 `return` 的短路判断，
+    # 所以哪怕扫了也拦不住。
     if len(_anon) > MAX_TRACKED:
         target = int(MAX_TRACKED * 0.8)
-        overflow = len(_anon) - target
+        over = len(_anon) - target
         victims = sorted(
             ((k, v) for k, v in _anon.items() if v[2] <= now),
-            key=lambda kv: kv[1][0])[:overflow]
+            key=lambda kv: kv[1][0],
+        )[:over]
         for k, _v in victims:
             _anon.pop(k, None)
 
     if len(_fails) > MAX_TRACKED:
-        over = len(_fails) - MAX_TRACKED
+        # **必须削到 80%，不能只削到 MAX_TRACKED**（2026-11-29，回归审查）。
+        # 只削掉溢出的那 1 条的话，容量会稳定卡在 MAX_TRACKED+1 ——
+        # 于是**每一个新来源都重新触发一次全表遍历 + 排序**，
+        # 正好是这条路要避免的 O(N) 每请求开销（攻击者用海量 IP 时
+        # 反而把限流器本身变成放大器）。
+        # `_hook_hits` 早就这么改了（削到 80%，再涨回来要 2000 个新 key），
+        # `_fails` 漏了。
+        target = int(MAX_TRACKED * 0.8)
+        over = len(_fails) - target
         evictable = sorted(
             (k for k, (_ws, _c, blocked) in _fails.items() if blocked <= now),
             key=lambda k: _fails[k][0],
@@ -421,9 +508,7 @@ def make_middleware(conn_factory=None):
         """
         path = request.url.path
         if not _has_dotdot_segment(path):
-            # **精确匹配**：`/healthz` 与 `/auth` 都不需要子树权限，用前缀匹配
-            # 会让将来任何 `/healthz/xxx` 路由自动变成公开接口（潜伏地雷）。
-            if path in OPEN_PATHS:
+            if any(path == p or path.startswith(p + "/") for p in OPEN_PATHS):
                 return await call_next(request)
             if any(path.startswith(prefix) for prefix in SELF_SIGNED_PREFIXES):
                 # **自带验签 ≠ 可以不限流**：这两条路由完全绕过口令与上面两档桶，

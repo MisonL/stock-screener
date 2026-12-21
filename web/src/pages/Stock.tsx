@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { getJson, usePoll } from "../lib/api";
+import { Loading } from "../components/Status";
 import { aggregate, type KBar, type Period } from "../lib/aggregate";
 import { changeColor } from "../lib/colors";
 import { boxOverlay, posInBox, type PoolRow } from "../lib/boxOverlay";
-import { ErrorNote } from "../components/Status";
 
 type Quote = { code: string; price: number; prev_close: number; volume: number; up?: number; down?: number };
 
@@ -53,8 +53,8 @@ export function KLineChart({ bars, overlays, emptyHint }: {
           以前这里直接 `o.value.toFixed(2)`，一个 undefined 就把整页画崩了。 */}
       {lines.map((o) => (
         <g key={o.label}>
-          <line x1={PAD} x2={W} y1={y(o.value)} y2={y(o.value)} stroke="#999" strokeDasharray="4 4" />
-          <text x={W - 60} y={y(o.value) - 4} fontSize="11" fill="#666">{o.label} {o.value.toFixed(2)}</text>
+          <line x1={PAD} x2={W} y1={y(o.value)} y2={y(o.value)} stroke="var(--line-strong)" strokeDasharray="4 4" />
+          <text x={W - 60} y={y(o.value) - 4} fontSize="11" fill="var(--ink-2)">{o.label} {o.value.toFixed(2)}</text>
         </g>
       ))}
 
@@ -78,7 +78,7 @@ export function KLineChart({ bars, overlays, emptyHint }: {
               y={volY(b.volume)} width={bodyW} height={VOL_TOP + VOL_H - volY(b.volume)}
               fill={`var(${changeColor(b.close >= b.open ? 1 : -1)})`} opacity="0.6" />
       ))}
-      <line x1={PAD} x2={W} y1={VOL_TOP + VOL_H} y2={VOL_TOP + VOL_H} stroke="#ccc" />
+      <line x1={PAD} x2={W} y1={VOL_TOP + VOL_H} y2={VOL_TOP + VOL_H} stroke="var(--line)" />
     </svg>
   );
 }
@@ -89,55 +89,79 @@ export function Stock({ code, market }: { code: string; market: string }) {
   const [adjust, setAdjust] = useState<"raw" | "adj">("raw");
   const [daily, setDaily] = useState<KBar[]>([]);
   const [pool, setPool] = useState<PoolRow | null>(null);
-  const [klineError, setKlineError] = useState<string | null>(null);
-  // 加载中：`bars` 为空但请求还没回来时，不该显示"没有足够的 K 线"
-  const [loading, setLoading] = useState(true);
+  // 「取数失败」与「本来就没有」必须分开（2026-11-28 修）。
+  //
+  // 原先两条 `.catch(() => setDaily([]))` 把失败**无条件吞成空数组**，
+  // 于是 K 线接口挂了，页面显示的是「没有足够的 K 线」——读者会以为
+  // 这只票上市时间短、或者数据源本来就没有，而事实是请求失败了。
+  // 与主系统那批缺陷同因：**「没取到」被呈现成「没有」**。
+  // 空态可以让读者得出「这票没数据」的结论，失败态不会。
+  const [klineErr, setKlineErr] = useState<string | null>(null);
+  const [poolErr, setPoolErr] = useState<string | null>(null);
+  // 重试计数：作为 effect 依赖，点一次就重新取一次。
+  // 不能用「切周期」来触发——那是靠副作用重取，读者看到周期变了会困惑。
+  const [reload, setReload] = useState(0);
+  // 请求**还在路上**时既不是"成功但没数据"、也不是"失败"（2026-11-28 修）。
+  // 原先只有一个 error 状态：点「重试」会先清掉 error，而 `daily` 还是失败时
+  // 留下的空数组 —— 于是**请求还没回来**，页面就先显示「没有足够的 K 线」。
+  const [klinePhase, setKlinePhase] = useState<"loading" | "ok" | "error">("loading");
 
   // **请求要能被取消**：切周期（日→周）时旧的慢响应晚回来，会把周线覆盖成日线，
   // 而图表按 `period=week` 聚合日线 → 蜡烛数量、箱体位置全错，且没有任何报错。
   // 同时失败必须留痕：`setDaily([])` 会让页面显示"没有足够的 K 线"（像是没数据）。
   useEffect(() => {
-    let cancelled = false;
-    setDaily([]);
-    setKlineError(null);
-    setLoading(true);
+    let gone = false;   // 切票/切周期时丢掉上一只票的迟到响应
+    setKlineErr(null);
+    setKlinePhase("loading");
     getJson<{ bars: KBar[] }>(`/api/kline/${code}?days=${PERIOD_DAYS[period]}&adjust=${adjust}`)
       .then((r) => {
-        if (!cancelled) setDaily(r.bars ?? []);
+        if (gone) return;
+        setDaily(r.bars ?? []);
+        setKlinePhase("ok");
       })
-      .catch((err) => {
-        if (!cancelled) {
-          setDaily([]);
-          setKlineError(String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+      .catch((e) => {
+        if (gone) return;
+        setDaily([]);
+        setKlineErr(e instanceof Error ? e.message : String(e));
+        setKlinePhase("error");
       });
+    setPoolErr(null);
     getJson<{ rows: PoolRow[] }>("/api/pool").then((r) => {
-      if (!cancelled) setPool(r.rows.find((x) => x.code === code) ?? null);
-    }).catch(() => {
-      if (!cancelled) setPool(null);
+      if (!gone) setPool(r.rows.find((x) => x.code === code) ?? null);
+    }).catch((e) => {
+      if (gone) return;
+      setPool(null);
+      setPoolErr(e instanceof Error ? e.message : String(e));
     });
-    return () => {
-      cancelled = true;
-    };
-  }, [code, period, adjust]);
+    return () => { gone = true; };
+  }, [code, period, adjust, reload]);
 
   // 周/月是真聚合（ISO 周、自然月），不是「把天数改小」——同一份日线派生三个周期
   const bars = useMemo(() => aggregate(daily, period), [daily, period]);
 
-  // **取数失败不能渲染成 0.00%**：0.00% 的语义是"今天平盘"，而真相是"没拿到报价"。
-  const chg = quote && quote.prev_close ? ((quote.price / quote.prev_close - 1) * 100) : null;
+  // ⚠️ 报价取不到时**不能**让 chg 落到 0（2026-11-28）：
+  // 原先 `: 0` 会导致标题显示「sh600519  (0.00%)」—— 一个**具体的错数字**。
+  // 「没有数据」和「今天没涨没跌」是完全不同的两件事，而 0.00% 比空白更糟：
+  // 读者会据此认为这票平盘。用 null 表示"没有"，由渲染层画「—」。
+  // `price !== 0` 也要判（2026-11-29）：price=0 时 (0/prev-1)*100 = -100%，
+  // 标题会印成「0.00 (-100.00%)」—— 一个具体的错数字，还按"跌"上色。
+  // 而完全相同的那条 /api/quote 行在 Quotes 页显示「—」，两页给出互斥结论。
+  const priceOk = Number.isFinite(quote?.price) && quote!.price !== 0;
+  // 涨跌停价：`> 0` 才是真价格。`-1` 是上游的"不知道"，0 是缺失。
+  const priceOf = (v: number | null | undefined) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+  const chg = priceOk && Number.isFinite(quote?.prev_close) && quote!.prev_close !== 0
+    ? ((quote!.price / quote!.prev_close) - 1) * 100
+    : null;
   const isCn = market.startsWith("cn_");
 
   return (
     <section>
       <h2>
         {code}{" "}
-        <span style={chg === null ? undefined : { color: `var(${changeColor(chg)})` }}>
-          {typeof quote?.price === "number" ? quote.price.toFixed(2) : "—"}
-          {chg === null ? "" : ` (${chg.toFixed(2)}%)`}
+        <span style={chg === null ? { color: "var(--flat)" } : { color: `var(${changeColor(chg)})` }}>
+          {!priceOk ? "—"
+            : `${quote!.price.toFixed(2)} (${chg === null ? "—" : `${chg.toFixed(2)}%`})`}
         </span>
       </h2>
 
@@ -152,28 +176,31 @@ export function Stock({ code, market }: { code: string; market: string }) {
         </button>
       </div>
 
-      {/* **失败必须显示成失败**（v0.2.186，审查发现）：`klineError` 原来只写不读，
-          请求一失败就 `setDaily([])`，页面显示"没有足够的 K 线"——把「取不到」
-          伪装成「这只票没有 K 线」。同页的 quote/pool 都做了错误态，唯独 K 线漏了。 */}
-      {klineError ? (
-        <ErrorNote error={klineError} what="K 线" />
+      {/* 失败态优先于空态：接口挂了却说「没有足够的 K 线」是误导 */}
+      {klinePhase === "error" ? (
+        <p className="bad" role="alert">
+          K 线加载失败（{klineErr}）—— 这不代表这只票没有数据。
+          <button onClick={() => setReload((n) => n + 1)}>重试</button>
+        </p>
+      ) : klinePhase === "loading" ? (
+        <Loading label="正在拉 K 线…" />
       ) : (
-        <KLineChart bars={bars}
-                    overlays={pool ? boxOverlay(pool, bars, adjust) : []}
-                    emptyHint={loading ? "加载中…" : undefined} />
+        <KLineChart bars={bars} overlays={pool ? boxOverlay(pool, bars, adjust) : []} />
+      )}
+
+      {poolErr && (
+        <p className="muted">箱体信息读取失败（{poolErr}）—— 不代表这只票不在池子里。</p>
       )}
 
       {pool && (
         <p className="muted">
           箱体 {pool.box_days} 日 ｜ 位置{" "}
-          {/* **取不到就显示 `—`，不要 `?? 0`**（v0.2.188）：箱体位置为 null 时
-              兜底成 0% 会显示成「在箱体底部」——那是一个具体的、错误的位置判断，
-              而不是"没算出来"。这正是"没数据冒充值为零"的典型。 */}
+          {/* 箱体位置用 `?? 0` 兜底是**危险**的：0% 表示"正处在箱体最低点"，
+              是一个完全合法的结论。取不到时必须显示「—」，
+              否则读者会以为这票已经跌到箱体下沿。 */}
           {(() => {
             const pos = posInBox(pool, quote?.price ?? pool.close_raw);
-            return pos === null || !Number.isFinite(pos)
-              ? "—"
-              : `${(pos * 100).toFixed(0)}%`;
+            return pos === null || !Number.isFinite(pos) ? "—" : `${(pos * 100).toFixed(0)}%`;
           })()}
           {/* 折半标记在 pool.factors 里，不是顶层字段——读顶层永远是 undefined，
               角标永远不显示（API 返回 factors 已是对象，见 /api/pool） */}
@@ -181,9 +208,15 @@ export function Stock({ code, market }: { code: string; market: string }) {
         </p>
       )}
 
-      {/* 港美股不显示涨跌停价：那边没有这个概念，显示出来只是错误信息 */}
-      {isCn && quote?.up != null && (
-        <p>涨停 {quote.up.toFixed(2)} ｜ 跌停 {quote.down?.toFixed(2)}</p>
+      {/* 港美股不显示涨跌停价：那边没有这个概念，显示出来只是错误信息。
+
+          **`-1` 是腾讯的"不知道"哨兵，不是价格**（2026-11-30）。
+          判据原先只有 `up != null`，于是北交所/退市整理股（后端自己的
+          `limit_unknown` 判据就是 `limit_up <= 0`）会在标题下印出
+          「涨停 -1.00 ｜ 跌停 -1.00」—— 一个具体到分的价格，而且是负的。
+          两个都要判：只判 up 时，down 缺失会渲染出「跌停 」这种半截句子。 */}
+      {isCn && priceOf(quote?.up) != null && priceOf(quote?.down) != null && (
+        <p>涨停 {priceOf(quote?.up)!.toFixed(2)} ｜ 跌停 {priceOf(quote?.down)!.toFixed(2)}</p>
       )}
     </section>
   );

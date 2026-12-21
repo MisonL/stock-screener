@@ -44,7 +44,10 @@ def test_large_response_is_compressed(api, tmp_db):
 
     async def run():
         async with api() as client:
-            return await client.get("/api/signals", headers={"Accept-Encoding": "gzip"})
+            # 路由默认只返回**今天**（PR #6 的日期作用域修复），而种子写的是
+            # 20261207 —— 显式传日期，别让这条压缩测试依赖夹具的"今天"。
+            return await client.get("/api/signals?date=20261207",
+                                     headers={"Accept-Encoding": "gzip"})
 
     resp = asyncio.run(run())
     assert resp.status_code == 200

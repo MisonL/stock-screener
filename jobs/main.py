@@ -128,6 +128,16 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
 
     def tick_job():
         now = clock.now()
+        # **先记「调度还活着」**（2026-11-29，P1）：`tick_last_epoch` 是心跳
+        # 线程判"调度是否在跑"的唯一依据，必须**每次调度都写**，包括非交易
+        # 时段。原先它写在下面那个 early-return 之后，于是收盘后
+        # （15:05 至次日 09:15，约 18 小时）这个值冻住不动，心跳线程会把
+        # 一个**完全正常**的进程判成 stale —— 一旦修好上面那个无条件的
+        # 写者，jobs 容器就会每晚误报 unhealthy。
+        #
+        # 判"调度活着"和判"盘中在算"是两件事：前者看这个 epoch，
+        # 后者看 `tick_last_at`（下面仍然只在盘中写）。
+        state["tick_last_epoch"] = time.time()
         if not _in_session(now) or not is_trading_day(now):
             state["loop_last_tick_at"] = None
             state["tick_last_at"] = None
@@ -180,9 +190,16 @@ def make_scheduler(cfg, conn, clock, *, loops=None, tick=None, dispatcher=None,
         原先 `Path("/tmp/jobs_healthy").touch()` 写在 `heartbeat_job` 里，于是
         EOD 持写锁约 4 分钟时它跟着被阻塞。compose 的健康检查是
         `find /tmp/jobs_healthy -mmin -2`、每 60 秒一次、连 3 次失败判 unhealthy——
-        正好会被那 4 分钟打穿。标记只反映「进程还在」，不该受写锁影响。
+        正好会被那 4 分钟打穿。
+
+        ⚠️ 2026-11-29 第二次修：这里**也必须用 `heartbeat_is_fresh`**。
+        原先无条件 touch，于是 `_touch_loop` 的修复被完全绕过 —— 只要
+        APScheduler 还在跑（哪怕 tick 已经卡死、数据库写不进去），
+        这个任务照样每 30 秒刷新文件，容器永远 healthy。
+        换个地方加判据、留着另一个无条件写者，等于没修。
         """
-        Path("/tmp/jobs_healthy").touch()
+        if heartbeat_is_fresh(state):
+            Path("/tmp/jobs_healthy").touch()
 
     def eod_job():
         from jobs.after_close import run as after_close
@@ -1247,8 +1264,19 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
 
     # 跨日缺口：从「最后一次成功的 eod」之后逐日补跑（最多 5 天，避免一次开机跑一整天）
     cal = TradingCalendar(conn)
-    done = _last_eod_date(conn)
-    closed = [d for d in sorted(cal.days) if d < _ymd(today) and (done is None or d > done)]
+    # **按「有没有 marker」选候选，而不是「大于最后一个 marker」**
+    # （2026-11-30，P1）。后者有个空洞：若 marker 是 10-28 和 10-30、
+    # 缺 10-29，则 `done = 1030`，候选变成「大于 1030」——**10-29 永远不再补**，
+    # 而它缺的那根 bar 会让次日 EOD 的 `prev_day` 直接跨过去。
+    #
+    # 换成集合差：所有没有 marker 的交易日都是候选（下面仍只取最后 5 天）。
+    _done_markers = {
+        int(str(r[0]).split(".", 1)[1])
+        for r in conn.execute("SELECT name FROM job_state WHERE name LIKE 'eod.%'")
+        if str(r[0]).split(".", 1)[1].isdigit()
+    }
+    closed = [d for d in sorted(cal.days)
+              if d < _ymd(today) and d not in _done_markers]
 
     # **当天也要补**：cron 的 misfire_grace_time 只有 5 分钟，进程只要恰好在
     # 15:05–15:10 之间不在（部署、重启、崩溃），当天 EOD 就永远不跑——
@@ -1266,7 +1294,21 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
         close_time = cal.close_time(today_ymd) or str(cfg.markets.session.close_time)
         from jobs.eod import _minutes, CLOSE_BUFFER_MIN
 
-        if _minutes(clock.now().time()) >= _minutes(close_time) + CLOSE_BUFFER_MIN:
+        # **门槛必须对齐 EOD cron 的时刻，不能只对齐"收盘+缓冲"**
+        # （2026-11-30，P0）。`config/markets.yaml` 的 `close_time` 是
+        # "14:57"（集合竞价开始），`CLOSE_BUFFER_MIN=5` 得出 **15:02**，
+        # 而 `eod_job` 的 cron 是 **15:05** —— 中间 3 分钟是空档。
+        #
+        # 容器若在 15:02–15:05 之间重启（部署、崩溃重启），这里就会认为
+        # "今天已经过了 EOD 时间"，拿**盘中快照**跑完 EOD 并写 marker；
+        # 15:05 的 cron 看到 marker 已存在就跳过。当天因此永久落在
+        # 一个未定盘的 bar 上，而选股池是用它算的。
+        #
+        # 判据改成 `max(收盘+缓冲, eod cron 时刻)`：cron 之前一律不补，
+        # 让 15:05 那次正常跑。
+        _eod_cron_min = _minutes(_EOD_CRON_HM)
+        if _minutes(clock.now().time()) >= max(
+                _minutes(close_time) + CLOSE_BUFFER_MIN, _eod_cron_min):
             marker = conn.execute("SELECT 1 FROM job_state WHERE name = ?",
                                     (f"eod.{today_ymd}",)).fetchone()
             if marker is None:
@@ -1330,16 +1372,27 @@ def startup_recovery(cfg, conn, clock, *, reg, tick=None, dispatcher=None, loops
         try:
             # 用钉在该日的时钟：run_eod 只认 clock.today()，快照日期闸保证不会写错日
             report = runner(cfg, reg, eod_conn, _DayClock(clock, day))
-        except Exception as exc:               # noqa: BLE001 —— 补跑失败停在这里并留痕
+        except Exception as exc:               # noqa: BLE001 —— 补跑失败要留痕
             out["eod_failed"].append({"date": day, "error": repr(exc)})
-            break
+            # **同样不能 break**：某一天的上游异常不该让当天也放弃。
+            log.warning("EOD 补跑 %s 失败：%r，继续补后续日期", day, exc)
+            continue
         if getattr(report, "skipped", False):
-            # **跳过就停**：`skipped` 的成因是「快照日期不是该日」（节假日/上游还停在
-            # 上个交易日），后续日期必然同样跳过。继续 `continue` 会把 5 天各跑一遍，
-            # 每次重启都会白发一批重复的快照请求（`job_state` 为空时必然如此）。
-            # 不写 marker 是对的（那天确实没跑成），但没必要把后面几天也试一遍。
+            # **不能 break**（2026-11-30，P0）。原先的注释说"后续日期必然
+            # 同样跳过"，那个理由不成立：`skipped` 的成因不只有"快照停在
+            # 上个交易日"，还有"宇宙未回填"（eod.py 的 `if not codes`）。
+            # 这两种都不保证后面几天也跳过。
+            #
+            # 实测：10-28 因故没跑、10-29 也缺、10-30 收盘后进程才起来 →
+            # 候选是 [1028, 1029, 1030]，1028 一 skipped 就 break，
+            # **当天（1030）的 bar 一条都没写**，而没有任何日志或告警。
+            # 循环是按日期升序的，"最旧的那天坏了"不该连累最新那天。
+            #
+            # 不写 marker 是对的（那天确实没跑成），但必须**留痕**：
+            # 用户看到的是"今天没有池子"，而这里知道是因为哪一天卡住了。
             out["eod_skipped"].append(day)
-            break
+            log.warning("EOD 补跑跳过 %s（快照日期不符/宇宙未回填），继续补后续日期", day)
+            continue
         # marker 走共享连接，由共享写锁保护
         with write_lock, conn:
             conn.execute("INSERT OR REPLACE INTO job_state(name, value) VALUES (?, 'done')",
@@ -1730,10 +1783,62 @@ def make_refresh_hooks(mcp, cfg, conn, clock=None):
     return _actions, _suspensions
 
 
+#: 启动宽限：`startup_recovery` 实测最长 13 分钟（要拉除权数据），
+#: 而 healthcheck 的 `start_period` 只有 300 秒。这段时间里 tick 可能还没跑，
+#: 无条件 touch，避免把"正在恢复"误判成"挂了"。
+BOOT_GRACE_S = 900
+#: EOD 定时任务的触发时刻（`eod_job` 的 cron 是 15:05），HH:MM。
+#: 启动补跑的时间门必须与它对齐：只对齐"收盘+缓冲"会在两者之间的空档
+#: 用盘中快照跑完 EOD（2026-11-30 修的 P0）。
+#: 存成字符串是为了用 `_minutes()` 比较 —— 这里 `time` 已被 `import time`
+#: 占住（模块名），`time(15,5)` 会炸。
+_EOD_CRON_HM = "15:05"
+
+#: 超过这个秒数没有 tick，就认为调度已经停了。
+TICK_STALE_S = 120
+#: 进程启动时刻（模块级，import 时定一次）。
+_BOOT_AT = time.time()
+
+
 def _touch_loop(state) -> None:                     # pragma: no cover
+    """健康心跳：**只有在调度真的在跑时才更新**（2026-11-29，P1）。
+
+    原先无条件每 30 秒 `touch` 一次。那个文件是容器 healthcheck 的唯一判据：
+
+        test -n "$$(find /tmp/jobs_healthy -mmin -2 2>/dev/null)"
+
+    于是启动恢复卡死、调度器停了、数据库写不进去 —— 容器**一直是 healthy**。
+    健康检查检查的是"这个线程还活着"，而那个线程活着的唯一意义就是
+    告诉 Docker 它活着：**体检本身在骗人，比没有体检更糟**，
+    因为它会让人相信已经在监控了。
+
+    改为看 `tick_last_epoch`（调度器每秒 tick 时写入）：
+    超过 `TICK_STALE_S` 没动就不再更新心跳文件，healthcheck 会在 2 分钟后
+    判 unhealthy。
+
+    注意 Docker 的 `restart: unless-stopped` **不会**因为 unhealthy 重启容器，
+    所以这里只是让状态"可见"，不负责"自愈"。要自愈得另加看门狗 ——
+    但先让故障能被看见，是更靠前的一步。
+    """
     while True:
-        Path("/tmp/jobs_healthy").touch()
+        if heartbeat_is_fresh(state):
+            Path("/tmp/jobs_healthy").touch()
         time.sleep(30)
+
+
+def heartbeat_is_fresh(state, now: float | None = None) -> bool:
+    """本次是否该更新健康文件。抽成函数是为了能直接测判据
+    （`_touch_loop` 是死循环，测不了）。
+
+    · 启动宽限内：无条件真（`startup_recovery` 合法耗时，别误判成挂了）
+    · 之后：必须 `tick_last_epoch` 在 `TICK_STALE_S` 内 —— 调度停了就不碰，
+      healthcheck 自然在 2 分钟后判 unhealthy
+    """
+    t = time.time() if now is None else now
+    if t - _BOOT_AT < BOOT_GRACE_S:
+        return True
+    last = state.get("tick_last_epoch")
+    return isinstance(last, (int, float)) and (t - last) < TICK_STALE_S
 
 
 def _in_session(now: datetime) -> bool:

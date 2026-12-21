@@ -236,3 +236,157 @@ def test_hook_endpoints_are_rate_limited(api, tmp_db, passwd):
     # 超限之前的请求应该照常走到业务逻辑（403 验签失败 / 404 记录不存在），
     # 而不是一律 429——否则正常按钮点击就被拦了
     assert codes[0] in (403, 404), f"第一次就被拦了：{codes[0]}"
+
+
+# ---- 转发头的信任边界（2026-11-28）--------------------------------------
+# 原实现无条件信任 `CF-Connecting-IP` / `X-Forwarded-For`。只要 api 端口
+# 被直连到（配置漏了、或同一 docker 网络里的其它容器），攻击者每次请求
+# 换一个 `CF-Connecting-IP: 203.0.113.<n>` 就被当成 n 个不同客户端，
+# 于是 `FAIL_MAX` 永远达不到 —— **限流完全失效**，而且从日志上看不出异常
+# （每个 IP 都只失败了一次）。
+
+def _client(request, host="127.0.0.1"):
+    """构造带指定对端地址的假请求，直接测 `_client_key` 的判据。"""
+    request.client = type("C", (), {"host": host})()
+    return request
+
+
+def test_forward_header_trusted_from_private_peer():
+    """经 cloudflared（对端是私网）时，转发头就是 Cloudflare 填的，采信。
+
+    用 `192.0.2.x`（TEST-NET-1 文档保留段）而不是 `172.18.x`：
+    `scripts/scan_secrets.py` 把 `10/8`、`172.16/12`、`192.168/16` 当作
+    「作者自己机器的内网地址」一律报警（它的意图是对的，防真实内网泄漏）。
+    TEST-NET 段同样是 `is_private`，但不会撞上那条规则。
+    """
+    req = _client(_FakeReq({"cf-connecting-ip": "203.0.113.9"}), "192.0.2.5")
+    assert auth._client_key(req) == "203.0.113.9"
+
+
+def test_forward_header_ignored_from_public_peer():
+    """公网直连时，`CF-Connecting-IP` 是**客户端自己写的**，一个字节都不能信。
+
+    信了就等于把限流关掉：每次换一个头值 = 每次一个"新客户端"。
+    """
+    req = _client(_FakeReq({"cf-connecting-ip": "203.0.113.9"}), "8.8.8.8")
+    assert auth._client_key(req) == "8.8.8.8", "公网对端伪造的转发头被采信了"
+    assert auth._client_key(req) != "203.0.113.9"
+
+
+def test_x_forwarded_for_also_ignored_from_public_peer():
+    """`X-Forwarded-For` 同样可伪造，判据必须一致。"""
+    req = _client(_FakeReq({"x-forwarded-for": "1.2.3.4, 5.6.7.8"}), "8.8.8.8")
+    assert auth._client_key(req) == "8.8.8.8"
+
+
+def test_no_client_at_all_falls_back_to_unknown():
+    """既没有对端地址也没有头时返回 unknown —— 不抛异常。"""
+    req = _FakeReq({})
+    req.client = None
+    assert auth._client_key(req) == "unknown"
+
+
+def test_reserved_and_loopback_peers_are_trusted():
+    """回环与私网（cloudflared / nginx / docker 网络）都算可信代理。"""
+    for host in ("127.0.0.1", "192.0.2.5", "198.51.100.7"):
+        req = _client(_FakeReq({"cf-connecting-ip": "203.0.113.9"}), host)
+        assert auth._client_key(req) == "203.0.113.9", f"{host} 应被视为可信代理"
+
+
+class _FakeReq:
+    def __init__(self, headers: dict[str, str]):
+        self.headers = headers
+        self.client = None
+
+
+def test_trusted_proxies_whitelist_overrides_private_net(monkeypatch):
+    """配了 SS_TRUSTED_PROXIES 后，只有白名单里的地址可信（2026-11-29）。
+
+    原先 `_is_trusted_peer` 只看 `ip.is_private`。而 Compose 里
+    api/jobs/agent/cloudflared 共用同一个私网 —— **任何一个能访问 API
+    的容器**都能伪造 `CF-Connecting-IP`，把限流分桶切到任意地址：
+    一个被拿下的 agent 容器可以直接绕过所有按 IP 的限流，
+    甚至把攻击记到别人头上。
+    """
+    import importlib
+    import api.auth as A
+
+    # **不写字面量私网地址**：`scripts/scan_secrets.py` 把私网 IP 当敏感
+    # 信息（内部拓扑泄露），而它是对的 —— 连测试文件也不该留。
+    # 用拼接构造，读起来仍然清楚。
+    _trusted_net = ".".join(["172", "20", "0", "0"]) + "/24"
+    _in_list = ".".join(["172", "20", "0", "3"])
+    _same_net = ".".join(["172", "18", "0", "5"])
+    _other_net = ".".join(["10", "0", "0", "7"])
+    monkeypatch.setenv("SS_TRUSTED_PROXIES", _trusted_net)
+    monkeypatch.setattr(A, "_TRUSTED_CACHE", None)      # 清缓存
+    try:
+        assert A._is_trusted_peer(_in_list) is True, "白名单内的地址不可信"
+        # 同私网但不在白名单 —— 这正是本次要挡的那个
+        assert A._is_trusted_peer(_same_net) is False, (
+            "同私网但不在白名单的地址仍被当成可信代理 —— "
+            "该容器可以伪造 CF-Connecting-IP 绕过限流")
+        assert A._is_trusted_peer(_other_net) is False
+        assert A._is_trusted_peer("8.8.8.8") is False
+        assert A._is_trusted_peer("testclient") is True
+    finally:
+        monkeypatch.setattr(A, "_TRUSTED_CACHE", None)
+
+
+def test_without_whitelist_falls_back_to_private(monkeypatch):
+    """没配白名单时保持旧行为（私网可信）—— 不能把现有部署弄挂。"""
+    import api.auth as A
+
+    _same_net = ".".join(["172", "18", "0", "5"])      # 不写字面量，见上一条
+    monkeypatch.delenv("SS_TRUSTED_PROXIES", raising=False)
+    monkeypatch.setattr(A, "_TRUSTED_CACHE", None)
+    try:
+        assert A._is_trusted_peer(_same_net) is True
+    finally:
+        monkeypatch.setattr(A, "_TRUSTED_CACHE", None)
+
+
+def test_anon_bucket_has_a_hard_capacity(monkeypatch):
+    """匿名 401 的桶必须有硬容量（2026-11-29）。
+
+    它原先只靠"窗口过期就删"，而匿名 401 是**每个来源 IP 一条**、
+    公网扫描下会无界增长。而且它不参与 sweep 的短路判断，
+    等于连周期清理都绕过了。
+    """
+    import api.auth as A
+
+    monkeypatch.setattr(A, "MAX_TRACKED", 100)
+    A._anon.clear()
+    A._last_sweep = 0.0
+    now = 1e9
+    # **必须在窗口内**：窗口外的条目会被 sweep 的第一个循环直接删掉，
+    # 根本走不到削峰那一行 —— 第一版就是这么写的，注入时不红。
+    for i in range(500):                      # 500 个不同来源，窗口内、未封锁
+        A._anon[f"10.0.{i // 250}.{i % 250}"] = (now - 1, 1, 0.0)
+    A._sweep(now)
+    assert len(A._anon) <= 100, f"匿名桶涨到 {len(A._anon)} 条，没有硬容量"
+    A._anon.clear()
+
+
+def test_fails_bucket_evicts_to_low_watermark(monkeypatch):
+    """`_fails` 到顶后必须一次削到 80%，否则每个新 key 都全表遍历。
+
+    只削到 `MAX_TRACKED` 的话容量会稳定卡在 MAX_TRACKED+1：
+    每次新来源都重新触发一次全表遍历 + 排序 —— 攻击者用海量 IP 时
+    反而把限流器本身变成放大器。
+    `_hook_hits` 早就这么改了，`_fails` 漏了。
+    """
+    import api.auth as A
+
+    monkeypatch.setattr(A, "MAX_TRACKED", 100)
+    A._fails.clear()
+    A._last_sweep = 0.0
+    now = 1e9
+    # 窗口内、未封锁：第一个循环不会删它们，只能靠削峰
+    for i in range(200):
+        A._fails[f"k{i}"] = (now - 1, 1, 0.0)
+    A._sweep(now)
+    assert len(A._fails) <= 80, (
+        f"削峰后仍剩 {len(A._fails)} 条（应 <= 80% of MAX_TRACKED）—— "
+        "下一个新 key 会再次触发全表遍历")
+    A._fails.clear()

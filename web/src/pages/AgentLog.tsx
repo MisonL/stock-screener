@@ -31,7 +31,12 @@ type Summary = {
   budget_exhausted?: boolean;
 };
 
-type AgentLogBody = { summary: Summary; turns: Turn[] };
+type AgentLogBody = {
+  summary: Summary;
+  turns: Turn[];
+  /** 回合列表被截断（后端只回最近 N 条）。2026-11-29 新增。 */
+  turns_truncated?: boolean;
+};
 
 /** 后端契约（`GET /api/push-log?date=YYYYMMDD`）：推送历史明细。
  *
@@ -110,6 +115,12 @@ function formatCost(cny: number): string {
   return `¥${cny.toFixed(2)}`;
 }
 
+/** 时间戳一律先防坏值：旧日志/坏数据里 `ts` 可能是 null，直接 `.slice` 会把整页打崩。 */
+function formatTs(ts: unknown): string {
+  if (typeof ts !== "string" || ts.length < 16) return "—";
+  return ts.slice(5, 16).replace("T", " ");
+}
+
 export function TurnRow({ turn }: { turn: Turn }) {
   const info = decisionInfo(turn.decision);
   const spoke = turn.decision === "speak";
@@ -117,12 +128,14 @@ export function TurnRow({ turn }: { turn: Turn }) {
   // `agent_turn.schedule_next` 存的就是**分钟**（agent/decision.py 的
   // "下次回访距今分钟数"）；再除 60 会把真实的 30 分钟显示成 0 分钟。
   const scheduleMin =
-    typeof turn.schedule_next === "number" ? Math.round(turn.schedule_next) : null;
+    typeof turn.schedule_next === "number" && Number.isFinite(turn.schedule_next)
+      ? Math.round(turn.schedule_next)
+      : null;
 
   return (
     <li className="logturn">
       <div className="loghead">
-        <span className="muted">{turn.ts.slice(5, 16).replace("T", " ")}</span>
+        <span className="muted">{formatTs(turn.ts)}</span>
         <span className={`badge logbadge-${info.kind}`}>{info.label}</span>
         {turn.level && <span className="muted">{turn.level}</span>}
         {turn.rounds != null && <span className="muted">{turn.rounds} 轮</span>}
@@ -179,7 +192,7 @@ function PushRowItem({ row }: { row: PushRow }) {
   return (
     <li className="logturn">
       <div className="loghead">
-        <span className="muted">{row.ts.slice(5, 16).replace("T", " ")}</span>
+        <span className="muted">{formatTs(row.ts)}</span>
         <span className={`badge logbadge-${info.kind}`}>{info.label}</span>
         <span className="muted">{PUSH_KIND[row.kind] ?? row.kind}</span>
         {row.code && <span className="muted">{row.code}</span>}
@@ -198,7 +211,10 @@ export function AgentLog() {
   // 日期选择器默认今天；页面上「按时间倒序，一天一屏」（§7.6.2）
   const [date, setDate] = useState<string>(() => todayLocal());
   const { data, error } = usePoll<AgentLogBody>(`/api/agent-log?date=${toApiDate(date)}`, 30_000);
-  const { data: pushData } = usePoll<PushLogBody>(`/api/push-log?date=${toApiDate(date)}`, 30_000);
+  // 推送日志的 error 原先被直接丢弃：读取失败时 `pushData` 永远是 undefined，
+  // 列表就一直显示「加载中…」——一个**永远不结束**的加载态（2026-11-28 修）。
+  // 回合列表那边早就区分了 error / data / 加载中，这里漏了，同函数内两套标准。
+  const { data: pushData, error: pushError } = usePoll<PushLogBody>(`/api/push-log?date=${toApiDate(date)}`, 30_000);
   const summary = data?.summary;
   const turns = useMemo(() => (data?.turns ?? []).slice().reverse(), [data]);
   const pushes = pushData?.rows ?? [];
@@ -230,6 +246,18 @@ export function AgentLog() {
         </div>
       )}
 
+      {/* **截断必须说出来**（2026-11-30）：后端有 500 条上限
+          （空转日单日可达 17998 回合），但上一轮我只加了类型声明、
+          忘了渲染 —— 于是同一屏出现「汇总说两万多个回合、列表只有 500 条」
+          而没有任何说明，读者会把最近 500 条当成当天全部。
+          这正是加 `turns_truncated` 要防的那类错，而我把它做成了摆设。 */}
+      {data?.turns_truncated && (
+        <p className="staleline" role="status">
+          回合太多，列表只显示最近 {turns.length} 条
+          <span className="muted">（汇总里的数字是全天统计）</span>
+        </p>
+      )}
+
       <ul className="list">
         {turns.map((t, i) => <TurnRow key={`${t.ts}-${i}`} turn={t} />)}
         {turns.length === 0 && (
@@ -244,6 +272,16 @@ export function AgentLog() {
       <div className="logfilter">
         <h2>推送历史</h2>
       </div>
+      {/* 刷新失败时**不要连同上次的汇总一起藏掉**（Codex 2026-11-28 P3）：
+          已送达/被抑制/失败这三个数是上一次成功读到的，仍然有参考价值；
+          而明细最多 500 条，读者没法从列表自己数出汇总。
+          所以：失败提示单独一行，汇总保留并标明来历。 */}
+      {pushError && (
+        <div className="statusbar">
+          <span className="badge bad" role="alert">推送记录读取失败：{pushError}</span>
+          {pushData && <span className="badge">以下汇总来自上次成功读取</span>}
+        </div>
+      )}
       {pushData && (
         <div className="statusbar">
           <span className="badge">已送达 {pushCounts.accepted ?? 0}</span>
@@ -258,7 +296,10 @@ export function AgentLog() {
       <ul className="list pushlist">
         {pushes.map((r, i) => <PushRowItem key={`${r.ts}-${i}`} row={r} />)}
         {pushes.length === 0 && (
-          <li className="muted">{pushData ? `这一天没有推送记录（${date}）` : "加载中…"}</li>
+          <li className="muted">
+            {pushError ? "推送记录读取失败，不代表今天没有推送"
+              : pushData ? `这一天没有推送记录（${date}）` : "加载中…"}
+          </li>
         )}
       </ul>
     </section>

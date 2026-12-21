@@ -14,9 +14,8 @@ from __future__ import annotations
 
 import json
 import logging
-import re
-
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 import time
@@ -81,9 +80,21 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
 
             def loop():
                 stop = threading.Event()
+                # 异常必须**留下痕迹**（2026-11-28）：原先 `except: pass`，
+                # 看门狗如果每轮都抛（数据库被锁、配置读坏、依赖缺失），
+                # 进程照样活着、/healthz 照样 200，而告警规则**一条都没在跑**。
+                # 这正是"失败被呈现成正常"最隐蔽的一种：不是界面说没事，
+                # 是**根本没人说话**。
+                # 限流打印：看门狗每轮失败会 30 秒一条，不做限流会把日志刷满、
+                # 真正有用的信息被淹掉（与 webui 里只记状态变化同一考虑）。
+                _wd_fails = 0
                 while not stop.wait(CHECK_EVERY_S):
                     try:
                         check(conn_factory(), clock, dispatcher, cfg=cfg)
+                        if _wd_fails:
+                            logging.getLogger("api.watchdog").warning(
+                                "看门狗恢复正常（此前连续失败 %d 次）", _wd_fails)
+                            _wd_fails = 0
                     except Exception:          # noqa: BLE001 —— 看门狗自己不能死
                         # **但不能静默死法**：watchdog.py 自己的 docstring 就写着
                         # "心跳全停也不告警的永久静默"。check() 抛任何非预期异常
@@ -172,7 +183,32 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
 
     @app.exception_handler(Exception)
     async def _unhandled(request: Request, exc: Exception):     # pragma: no cover - 兜底
-        return JSONResponse({"detail": str(exc)}, status_code=500)
+        """兜底异常处理：**日志留全栈，响应只给一个可追溯的编号**（2026-11-28）。
+
+        原实现 `{"detail": str(exc)}` 有两个问题：
+
+        1. **信息泄漏**：`str(exc)` 常常带绝对路径、表名、SQL 片段
+           （`sqlite3.OperationalError: no such column: pool.foo`）。面板是
+           公网可达的，这些不该给到浏览器。
+        2. **没有日志**：500 只在浏览器里出现过，服务端一个字都没留 ——
+           运维只能听用户说"出错了"，无从检索。这与看门狗那个 `except: pass`
+           是同一种病：**故障发生了，但没人能看见**。
+
+        改法：生成一个短 id，把它和完整栈写进日志，响应里只回这个 id +
+        一句通用说明。用户报 id，运维 grep 得到全栈。
+        """
+        rid = secrets.token_hex(4)
+        # ⚠️ 必须**显式传 `exc_info=exc`**，不能用 `logging.exception()`：
+        # 后者只在"当前线程有活动异常"时才取得到栈。FastAPI 的兜底 handler
+        # 在异常已被捕获之后调用，那个上下文不一定还在 —— 实测日志里只有
+        # `NoneType: None`，等于**没有堆栈**，比不记还误导（看起来记了）。
+        logging.getLogger("api").error(
+            "未处理异常 [req=%s] %s %s", rid, request.method, request.url.path,
+            exc_info=exc)
+        return JSONResponse(
+            {"detail": f"服务内部错误（编号 {rid}）—— 请把编号告诉维护者，日志里有完整堆栈"},
+            status_code=500,
+        )
 
     # ---- 行情 ------------------------------------------------------------
 
@@ -223,8 +259,15 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     # ---- 池子 ------------------------------------------------------------
 
     @app.get("/api/pool")
-    def pool(market: str | None = None, date: int | None = None, limit: int = Query(500, ge=1, le=2000)):
-        day = date or latest_pool_date()
+    def pool(market: str | None = None,
+             date: int | None = Query(None, ge=19000101, le=29991231),
+             limit: int = Query(500, ge=1, le=2000)):
+        # `date or latest_pool_date()` 把 `date=0` 当成"没传"，
+        # 于是返回的是**最新一天**的池子，而调用方以为在看 0 号 ——
+        # 「你要的那天不存在」被呈现成「你要的就是这个」。
+        # 改 `is None` 判"没传"，并加 `ge/le` 挡住超大整数
+        # （绑进 SQLite 会 OverflowError -> 500）。
+        day = latest_pool_date() if date is None else date
         if day is None:
             return {"trade_date": None, "rows": []}
         # **`*_adj` 也必须回**（v0.2.194）：详情页可以切到「前复权」，那时 K 线是
@@ -314,33 +357,121 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         # 拿 http:// 或 host 放行等于把 CSRF 防护交给网络层。
         origin = request.headers.get("origin")
         host = str(cfg.notify.public_host).strip()
-        if not origin or origin != f"https://{host}":
-            raise HTTPException(status_code=400, detail="同源校验失败")
+        want = f"https://{host}"
+        if not origin or origin != want:
+            # 错误信息要说清**收到的**和**期望的**（2026-11-29）：写操作被拒时
+            # 用户看到的往往只是"点了没反应"。最常见的原因是部署时没改
+            # `config/notify.yaml` 的 `public_host`（仍是占位域名），
+            # 或者从 `http://` / IP 直连首页 —— 这两种都能从这条消息里看出来。
+            # 不含任何凭据，`host` 本来就在地址栏里。
+            raise HTTPException(
+                status_code=400,
+                detail=(f"跨源写操作被拒绝：Origin 必须是 {want}，"
+                        f"实际收到 {origin or '（空）'}。"
+                        "若这是你自己的部署，检查 config/notify.yaml 的 public_host。"),
+            )
 
     @app.post("/api/watch")
     async def watch_add(request: Request):
         _same_origin(request)
-        body = await request.json()
-        code = (body or {}).get("code")
-        # **必须校验成规范代码**（v0.2.169）：原来只判 `len(code) >= 6`，
-        # 而 `code` 会被拼进上游请求（`hq.sinajs.cn/list=<codes>`，逗号分隔）。
-        # 传 `sh600519&x=1` 或 `a,b` 就等于往上游查询串里注入——既不报错，
-        # 又把脏数据写进 `watch_stock`，之后每次心跳都带着它去请求。
-        if not _valid_code(code):
-            raise HTTPException(status_code=422, detail="code 不合法")
-        note = (body or {}).get("note")
-        pct = (body or {}).get("pct_threshold")
+        try:
+            body = await request.json()
+        except Exception:                       # noqa: BLE001
+            # 畸形请求体是**调用方的错**，不该记成服务故障（2026-11-29）：
+            # 原先直接 `await request.json()`，非法 JSON / 空 body / 数组
+            # 都会抛到全局兜底 -> 500「服务内部错误」+ 一条未处理异常堆栈。
+            # 输入错误被呈现成服务坏了，而且每次都能在日志里造一条 500。
+            raise HTTPException(status_code=422, detail="请求体必须是 JSON 对象") from None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="请求体必须是 JSON 对象")
+
+        code = body.get("code")
+        # **只允许 ASCII 字母数字**（2026-11-29，P1）。
+        #
+        # 原判据是 `len(code) < 6`，于是 `"sh6005\n19"`、六个空格、
+        # `"abcdefgh"` 都能入库。而 watch_stock 的 code 会被
+        # `jobs/snapshot.py` **原样拼进上游请求 URL**（逗号分隔）。
+        # 含换行的 code 让 httpx 构造 URL 时抛 `InvalidURL` —— 它不是
+        # `httpx.HTTPError` 的子类，`core/http.py` 的 `except httpx.HTTPError`
+        # 接不住，最终是每轮 pool 快照全部失败、60 秒后发 P0；而写这条
+        # 数据的请求当时拿到的是 `{"ok": true}`。
+        #
+        # 一条脏数据换一个永久故障，且两边都看不出来 —— 这就是要在
+        # 入口拦住它的理由。
+        # 字符集只是第一层。**第二层必须问市场分类器**（2026-11-29，P1）：
+        #
+        # 只判 `[A-Za-z0-9]{4,20}` 时，`600519`（裸六位，用户最习惯的写法）、
+        # `abcdefgh`（我在上一版注释里点名要拦的那个）、`sh6005`（截断）
+        # 全都能入库并返回 `{"ok": true}`。
+        #
+        # 它们会被 `jobs/snapshot.py` 原样并进上游请求、上游永远不返回该
+        # key 的报价，于是这只票的 pct/vol/near_extreme/ma20 四类告警
+        # **全部静默**，而 /api/quotes 里也没有它，页面价格列显示「—」。
+        # 用户看到的是"已加入"，然后什么都不会发生 —— 比报错难查得多。
+        #
+        # `classify_market` 的 docstring 明确写着「传六位裸代码（600519）
+        # 返回 None——没有前缀就没有市场信息，不要猜」，正是这里该用的判据。
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9]{4,20}", code):
+            raise HTTPException(
+                status_code=422,
+                detail="code 只能是 4-20 位字母或数字（例如 sh600519）")
+        if classify_market(code) is None:
+            raise HTTPException(
+                status_code=422,
+                detail=("code 无法识别市场：要带交易所前缀，"
+                        "例如 sh600519 / sz000001 / bj430047，"
+                        "不能只写 600519"))
+        # 分类器只判**前缀**，不判长度：`sh6005`（4 位数字）会被
+        # `rest.startswith("600")` 认成 cn_main。但 A 股代码是 6 位，
+        # 截断的 `sh6005` 永远取不到报价 —— 与裸六位同一个下场。
+        # 这里只对 A 股三个交易所（sh/sz/bj）要求 6 位数字；
+        # 板块 `pt` 与港股 `hk` 的位数规则不同，交给分类器。
+        if code[:2].lower() in ("sh", "sz", "bj") and not re.fullmatch(
+                r"[a-z]{2}\d{6}", code):
+            raise HTTPException(
+                status_code=422,
+                detail=f"code 格式不对：{code[:2]} 后面必须是 6 位数字（例如 sh600519）")
+
+        note = body.get("note")
+        pct = body.get("pct_threshold")
         if note is not None and not isinstance(note, str):
             raise HTTPException(status_code=422, detail="note 必须是字符串")
         # `True` 也是 int 的子类：不单独拒掉，bool 会被存成 1.0 当阈值用
         if pct is not None and (isinstance(pct, bool) or not isinstance(pct, (int, float))
                                 or pct != pct or pct in (float("inf"), float("-inf"))):
             raise HTTPException(status_code=422, detail="pct_threshold 必须是有限数字")
+        # **阈值的单位是比例，不是百分比**（2026-11-29 第二次修，P2）。
+        #
+        # `watch_rules` 里是 `chg = q.price / prev - 1; abs(chg) >= pct_threshold`
+        # 而 config/strategy.yaml 的注释明写「百分比/幅度类参数一律以比值存
+        # （0.5% → 0.005，12% → 0.12）」，默认值也是 `0.05`。
+        #
+        # 我第一版写成 `(0, 100]` 并注释"单位：百分比" —— 于是用户填 5
+        # （想设 5%）会被存成 5.0，而判据拿它和 `chg`（如 0.05）比较，
+        # 永远不成立：这条自选股的阈值告警**静默失效**，界面上还显示
+        # 「阈值 5%」。单位写错不会报错，只会让功能不出声。
+        #
+        # 另外阈值必须为正：<= 0 时对任何有效行情都成立 —— 不是"更灵敏"，
+        # 是每个 tick 都触发。
+        if pct is not None and not (0 < pct <= 1):
+            raise HTTPException(
+                status_code=422,
+                detail="pct_threshold 必须是 (0, 1] 之间的比例（10% 填 0.10，不是 10）")
+
         conn = conn_factory()
         with conn:
+            # **不能整行 REPLACE**（2026-11-29）：`INSERT OR REPLACE` 会把
+            # 请求体里没带的列写成 NULL。重复加入一只已有的票（本该幂等）
+            # 会静默清掉既有的 note 与 pct_threshold —— 后者是这只票的
+            # 告警阈值，清掉后回到按市场默认值，界面和接口都不提示。
+            # 改成 upsert：只更新**本次给了**的字段。
             conn.execute(
-                "INSERT OR REPLACE INTO watch_stock(code, added_at, note, pct_threshold, source)"
-                " VALUES (?, ?, ?, ?, 'manual')",
+                "INSERT INTO watch_stock(code, added_at, note, pct_threshold, source)"
+                " VALUES (?, ?, ?, ?, 'manual')"
+                " ON CONFLICT(code) DO UPDATE SET"
+                "   note = COALESCE(excluded.note, watch_stock.note),"
+                "   pct_threshold = COALESCE(excluded.pct_threshold, watch_stock.pct_threshold),"
+                "   added_at = excluded.added_at",
                 (code, clock.now().isoformat(), note, pct))
         return {"ok": True, "code": code}
 
@@ -354,12 +485,22 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         conn = conn_factory()
         with conn:
             n = conn.execute("DELETE FROM watch_stock WHERE code = ?", (code,)).rowcount
+        # `removed == 0` 必须说出来（2026-11-28）：
+        # 原先一律 `{"ok": True}`，前端据此显示「已删除」。可如果 code 拼错了
+        # （多一位、少一位）或这只票早就被别的设备删掉，读者看到的是
+        # 「已删除」而实际什么都没发生 —— 拼错的人会以为已经删干净了。
+        # 404 是准确的：目标不存在。幂等性不影响这一点（重放同一个删除
+        # 第二次会 404，而那条信息本身是对的）。
+        if n == 0:
+            raise HTTPException(status_code=404, detail="这只票不在自选里")
         return {"ok": True, "removed": n}
 
     # ---- 信号 ------------------------------------------------------------
 
     @app.get("/api/signals")
-    def signals(market: str | None = None, date: int | None = None, kind: str | None = None,
+    def signals(market: str | None = None,
+                date: int | None = Query(None, ge=19000101, le=29991231),
+                kind: str | None = None,
                 limit: int = Query(500, ge=1, le=5000)):
         sql = ("SELECT id, ts, trade_date, market, code, kind, level, seq, read_at FROM signals"
                " WHERE 1=1")
@@ -367,15 +508,29 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         if market:
             sql += " AND market = ?"
             args.append(market)
-        if date:
-            sql += " AND trade_date = ?"
-            args.append(date)
+        # `if date:` 有两个坑（2026-11-29）：
+        # ① `date=0` 是 falsy -> 不追加条件 -> **返回全库历史**，
+        #    而调用方以为在看"0 号那天"。正确语义是"那天没有"。
+        # ② 不传 date 时也返回全量历史 —— 而 signals 表**没有任何清理规则**
+        #    （见 jobs/cleanup.py），会一直累积；前端 Signals 页只显示
+        #    `ts.slice(11,19)`，于是一条上个月的信号会显示成"09:31:00"，
+        #    与今天的无法区分。这与首页「今日活动」是同一类日期作用域缺失。
+        #
+        # 现在：不传 date = 今天；传了就精确匹配。`ge/le` 让超大整数
+        # 直接 422，而不是绑进 SQLite 时抛 OverflowError -> 500。
+        if date is None:
+            date = clock.today()
+        sql += " AND trade_date = ?"
+        args.append(date)
         if kind:
             sql += " AND kind = ?"
             args.append(kind)
-        # **必须有 LIMIT**：`signals` 只增不删，全表返回在 2 万行时是 3 MB、
-        # 事件循环停顿 1.4 秒，而前端每 10 秒轮询一次。
-        rows = q(sql + " ORDER BY ts DESC, id DESC LIMIT ?", (*args, limit))
+        # **必须加 LIMIT**（2026-11-30）。signals 表**不在任何清理链里**
+        # （见 jobs/cleanup.py 只清 event_log），会一直累积。第三轮审查实测
+        # 长期运行后可到单次百 MB 级响应，而这个端点每 15 秒被 Signals 页拉一次。
+        # 取最近 N 条：排障看的是"最后怎么了"。
+        rows = q(sql + " ORDER BY ts DESC, id DESC LIMIT ?",
+                 tuple(args) + (int(limit),))
         return {"rows": [{"id": r[0], "ts": r[1], "trade_date": r[2], "market": r[3], "code": r[4],
                           "kind": r[5], "level": r[6], "seq": r[7], "read_at": r[8]} for r in rows]}
 
@@ -384,6 +539,14 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
     @app.post("/api/hook/signals/{signal_id}/read")
     def hook_read(signal_id: int, t: str = Query("")):
         """验签失败一律 403 **且不改库**；成功只写 `read_at`。"""
+        # **id 超范围也必须走 403**（2026-11-29）：这条路由在
+        # `SELF_SIGNED_PREFIXES` 里对公网匿名放行。原先只处理了
+        # `row is None -> 403`，而超出 int64 的 id 会让 sqlite3 抛
+        # OverflowError -> 兜底 500 + 一条带完整堆栈的 error 日志。
+        # 匿名者因此能：① 刷日志；② 从「500 vs 403」区分出"参数越界"
+        # 这一档，而这条路由的设计前提是"统一 403，不给任何存在性探针"。
+        if not (0 < signal_id < 2 ** 63):
+            raise HTTPException(status_code=403, detail="签名或有效期不通过")
         # **不主动 `close()`，与全文件其它路由保持一致**：
         # `create_app(cfg, conn_factory, ...)` 的契约允许 factory 返回
         # **进程级共享连接**（`api/main.py` 的注释、以及测试夹具都这么用）。
@@ -579,8 +742,22 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
         # status 也属于 /api/auth/*：没有有效 session 一律 403，别再用 200+waiting 糊弄。
         if not _valid_session(token):
             raise HTTPException(status_code=403, detail="需要有效的登录 session")
-        state = (app.state.auth_pending or {}).get("state", "idle")
-        return {"state": state, "ok": state == "confirmed"}
+        #
+        # **走到了这里就是已登录**（2026-11-29）。
+        #
+        # 原先返回 `ok = (state == "confirmed")`，而 `auth_pending.state`
+        # 全仓只有 `auth_start` 写 `"waiting"` 一处 —— **没有任何代码写
+        # "confirmed"**。于是 `/auth` 页面的脚本每 1.2 秒轮询一次、`j.ok`
+        # 恒为 false，永远显示「等待确认…」，而这个人其实早就登录成功了
+        # （session 都发下去了）。
+        #
+        # 「一次性链接登录」本来就没有异步确认环节：`/auth?token=X` 校验
+        # 通过后直接 `_issue_session()`，那一步就是确认。所以 status 的
+        # 正确语义是"你的 session 还有效吗"，而不是"某个后台流程批不批"。
+        #
+        # 如果将来真的做扫码登录（发起 -> 手机上确认 -> 另一端批准），
+        # 那时才需要 `auth_pending` 这一层；现在留着它只会让页面永远转圈。
+        return {"state": "confirmed", "ok": True}
 
     # ---- 心跳 ------------------------------------------------------------
 
@@ -619,7 +796,18 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
                 services[name] = {"last_beat_at": row[0],
                                   "stale_s": int(delta) if delta is not None else None}
 
-        counts = {t: one_on(c, f"SELECT count(*) FROM {t}")[0] for t in ("event_log", "signals", "push_log")}
+        # **必须按今日过滤**（2026-11-29）。原先是无条件 `count(*)`：
+        # event_log 由 cleanup 保留 30 天、signals 根本不清，
+        # 于是首页「今日活动」下那三枚徽章实际是
+        # 「30 天事件数」和「建库以来信号数」——
+        # 而日志页的同一组数字是按 `trade_date` 过滤的。
+        # 同一概念在两个页面给出不同口径，且首页那个每天都错
+        # （首日之后必然远大于当日）。
+        #
+        # 这三张表都有 `trade_date`（INTEGER，YYYYMMDD），与 pool 同口径。
+        _today = clock.today()
+        counts = {t: one_on(c, f"SELECT count(*) FROM {t} WHERE trade_date = ?", (_today,))[0]
+                  for t in ("event_log", "signals", "push_log")}
 
         day = latest_pool_date(c)
         pools: dict[str, int] = {}
@@ -633,11 +821,22 @@ def create_app(cfg, conn_factory, clock, dispatcher=None, mcp=None, chat_llm=Non
             try:
                 import json
 
-                raw = (json.loads(detail_row[0]) or {}).get("calls_by_scope") or {}
+                # **非对象也要兜住**（2026-11-30）：`json.loads` 成功但结果
+                # 是 `[]` / `"abc"` / `3` 时，`.get` 直接 AttributeError
+                # -> 兜底 500。而这条 path 是给状态页用的高频端点。
+                _raw = json.loads(detail_row[0])
+                raw = (_raw.get("calls_by_scope") if isinstance(_raw, dict) else None) or {}
                 # 只认七个已知 scope：库里的额外键不该通过接口透出（契约漂移）
                 upstream.update({k: int(v) for k, v in raw.items() if k in upstream})
-            except ValueError:
-                pass
+            except (TypeError, ValueError):
+                # **不许静默**（2026-11-29）：`detail` 是 jobs 写进去的 JSON，
+                # 坏掉时（手工改库、半截写、旧 schema）原先 `pass` 掉，
+                # 于是 `calls_by_scope` 全 0 —— 界面上看是"今天没调用任何接口"，
+                # 而那是一个具体结论。至少要在日志里留一条。
+                # 契约不变（仍是全 0），改契约要动前端，不在这轮范围。
+                logging.getLogger("api").warning(
+                    "service_heartbeat(jobs).detail 解析失败，calls_by_scope 回退全 0",
+                    exc_info=True)
 
         # **数据源降级统计**（v0.2.188）：接口一直 200、但源悄悄换成备源时，
         # 精度会下降而没有任何信号。这里把"主源/备源各命中多少次、最近一次为什么退"
@@ -845,12 +1044,29 @@ def _disk_used_pct(path: str) -> float | None:
 
 
 def _yaml(path: Path) -> dict:
+    """读一个 YAML 配置。**"文件不存在"与"文件坏了"必须分开**（2026-11-28）。
+
+    原先 `except (OSError, Exception): return {}` 把两者混成空字典，设置页
+    于是显示两个空的 `{}` —— 读者会以为"这个系统没有配置"。而真相可能是
+    `config/strategy.yaml` 被人改坏了（缩进错、编码乱），页面却安安静静。
+
+    这与前端这一轮修的"取数失败被呈现成空"是同一件事，只是发生在服务端：
+    **空字典有资格被当成结论（确实没配），读失败没有**。
+    """
+    if not path.exists():
+        return {}                                   # 确实没有这个文件 = 确实没配
     try:
         import yaml
 
-        return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    except (OSError, Exception):                    # noqa: BLE001 —— 读不到就返回空，不让设置页 500
-        return {}
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception as exc:                        # noqa: BLE001
+        # 直接 500：前端会显示"设置取数失败" + 错误原文，
+        # 比静默显示空对象诚实得多。配置文件坏了是**运维该知道的事**。
+        raise HTTPException(
+            status_code=500,
+            detail=f"配置文件 {path} 解析失败：{exc}",
+        ) from exc
+    return parsed or {}
 
 
 _AUTH_HTML = """<!doctype html><meta charset="utf-8"><title>登录</title>

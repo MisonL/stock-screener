@@ -83,10 +83,17 @@ def test_date_filter_selects_other_day(env):
     assert [t["why"] for t in body["turns"]] == ["昨天的"]
 
 
-def test_bad_date_falls_back_to_today(env):
+def test_bad_date_does_not_silently_fall_back_to_today(env):
+    """非法 date 必须 422，**不许**静默回退到今天（2026-11-28 修）。
+
+    旧版这条测试叫 `test_bad_date_falls_back_to_today`，把 bug 当成正确
+    行为锁住了：拼错日期 → 页面显示今天的日志，用户以为在看那一天。
+    "你要的东西不存在"被呈现成"你要的就是这个"，比返回空更危险。
+    """
     _turn(env, why="今天的")
-    body = env.client.get("/api/agent-log?date=not-a-date").json()
-    assert [t["why"] for t in body["turns"]] == ["今天的"]
+    r = env.client.get("/api/agent-log?date=not-a-date")
+    assert r.status_code == 422
+    assert "YYYYMMDD" in r.json()["detail"]
 
 
 def test_tool_calls_decoded(env):
@@ -241,3 +248,93 @@ def test_push_log_endpoint_lists_failures_with_reasons(env):
     assert len(failed) == 1
     assert failed[0]["error"] == "通道 503", "失败原因没有返回"
     assert failed[0]["code"] == "sh600519"
+
+
+# ---- date 参数的非法值（2026-11-28）-------------------------------------
+# 原先两处都是 `int(date) if ... else clock.today()`：`?date=2026-11-28`
+# 这类拼写错误被**悄悄当成今天**，页面显示今天的日志，用户以为在看那一天。
+# "你要的东西不存在"被呈现成"你要的就是这个"——比返回空更危险，
+# 因为空至少会让人怀疑地址。
+
+def test_agent_log_rejects_malformed_date(api, tmp_db):
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return [await client.get(f"/api/agent-log?date={d}")
+                    for d in ("2026-11-28", "2026113", "202611288", "abc", "20261128.0")]
+
+    for r in asyncio.run(run()):
+        assert r.status_code == 422, f"非法 date 返回了 {r.status_code}，会被当成今天"
+        assert "YYYYMMDD" in r.json()["detail"]
+
+
+def test_push_log_rejects_malformed_date(api, tmp_db):
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return await client.get("/api/push-log?date=2026-11-28")
+
+    r = asyncio.run(run())
+    assert r.status_code == 422
+
+
+def test_agent_log_accepts_absent_or_valid_date(api, tmp_db):
+    """不带 date / 带合法 date 都要正常 —— 别把收紧写成一律拒绝。"""
+    import asyncio
+
+    async def run():
+        async with api() as client:
+            return [await client.get(p) for p in
+                    ("/api/agent-log", "/api/agent-log?date=", "/api/agent-log?date=20261128",
+                     "/api/push-log", "/api/push-log?date=20261128")]
+
+    for r in asyncio.run(run()):
+        assert r.status_code == 200, f"{r.status_code}"
+
+
+def test_turn_query_uses_a_range_not_substr(tmp_db):
+    """回合查询必须能用索引（2026-11-30）。
+
+    `substr(ts,1,10) = ?` 是表达式，`idx_turn_ts` 完全用不上 ——
+    agent_turn 空转日单日上万行，每次都是全表扫描，而这个端点每 30 秒
+    被拉一次。改成 `ts >= ? AND ts < ?` 后才走索引。
+    """
+    import sqlite3
+
+    from api import agent_log
+
+    # 插入两天的数据，确认边界正确（不串日）
+    for ts in ("2026-10-30T00:00:00+08:00", "2026-10-30T23:59:59+08:00",
+               "2026-10-31T00:00:00+08:00"):
+        tmp_db.execute(
+            "INSERT INTO agent_turn(ts, wake_kind, context_digest, tool_calls,"
+            " rounds, decision, why, fallback, market) VALUES (?,?,?,?,?,?,?,?,?)",
+            (ts, "heartbeat", "d", "[]", 1, "silent", "", 0, "cn_main"))
+    tmp_db.commit()
+
+    turns, truncated = agent_log.turns_for(tmp_db, 20261030)
+    assert len(turns) == 2, f"日期边界不对：{len(turns)} 条（应为当天 2 条）"
+    assert not truncated
+
+    # 执行计划必须用到索引，不能是 SCAN
+    row = tmp_db.execute(
+        "EXPLAIN QUERY PLAN SELECT count(*) FROM agent_turn WHERE ts >= ? AND ts < ?",
+        ("2026-10-30", "2026-10-30~")).fetchone()
+    text = " ".join(str(x) for x in tuple(row))
+    assert "idx_turn_ts" in text, f"仍然全表扫描：{text}"
+
+    # **还必须断言源码里没有退回 substr**：上面那条 EXPLAIN 测的是一条
+    # 独立的 SQL，实现退回 `substr(ts,1,10)` 时它照样绿（第一版就是这样，
+    # 注入时不红）。这里直接看 `turns_for` 的源码。
+    import inspect
+
+    # **必须跳过注释**：实现里的说明文字写着 `substr(ts,1,10)`，
+    # 不跳过会把自己的注释当成违规（第一版就是这么红的）。
+    code = "\n".join(
+        ln for ln in inspect.getsource(agent_log.turns_for).split("\n")
+        if not ln.lstrip().startswith("#"))
+    assert "substr(ts" not in code, (
+        "turns_for 又用 substr 过滤日期了 —— 那是表达式，idx_turn_ts 用不上，"
+        "agent_turn 空转日上万行时每次全表扫描")

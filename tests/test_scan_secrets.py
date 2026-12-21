@@ -415,7 +415,10 @@ def test_hash_lines_mode_emits_digests_from_sample_files_only():
     def _run(stdin_text=""):
         r = subprocess.run(
             [_py, _script, "--hash-lines"],
-            input=stdin_text, capture_output=True, text=True, timeout=60,
+            # 180 而不是 60：这条子进程会跑 `git log --all -p`，外置盘/绑定挂载
+            # 冷缓存下实测 59.5 秒（2026-12-21），正好卡在 60 秒边上。测试验的是
+            # 生成器与白名单一致，不是延迟；内部超时 120 秒也要求外面更长。
+            input=stdin_text, capture_output=True, text=True, timeout=180,
             cwd=str(ROOT),
         )
         assert r.returncode == 0, f"--hash-lines 失败：{r.stderr}"

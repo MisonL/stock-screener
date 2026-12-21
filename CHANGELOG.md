@@ -1,5 +1,38 @@
 ## [Unreleased]
 
+### 修复：「未知」被呈现成「确定」的一族问题（PR #6）
+
+- 板块成分名单完整度改为三态：名单没取全时不再把部分排名当成全市场，
+  板块页对没有成员名单的板块不可点击；
+- `usePoll` 补序号判据，迟到响应不得覆盖较新的结果；已有数据后刷新失败
+  保留内容并显示「旧数据」提示，不再静默；
+- 自选页删除成功后先本地隐藏该条，重取失败时提示「列表刷新失败」；
+  `/api/watch` 的 code 必须是 6 位数字，`pct_threshold` 必须是 (0, 1] 比例；
+- `/api/status` 的今日计数复用请求内连接；`/api/signals` 默认只返回今天，
+  日期参数加上下界校验；`/api/status` 透出数据源降级信息；
+- watchdog：`_alert` 采用 dispatcher 返回值，未送达不再报告成「已发出」；
+  LLM 故障基线截断到本时段起点；非交易时段也做 jobs 心跳活性判断；
+- jobs：EOD 补跑单日失败或跳过后继续补后续日期，不再让最旧那天连累当天；
+  健康心跳判据只在调度真正存活时刷新；
+- web：会话失效统一顶部提示（AuthBanner），移除独立登录页；涨跌停价的
+  `-1` 哨兵、移动端导航触控区域与折半底色失效等界面问题一并修复。
+
+### 依赖升级
+
+- Python：openai 1.109.1 → 3.73.0；fastapi 0.168.3、uvicorn 0.58.0、
+  PyYAML 6.0.5、jiter 0.21.0、opentelemetry-api 1.46.2；
+- Web：vite 8.4.4、jsdom 31.3.0、@testing-library/jest-dom 8.0.0、
+  TypeScript 7.1.2（`tsconfig` 显式声明 `types: ["node", "vite/client"]`）。
+
+### 合并回归修正
+
+- `/api/status` 的 counts 改用请求内连接，恢复「一个请求一次建连」；
+- auth 采用 PR 的受信代理白名单与 `_fails` 削峰，同时保留 main 的
+  `SS_TRUST_LOOPBACK` 本机免密开关；
+- 合并冲突的测试按实现语义取并集（auth/status shape 取 main，阈值比例取 PR）；
+- `scan_secrets` 的 `--hash-lines` 测试超时 60 → 180 秒：外置盘冷缓存下
+  `git log --all -p` 实测 59.5 秒，正好卡在边界上。
+
 ## [0.2.264] - 2026-12-20
 
 ### 维护：文档收口、出处校验说明补全、测试导入清理

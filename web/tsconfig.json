@@ -8,7 +8,10 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "isolatedModules": true
+    "isolatedModules": true,
+    /* TypeScript 7 不再自动纳入 node_modules/@types：测试用 node:fs，
+       CSS 副作用导入用 vite/client 的类型。缺了会直接 TS2882/TS2591。 */
+    "types": ["node", "vite/client"]
   },
   "include": ["src"]
 }
